@@ -15,6 +15,7 @@ build/
 .ruff_cache/
 
 # Large / temporary generated files
+workspaces/
 *.pkl
 *.joblib
 *.npy

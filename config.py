@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 PROJECT_ROOT = Path(__file__).resolve().parent
 RESULTS_DIR = PROJECT_ROOT / "results"
 FIGURES_DIR = PROJECT_ROOT / "figures"
+WORKSPACES_DIR = PROJECT_ROOT / "workspaces"
 
 # ---------------------------------------------------------------------------
 # Reproducibility

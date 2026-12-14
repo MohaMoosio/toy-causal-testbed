@@ -458,14 +458,14 @@ def plot_adjacency_matrix(
     )
 
     subtitle = f"<br><sup>{caption}</sup>" if caption else ""
-    title_txt = title.replace(" [", "<br>[", 1) if len(title) > 30 else title
+    title_txt = _wrap_plotly_title(title, max_line=28)
     fig.update_layout(
-        title=dict(text=f"<b>{title_txt}</b>{subtitle}", font=dict(size=14, color=COLORS["truth"])),
+        title=dict(text=f"<b>{title_txt}</b>{subtitle}", font=dict(size=13.5, color=COLORS["truth"])),
         xaxis=dict(side="top", tickfont=dict(size=12)),
         yaxis=dict(autorange="reversed", tickfont=dict(size=12)),
         plot_bgcolor="#D9E2EC",
         paper_bgcolor="#FFFFFF",
-        margin=dict(l=30, r=16, t=(124 if "<br>[" in title_txt else 100), b=16),
+        margin=dict(l=30, r=16, t=(122 if "<br>" in title_txt else 100), b=16),
         height=height,
     )
     return fig
@@ -558,13 +558,14 @@ def plot_network_view(
     xs_all = [NODE_POS[v][0] for v in vars_list]
     ys_all = [NODE_POS[v][1] for v in vars_list]
     subtitle = f"<br><sup>{caption}</sup>" if caption else ""
+    title_txt = _wrap_plotly_title(title, max_line=28)
     fig.update_layout(
-        title=dict(text=f"<b>{title}</b>{subtitle}", font=dict(size=14, color=COLORS["truth"])),
+        title=dict(text=f"<b>{title_txt}</b>{subtitle}", font=dict(size=13.5, color=COLORS["truth"])),
         xaxis=dict(visible=False, range=[min(xs_all) - 0.65, max(xs_all) + 0.65]),
         yaxis=dict(visible=False, range=[min(ys_all) - 1.0, max(ys_all) + 0.55], scaleanchor="x", scaleratio=1.0),
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",
-        margin=dict(l=10, r=10, t=55, b=10),
+        margin=dict(l=10, r=10, t=(82 if "<br>" in title_txt else 62), b=10),
         height=height,
     )
     return fig
@@ -1290,28 +1291,348 @@ def plot_kalman_step_frame(detail: Dict[str, Any]) -> go.Figure:
     return fig
 
 
+def _wrap_plotly_title(text: str, max_line: int = 28) -> str:
+    """Wrap long Plotly titles cleanly onto 2 lines so subplot titles never overlap."""
+    if "<br>" in text or len(text) <= max_line:
+        return text
+    if " [" in text:
+        return text.replace(" [", "<br>[", 1)
+    words = text.split()
+    line1, line2 = [], []
+    cur = 0
+    for w in words:
+        if cur == 0 or cur + 1 + len(w) <= max_line:
+            line1.append(w)
+            cur += len(w) + (1 if cur else 0)
+        else:
+            line2.append(w)
+    if line2:
+        return " ".join(line1) + "<br>" + " ".join(line2)
+    return text
+
+
+def plot_not_run_placeholder(
+    ws_name: str,
+    method_lbl: str,
+    height: int = 360,
+) -> go.Figure:
+    """Empty framed card shown in Compare when a method did not run in a workspace."""
+    fig = go.Figure()
+    fig.add_shape(
+        type="rect",
+        x0=0.05, x1=0.95, y0=0.10, y1=0.90,
+        fillcolor="#F8FAFD",
+        line=dict(color="#CBD5E1", width=1.6, dash="dash"),
+    )
+    fig.add_annotation(
+        x=0.5, y=0.55,
+        text="<b>Not run in this workspace</b>",
+        showarrow=False,
+        font=dict(size=14, color="#64748B"),
+    )
+    fig.add_annotation(
+        x=0.5, y=0.40,
+        text=method_lbl,
+        showarrow=False,
+        font=dict(size=11.5, color="#94A3B8"),
+    )
+    t_wrapped = _wrap_plotly_title(ws_name, max_line=26)
+    fig.update_layout(
+        title=dict(text=f"<b>{t_wrapped}</b><br><sup>not run</sup>", font=dict(size=13.5, color=COLORS["truth"])),
+        xaxis=dict(visible=False, range=[0, 1]),
+        yaxis=dict(visible=False, range=[0, 1]),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        margin=dict(l=16, r=16, t=95, b=16),
+        height=height,
+    )
+    return fig
+
+
+def plot_workspace_diff_matrix(
+    diff_info: Dict[str, Any],
+    height: int = 390,
+) -> go.Figure:
+    """Difference matrix between two workspaces A and B for one method."""
+    vars_list = diff_info["variables"]
+    status = diff_info["status"]
+    counts = diff_info["counts"]
+    name_a = diff_info["name_a"]
+    name_b = diff_info["name_b"]
+    n = len(vars_list)
+
+    code_order = ["empty", "diag", "unavailable", "same_both", "only_a", "only_b"]
+    col_map = {
+        "empty": "#FFFFFF",
+        "diag": "#F4F6FA",
+        "unavailable": COLORS["hidden"],
+        "same_both": COLORS["found"],
+        "only_a": COLORS["wrong"],
+        "only_b": "#2E8B57",
+    }
+    sym_map = {"same_both": "=", "only_a": "A", "only_b": "B"}
+    code_idx = {k: i for i, k in enumerate(code_order)}
+
+    scale: List[List[Any]] = []
+    nc = len(code_order)
+    for i, key in enumerate(code_order):
+        scale.append([i / nc, col_map[key]])
+        scale.append([(i + 1) / nc, col_map[key]])
+
+    z = np.zeros((n, n), dtype=float)
+    text_mat = [["" for _ in range(n)] for _ in range(n)]
+    hover_mat = [["" for _ in range(n)] for _ in range(n)]
+    for i, src in enumerate(vars_list):
+        for j, dst in enumerate(vars_list):
+            st = status[i][j]
+            z[i, j] = code_idx.get(st, 0) + 0.5
+            text_mat[i][j] = sym_map.get(st, "")
+            if st == "same_both":
+                desc = f"Drawn in BOTH A ({name_a}) and B ({name_b})"
+            elif st == "only_a":
+                desc = f"Drawn ONLY in A ({name_a})"
+            elif st == "only_b":
+                desc = f"Drawn ONLY in B ({name_b})"
+            elif st == "unavailable":
+                desc = "Variable not observed in both workspaces"
+            elif st == "diag":
+                desc = "Diagonal (excluded)"
+            else:
+                desc = "Not drawn in either workspace"
+            hover_mat[i][j] = f"<b>{src} → {dst}</b><br>{desc}"
+
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=z,
+            x=vars_list,
+            y=vars_list,
+            zmin=0,
+            zmax=nc,
+            colorscale=scale,
+            showscale=False,
+            text=text_mat,
+            texttemplate="%{text}",
+            textfont=dict(size=13, color="#FFFFFF"),
+            hoverinfo="text",
+            hovertext=hover_mat,
+            xgap=2,
+            ygap=2,
+        )
+    )
+    cap = (
+        f"Same (=): {counts['same_both']} · "
+        f"Only in A: {counts['only_a']} · "
+        f"Only in B: {counts['only_b']}"
+    )
+    fig.update_layout(
+        title=dict(
+            text=f"<b>Difference Matrix (A vs B)</b><br><sup>{cap}</sup>",
+            font=dict(size=14, color=COLORS["truth"]),
+        ),
+        xaxis=dict(side="top", tickfont=dict(size=12)),
+        yaxis=dict(autorange="reversed", tickfont=dict(size=12)),
+        plot_bgcolor="#D9E2EC",
+        paper_bgcolor="#FFFFFF",
+        margin=dict(l=35, r=16, t=100, b=16),
+        height=height,
+    )
+    return fig
+
+
+def plot_compare_scores_bar(
+    long_df: pd.DataFrame,
+    metric: str = "f1_strict",
+) -> go.Figure:
+    """Grouped bar chart comparing workspaces per method (Compare tab)."""
+    metric_meta = {
+        "f1_strict": ("F1 strict (higher is better)", [0.0, 1.12], ".2f"),
+        "f1_lenient": ("F1 lenient (higher is better)", [0.0, 1.12], ".2f"),
+        "shd": ("SHD — Structural Hamming Distance (lower is better)", None, ".0f"),
+    }
+    y_title, y_range, fmt = metric_meta.get(metric, ("Score", None, ".2f"))
+
+    palette = [
+        COLORS["found"],
+        COLORS["truth"],
+        COLORS["wrong"],
+        "#2E8B57",
+        "#8B5CF6",
+        "#0EA5E9",
+        "#D946EF",
+        "#64748B",
+    ]
+    fig = go.Figure()
+    if long_df.empty:
+        return fig
+
+    methods_order = list(dict.fromkeys(long_df["method_label"].tolist()))
+    ws_order = list(dict.fromkeys(long_df["workspace"].tolist()))
+    x_wrapped = [_wrap_plotly_title(m, max_line=20) for m in methods_order]
+
+    for idx, ws_name in enumerate(ws_order):
+        sub = long_df[long_df["workspace"] == ws_name].set_index("method_label")
+        ys = [float(sub.loc[m, metric]) if m in sub.index else None for m in methods_order]
+        txt = [f"{v:{fmt}}" if v is not None else "" for v in ys]
+        fig.add_trace(
+            go.Bar(
+                name=ws_name,
+                x=x_wrapped,
+                y=ys,
+                marker_color=palette[idx % len(palette)],
+                text=txt,
+                textposition="outside",
+                cliponaxis=False,
+            )
+        )
+
+    fig.update_layout(
+        barmode="group",
+        title=dict(text=f"Scores Across Workspaces — {y_title}", font=dict(size=15.5, color=COLORS["truth"])),
+        xaxis=dict(tickfont=dict(size=11.5)),
+        yaxis=dict(title=y_title, range=y_range),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=400,
+        margin=dict(l=55, r=20, t=65, b=85),
+        legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="left", x=0.0),
+        bargap=0.22,
+    )
+    return fig
+
+
+def plot_compare_variable_timeseries(
+    workspaces: List[Any],
+    variable: str,
+    max_points: int = 600,
+) -> go.Figure:
+    """Stacked shared-x time-series comparison of one variable across workspaces."""
+    valid = [
+        ws
+        for ws in workspaces
+        if ws.data_is_fresh() and ws.sim_result is not None and variable in ws.sim_result.data_full.columns
+    ]
+    if not valid:
+        return go.Figure()
+    n = len(valid)
+    titles = [
+        f"{ws.name} — {variable}" + (" (hidden)" if variable in ws.sim_result.truth.hidden_vars else "")
+        for ws in valid
+    ]
+    fig = make_subplots(
+        rows=n,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=max(0.04, 0.12 / max(n, 1)),
+        subplot_titles=titles,
+    )
+    palette = [COLORS["found"], COLORS["truth"], COLORS["wrong"], "#2E8B57", "#8B5CF6", "#0EA5E9"]
+    for idx, ws in enumerate(valid, start=1):
+        df = ws.sim_result.data_full.iloc[:max_points]
+        is_hid = variable in ws.sim_result.truth.hidden_vars
+        fig.add_trace(
+            go.Scatter(
+                x=np.arange(len(df)),
+                y=df[variable].to_numpy(dtype=float),
+                mode="lines",
+                line=dict(
+                    color="#7C8DA6" if is_hid else palette[(idx - 1) % len(palette)],
+                    width=1.7,
+                    dash="dash" if is_hid else "solid",
+                ),
+                name=ws.name,
+                showlegend=False,
+            ),
+            row=idx,
+            col=1,
+        )
+    fig.update_layout(
+        title=dict(
+            text=f"Signal '{variable}' Across Workspaces (first {max_points} samples)",
+            font=dict(size=15.5, color=COLORS["truth"]),
+        ),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=max(280, 150 * n),
+        margin=dict(l=50, r=20, t=58, b=40),
+    )
+    fig.update_xaxes(title_text="Sample index t", row=n, col=1)
+    return fig
+
+
 # ---------------------------------------------------------------------------
-# Static Matplotlib PNG Exporters (for slides in figures/)
+# Static Matplotlib PNG Exporters (for slides in figures/ & app downloads)
 # ---------------------------------------------------------------------------
-def save_adjacency_grid_png(
+def _draw_mpl_status_matrix(
+    ax: Any,
+    vars_list: List[str],
+    st_mat: List[List[str]],
+    title: str,
+    caption: str,
+    color_map: Optional[Dict[str, str]] = None,
+    sym_map: Optional[Dict[str, str]] = None,
+) -> None:
+    from matplotlib.patches import Rectangle
+
+    cmap = color_map or STATUS_COLOR_MAP
+    nv = len(vars_list)
+    ax.set_xlim(0, nv)
+    ax.set_ylim(nv, 0)
+    ax.set_aspect("equal")
+
+    for i in range(nv):
+        for j in range(nv):
+            st = st_mat[i][j]
+            face = cmap.get(st, "#FFFFFF")
+            hatch = "///" if st == "undecided" else None
+            rect = Rectangle(
+                (j, i), 1, 1,
+                facecolor=face,
+                edgecolor="#D9E2EC",
+                linewidth=0.9,
+                hatch=hatch,
+            )
+            ax.add_patch(rect)
+            if sym_map and st in sym_map:
+                ax.text(
+                    j + 0.5, i + 0.5, sym_map[st],
+                    ha="center", va="center", fontsize=8.5, color="#FFFFFF", fontweight="bold",
+                )
+            elif st == "undecided":
+                ax.text(
+                    j + 0.5, i + 0.5, "o",
+                    ha="center", va="center", fontsize=8, color=COLORS["truth"], fontweight="bold",
+                )
+
+    ax.set_xticks(np.arange(nv) + 0.5)
+    ax.set_yticks(np.arange(nv) + 0.5)
+    if nv >= 8:
+        ax.set_xticklabels(vars_list, fontsize=8, rotation=35, ha="left")
+    else:
+        ax.set_xticklabels(vars_list, fontsize=8.5)
+    ax.set_yticklabels(vars_list, fontsize=8.5)
+    ax.xaxis.tick_top()
+    ax.tick_params(length=0)
+    ax.set_title(f"{title}\n{caption}" if caption else title, fontsize=9.2, fontweight="bold", color=COLORS["truth"], pad=10)
+    ax.set_xlabel("Effect (columns) · Rows = cause", fontsize=7.5, color="#4A5568")
+
+
+def _render_adjacency_grid_figure(
     truth: TrueGraphResult,
     panels: List[Tuple[str, List[List[str]], str]],
-    out_path: Path,
     suptitle: str,
-) -> None:
-    """Export a clean slide-ready PNG grid of adjacency matrices using exact colours."""
+    stamp_line: str = "",
+) -> Any:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    from matplotlib.patches import Patch, Rectangle
+    from matplotlib.patches import Patch
 
     n_panels = len(panels)
     ncols = min(4, n_panels)
     nrows = int(np.ceil(n_panels / ncols))
     vars_list = truth.variables
-    nv = len(vars_list)
 
-    fig, axes = plt.subplots(nrows, ncols, figsize=(3.4 * ncols, 3.95 * nrows + 1.1), dpi=200)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(3.4 * ncols, 3.95 * nrows + 1.25), dpi=200)
     axes_flat = np.atleast_1d(axes).ravel()
 
     for ax_idx, ax in enumerate(axes_flat):
@@ -1319,37 +1640,7 @@ def save_adjacency_grid_png(
             ax.axis("off")
             continue
         title, st_mat, caption = panels[ax_idx]
-        ax.set_xlim(0, nv)
-        ax.set_ylim(nv, 0)
-        ax.set_aspect("equal")
-
-        for i in range(nv):
-            for j in range(nv):
-                st = st_mat[i][j]
-                face = STATUS_COLOR_MAP.get(st, "#FFFFFF")
-                hatch = "///" if st == "undecided" else None
-                rect = Rectangle(
-                    (j, i), 1, 1,
-                    facecolor=face,
-                    edgecolor="#D9E2EC",
-                    linewidth=0.9,
-                    hatch=hatch,
-                )
-                ax.add_patch(rect)
-                if st == "undecided":
-                    ax.text(j + 0.5, i + 0.5, "o", ha="center", va="center", fontsize=8, color=COLORS["truth"], fontweight="bold")
-
-        ax.set_xticks(np.arange(nv) + 0.5)
-        ax.set_yticks(np.arange(nv) + 0.5)
-        if nv >= 8:
-            ax.set_xticklabels(vars_list, fontsize=8, rotation=35, ha="left")
-        else:
-            ax.set_xticklabels(vars_list, fontsize=8.5)
-        ax.set_yticklabels(vars_list, fontsize=8.5)
-        ax.xaxis.tick_top()
-        ax.tick_params(length=0)
-        ax.set_title(f"{title}\n{caption}", fontsize=9.5, fontweight="bold", color=COLORS["truth"], pad=10)
-        ax.set_xlabel("Effect (columns) · Rows = cause", fontsize=7.5, color="#4A5568")
+        _draw_mpl_status_matrix(ax, vars_list, st_mat, title, caption)
 
     legend_handles = [
         Patch(facecolor=COLORS["truth"], label="Truth"),
@@ -1360,12 +1651,157 @@ def save_adjacency_grid_png(
         Patch(facecolor=COLORS["undecided"], hatch="///", label="Undecided"),
         Patch(facecolor=COLORS["hidden"], label="Hidden var"),
     ]
-    fig.suptitle(suptitle + "  (Rows = cause, columns = effect)", fontsize=12.5, fontweight="bold", color=COLORS["truth"], y=0.99)
-    fig.legend(handles=legend_handles, loc="lower center", ncol=7, frameon=False, fontsize=8.5, bbox_to_anchor=(0.5, 0.0))
-    plt.tight_layout(rect=[0, 0.05, 1, 0.94], h_pad=3.2)
+    fig.suptitle(suptitle + "  (Rows = cause, columns = effect)", fontsize=12.5, fontweight="bold", color=COLORS["truth"], y=0.985)
+    leg_y = 0.032 if stamp_line else 0.0
+    fig.legend(handles=legend_handles, loc="lower center", ncol=7, frameon=False, fontsize=8.5, bbox_to_anchor=(0.5, leg_y))
+    if stamp_line:
+        fig.text(0.5, 0.006, stamp_line, ha="center", va="bottom", fontsize=7.5, color="#64748B")
+    plt.tight_layout(rect=[0, 0.075 if stamp_line else 0.05, 1, 0.94], h_pad=3.2)
+    return fig
+
+
+def save_adjacency_grid_png(
+    truth: TrueGraphResult,
+    panels: List[Tuple[str, List[List[str]], str]],
+    out_path: Path,
+    suptitle: str,
+    stamp_line: str = "",
+) -> None:
+    """Export a clean slide-ready PNG grid of adjacency matrices using exact colours."""
+    import matplotlib.pyplot as plt
+
+    fig = _render_adjacency_grid_figure(truth, panels, suptitle, stamp_line=stamp_line)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path, bbox_inches="tight", facecolor="#FFFFFF")
+    meta = {"Description": stamp_line, "Software": "CausAICA Toy Causal Test Bed"} if stamp_line else None
+    fig.savefig(out_path, bbox_inches="tight", facecolor="#FFFFFF", metadata=meta)
     plt.close(fig)
+
+
+def export_adjacency_grid_png_bytes(
+    truth: TrueGraphResult,
+    panels: List[Tuple[str, List[List[str]], str]],
+    suptitle: str,
+    stamp_line: str = "",
+) -> bytes:
+    """Render an adjacency grid PNG with reproducibility stamp to in-memory bytes."""
+    import io
+    import matplotlib.pyplot as plt
+
+    fig = _render_adjacency_grid_figure(truth, panels, suptitle, stamp_line=stamp_line)
+    buf = io.BytesIO()
+    meta = {"Description": stamp_line, "Software": "CausAICA Toy Causal Test Bed"} if stamp_line else None
+    fig.savefig(buf, format="png", bbox_inches="tight", facecolor="#FFFFFF", metadata=meta)
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def export_compare_matrices_png_bytes(
+    workspaces: List[Any],
+    method_name: str,
+    method_lbl: str,
+    stamp_line: str = "",
+    diff_info: Optional[Dict[str, Any]] = None,
+) -> bytes:
+    """Export side-by-side Truth + Method matrices for selected workspaces as one slide PNG."""
+    import io
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Patch, Rectangle
+    from scoring import build_full_status_matrix, score_graph
+
+    chunks = [workspaces[i : i + 3] for i in range(0, len(workspaces), 3)]
+    include_diff = bool(diff_info and diff_info.get("ready") and len(workspaces) == 2)
+    ncols = 3 if include_diff else max(len(c) for c in chunks)
+    nrows = 2 * len(chunks)
+
+    fig, axes = plt.subplots(nrows, ncols, figsize=(3.7 * ncols, 4.45 * nrows + 1.55), dpi=200)
+    axes_2d = np.asarray(axes).reshape(nrows, ncols)
+
+    for ch_idx, chunk in enumerate(chunks):
+        r_truth = 2 * ch_idx
+        r_meth = 2 * ch_idx + 1
+        for col in range(ncols):
+            ax_t = axes_2d[r_truth, col]
+            ax_m = axes_2d[r_meth, col]
+
+            if col < len(chunk):
+                ws = chunk[col]
+                tg = ws.current_truth()
+                t_st = build_full_status_matrix(tg, is_truth_matrix=True)
+                ws_title = ws.name if len(ws.name) <= 28 else ws.name[:25] + "..."
+                _draw_mpl_status_matrix(
+                    ax_t, tg.variables, t_st,
+                    f"{ws_title} — Truth",
+                    f"Step {ws.switches.step_id} · {len(tg.direct_edges)} direct edges",
+                )
+                res = ws.method_results.get(method_name) if ws.data_is_fresh() else None
+                if res is not None and res.status == "done" and ws.sim_result is not None:
+                    sc = score_graph(res.adj, ws.sim_result.truth, res.undecided)
+                    m_st = build_full_status_matrix(ws.sim_result.truth, res.adj, res.undecided)
+                    cap = f"F1={sc.f1_strict:.2f} · F={sc.found} W={sc.wrong} C={sc.chain} M={sc.missed}"
+                    _draw_mpl_status_matrix(ax_m, ws.sim_result.truth.variables, m_st, f"{ws_title}", cap)
+                else:
+                    ax_m.set_xlim(0, 1)
+                    ax_m.set_ylim(0, 1)
+                    ax_m.add_patch(Rectangle((0.08, 0.12), 0.84, 0.76, facecolor="#F8FAFD", edgecolor="#CBD5E1", linestyle="--"))
+                    ax_m.text(0.5, 0.54, "Not run in this workspace", ha="center", va="center", fontsize=9, fontweight="bold", color="#64748B")
+                    ax_m.set_title(ws_title, fontsize=9.2, fontweight="bold", color=COLORS["truth"])
+                    ax_m.axis("off")
+            elif include_diff and ch_idx == 0 and col == 2:
+                ax_t.axis("off")
+                diff_cmap = {
+                    "empty": "#FFFFFF",
+                    "diag": "#F4F6FA",
+                    "unavailable": COLORS["hidden"],
+                    "same_both": COLORS["found"],
+                    "only_a": COLORS["wrong"],
+                    "only_b": "#2E8B57",
+                }
+                cnt = diff_info["counts"]
+                _draw_mpl_status_matrix(
+                    ax_m,
+                    diff_info["variables"],
+                    diff_info["status"],
+                    "Difference (A vs B)",
+                    f"Same={cnt['same_both']} · Only A={cnt['only_a']} · Only B={cnt['only_b']}",
+                    color_map=diff_cmap,
+                    sym_map={"same_both": "=", "only_a": "A", "only_b": "B"},
+                )
+            else:
+                ax_t.axis("off")
+                ax_m.axis("off")
+
+    legend_handles = [
+        Patch(facecolor=COLORS["truth"], label="Truth"),
+        Patch(facecolor=COLORS["found"], label="Found / Same (=)"),
+        Patch(facecolor=COLORS["missed"], label="Missed"),
+        Patch(facecolor=COLORS["wrong"], label="Wrong / Only A"),
+        Patch(facecolor=COLORS["chain"], label="Chain"),
+        Patch(facecolor=COLORS["undecided"], hatch="///", label="Undecided"),
+        Patch(facecolor=COLORS["hidden"], label="Hidden"),
+    ]
+    if include_diff:
+        legend_handles.append(Patch(facecolor="#2E8B57", label="Only B"))
+
+    fig.suptitle(
+        f"Workspace Comparison — {method_lbl}  (Rows = cause, columns = effect)",
+        fontsize=12.5,
+        fontweight="bold",
+        color=COLORS["truth"],
+        y=0.985,
+    )
+    leg_y = 0.030 if stamp_line else 0.008
+    fig.legend(handles=legend_handles, loc="lower center", ncol=len(legend_handles), frameon=False, fontsize=8.2, bbox_to_anchor=(0.5, leg_y))
+    if stamp_line:
+        fig.text(0.5, 0.006, stamp_line, ha="center", va="bottom", fontsize=7.5, color="#64748B")
+    fig.subplots_adjust(left=0.06, right=0.98, top=0.89, bottom=0.10 if stamp_line else 0.07, hspace=0.52, wspace=0.28)
+
+    buf = io.BytesIO()
+    meta = {"Description": stamp_line, "Software": "CausAICA Toy Causal Test Bed"} if stamp_line else None
+    fig.savefig(buf, format="png", bbox_inches="tight", facecolor="#FFFFFF", metadata=meta)
+    plt.close(fig)
+    return buf.getvalue()
 
 
 def save_scores_bar_png(

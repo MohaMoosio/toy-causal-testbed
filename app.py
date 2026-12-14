@@ -1,9 +1,9 @@
-"""Toy Causal Test Bed — Interactive Streamlit Application (App Version 2).
+"""Toy Causal Test Bed — Interactive Streamlit Application (Workspaces + Reproducibility Stamps).
 
-Manual 3-stage workflow (nothing runs automatically):
-  1. Choose preset / switches and click "Simulate"
+Manual 3-stage workflow per workspace (nothing runs automatically):
+  1. Choose or create a workspace, pick preset / switches, and click "Simulate"
   2. Tick methods and click "Run selected methods"
-  3. Inspect Graphs, Scores, Why? cards, How it works animations, Bridge, and Step 7 Root Cause
+  3. Inspect Understand / Results tabs or compare multiple workspaces side by side in Compare
 
 Run locally:
     streamlit run app.py
@@ -26,6 +26,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from config import (
+    ALL_VARS,
     COLORS,
     DEFAULT_PARAMS,
     FEATURE_TOOLTIPS,
@@ -53,7 +54,11 @@ from methods.teaching import (
     trace_pcmci_plus,
 )
 from plots import (
+    export_adjacency_grid_png_bytes,
+    export_compare_matrices_png_bytes,
     plot_adjacency_matrix,
+    plot_compare_scores_bar,
+    plot_compare_variable_timeseries,
     plot_confusion_matrix,
     plot_cross_step_f1,
     plot_dbn_unrolled,
@@ -64,12 +69,14 @@ from plots import (
     plot_kalman_recovery,
     plot_kalman_step_frame,
     plot_network_view,
+    plot_not_run_placeholder,
     plot_step_responses,
     plot_teaching_flowchart,
     plot_teaching_graph_frame,
     plot_timeseries,
     plot_true_graph_diagram,
     plot_weighted_matrix,
+    plot_workspace_diff_matrix,
 )
 from scoring import ScoreSummary, build_full_status_matrix, score_graph
 from simulate import (
@@ -78,7 +85,35 @@ from simulate import (
     simulate,
     simulate_interventions,
 )
-from truth import TrueGraphResult, do_cut_matrix, true_graph
+from stamp import (
+    dataframe_to_stamped_csv,
+    format_compare_stamp_one_line,
+    format_stamp_one_line,
+)
+from truth import TrueGraphResult, do_cut_matrix
+from workspace import (
+    Workspace,
+    build_compare_scores,
+    build_settings_diff_table,
+    compute_two_workspace_diff,
+    create_workspace,
+    delete_workspace,
+    duplicate_workspace,
+    list_saved_workspace_sets,
+    load_workspaces,
+    methods_run_in_any,
+    rename_workspace,
+    save_workspaces,
+)
+
+# ---------------------------------------------------------------------------
+# Navigation Structure (3 groups, max 5 tabs each — projector-friendly)
+# ---------------------------------------------------------------------------
+NAV_GROUPS: Dict[str, List[str]] = {
+    "Understand": ["System", "Data", "How it works", "Why?", "Bridge"],
+    "Results": ["Graphs", "Scores", "Root cause"],
+    "Compare & check": ["Compare", "Sweep", "Stability", "Verify"],
+}
 
 # ---------------------------------------------------------------------------
 # Page Config & Ghent University Styling
@@ -98,18 +133,12 @@ st.markdown(
             color: {COLORS['truth']};
         }}
         .block-container {{
-            padding-top: 1.3rem;
+            padding-top: 1.15rem;
             padding-bottom: 2rem;
         }}
-        /* Wider sidebar so long preset names and method names do not wrap or get cut */
         section[data-testid="stSidebar"] {{
-            min-width: 340px !important;
-            width: 340px !important;
-        }}
-        /* Larger tab labels: easier to read on a projector */
-        button[data-baseweb="tab"] p {{
-            font-size: 1.02rem;
-            font-weight: 600;
+            min-width: 345px !important;
+            width: 345px !important;
         }}
         h1, h2, h3 {{
             color: {COLORS['truth']};
@@ -118,10 +147,10 @@ st.markdown(
         .ugent-banner {{
             border-left: 5px solid {COLORS['found']};
             background: #F6F8FC;
-            padding: 0.75rem 1.05rem;
+            padding: 0.7rem 1.0rem;
             border-radius: 6px;
-            margin-bottom: 0.9rem;
-            font-size: 1.01rem;
+            margin-bottom: 0.8rem;
+            font-size: 0.99rem;
         }}
         .ugent-warn {{
             border-left: 5px solid {COLORS['chain']};
@@ -154,7 +183,7 @@ st.markdown(
             background: #F0F6FF;
             padding: 0.75rem 1.05rem;
             border-radius: 6px;
-            font-size: 1.06rem;
+            font-size: 1.04rem;
             font-weight: 500;
             color: {COLORS['truth']};
             margin: 0.6rem 0 0.8rem 0;
@@ -169,7 +198,7 @@ st.markdown(
             border: 1px solid #E2E8F0;
             border-radius: 6px;
             margin-bottom: 0.8rem;
-            font-size: 0.93rem;
+            font-size: 0.92rem;
         }}
         .legend-chip {{
             display: inline-flex;
@@ -184,6 +213,24 @@ st.markdown(
             display: inline-block;
             border: 1px solid #CBD5E1;
         }}
+        .ws-meta-pill {{
+            display: inline-block;
+            background: #EEF4FC;
+            color: {COLORS['truth']};
+            border: 1px solid #D3E1F5;
+            border-radius: 5px;
+            padding: 0.2rem 0.55rem;
+            font-size: 0.86rem;
+            font-weight: 500;
+            margin-bottom: 0.5rem;
+        }}
+        .nav-bar-box {{
+            background: #F8FAFD;
+            border: 1px solid #E2E8F0;
+            border-radius: 8px;
+            padding: 0.55rem 0.8rem 0.35rem 0.8rem;
+            margin-bottom: 0.85rem;
+        }}
     </style>
     """,
     unsafe_allow_html=True,
@@ -191,81 +238,121 @@ st.markdown(
 
 
 # ---------------------------------------------------------------------------
-# Session State Helpers
+# Workspace Session-State Helpers (zero leakage across workspaces)
 # ---------------------------------------------------------------------------
-def _apply_preset_to_state(step_id: str) -> None:
-    sw = get_preset_switches(step_id)
-    for k, v in sw.to_dict().items():
+def _ws_key(ws_id: str, suffix: str) -> str:
+    return f"{ws_id}_{suffix}"
+
+
+def _sync_widget_keys_from_workspace(
+    ws: Workspace,
+    overwrite: bool = False,
+    include_preset: bool = True,
+) -> None:
+    """Populate per-workspace Streamlit widget keys from ws.switches."""
+    d = ws.switches.to_dict()
+    for k, v in d.items():
         if k == "f4_kf":
             continue
-        st.session_state[f"sw_{k}"] = v
-    st.session_state["active_preset"] = step_id
+        wkey = _ws_key(ws.ws_id, f"sw_{k}")
+        if overwrite or wkey not in st.session_state:
+            st.session_state[wkey] = v
+    if include_preset:
+        pkey = _ws_key(ws.ws_id, "preset_sel")
+        if overwrite or pkey not in st.session_state:
+            st.session_state[pkey] = ws.switches.step_id
+
+
+def _request_active_workspace(ws_id: str) -> None:
+    """Schedule switching active workspace on the next rerun (before selector instantiation)."""
+    st.session_state["_pending_active_ws"] = ws_id
+    st.session_state["confirm_delete_ws"] = None
+    st.session_state["rename_mode_ws"] = None
+
+
+def _cleanup_ws_widget_keys(ws_id: str) -> None:
+    prefix = f"{ws_id}_"
+    for k in [key for key in list(st.session_state.keys()) if str(key).startswith(prefix)]:
+        del st.session_state[k]
 
 
 def _init_state() -> None:
-    if "active_preset" not in st.session_state:
-        _apply_preset_to_state("2")
-    defaults = {
-        "sim_result": None,
-        "sim_signature": None,
-        "sim_interv_data": None,
-        "sim_step_responses": None,
-        "method_cache": {},
+    if "workspaces" not in st.session_state or not st.session_state["workspaces"]:
+        ws0 = create_workspace(step_id="2")
+        st.session_state["workspaces"] = {ws0.ws_id: ws0}
+        st.session_state["active_ws"] = ws0.ws_id
+        _sync_widget_keys_from_workspace(ws0, overwrite=True)
+
+    workspaces: Dict[str, Workspace] = st.session_state["workspaces"]
+    pending_ws = st.session_state.pop("_pending_active_ws", None)
+    if pending_ws in workspaces:
+        st.session_state["active_ws"] = pending_ws
+        st.session_state["ws_selector_box"] = pending_ws
+    if st.session_state.get("active_ws") not in workspaces:
+        st.session_state["active_ws"] = next(iter(workspaces.keys()))
+    if st.session_state.get("ws_selector_box") not in workspaces:
+        st.session_state["ws_selector_box"] = st.session_state["active_ws"]
+
+    # Navigation state remembered across workspace switches
+    if "nav_group" not in st.session_state or st.session_state["nav_group"] not in NAV_GROUPS:
+        st.session_state["nav_group"] = "Understand"
+    for grp, tabs in NAV_GROUPS.items():
+        tkey = f"nav_tab_{grp}"
+        if tkey not in st.session_state or st.session_state[tkey] not in tabs:
+            st.session_state[tkey] = tabs[0]
+
+    ui_defaults = {
         "show_saved_20": False,
-        "teaching_cache": {},
-        "teaching_step": 0,
-        "teaching_playing": False,
-        "teaching_active_key": None,
-        "bridge_var_cache": {},
-        "bridge_kalman_cache": {},
-        "bridge_hmm_cache": {},
-        "rc_live_cache": {},
         "show_saved_rc": False,
+        "confirm_delete_ws": None,
+        "rename_mode_ws": None,
+        "eq_align": "Left",
     }
-    for k, v in defaults.items():
+    for k, v in ui_defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
 
 
-def _build_switches_from_state() -> SimSwitches:
+def _build_switches_from_ws_widgets(ws: Workspace) -> SimSwitches:
+    wid = ws.ws_id
     return SimSwitches(
-        step_id=str(st.session_state["active_preset"]),
-        static=bool(st.session_state["sw_static"]),
-        controller_closed=bool(st.session_state["sw_controller_closed"]),
-        disturbance_on=bool(st.session_state["sw_disturbance_on"]),
-        hide_h=bool(st.session_state["sw_hide_h"]),
-        hide_v=bool(st.session_state["sw_hide_v"]),
-        hide_w=bool(st.session_state["sw_hide_w"]),
-        hide_u=bool(st.session_state["sw_hide_u"]),
-        hide_T=bool(st.session_state["sw_hide_T"]),
-        hide_s=bool(st.session_state["sw_hide_s"]),
-        interventions_on=bool(st.session_state["sw_interventions_on"]),
-        faults_on=bool(st.session_state["sw_faults_on"]),
-        hmm_wear_on=bool(st.session_state["sw_hmm_wear_on"]),
-        sampling_factor=int(st.session_state["sw_sampling_factor"]),
-        speed_sensor_noise=bool(st.session_state["sw_speed_sensor_noise"]),
-        nonlinear_tension=bool(st.session_state["sw_nonlinear_tension"]),
-        F1_transport_delay=bool(st.session_state["sw_F1_transport_delay"]),
-        delay_d=int(st.session_state["sw_delay_d"]),
-        F2_strong_self_dep=bool(st.session_state["sw_F2_strong_self_dep"]),
-        F3_common_driver=bool(st.session_state["sw_F3_common_driver"]),
-        F4_cancelling_ff=bool(st.session_state["sw_F4_cancelling_ff"]),
-        F5_weak_link=bool(st.session_state["sw_F5_weak_link"]),
-        F6_near_det_sensor=bool(st.session_state["sw_F6_near_det_sensor"]),
-        F7_second_sensor=bool(st.session_state["sw_F7_second_sensor"]),
-        F8_alarm_logic=bool(st.session_state["sw_F8_alarm_logic"]),
-        F9_mult_nonlin=bool(st.session_state["sw_F9_mult_nonlin"]),
-        F10_nonstationary=bool(st.session_state["sw_F10_nonstationary"]),
-        Kp=float(st.session_state["sw_Kp"]),
-        Ki=float(st.session_state["sw_Ki"]),
-        g=float(st.session_state["sw_g"]),
-        a_h=float(st.session_state["sw_a_h"]),
-        T_ref=float(st.session_state["sw_T_ref"]),
-        sigma=float(st.session_state["sw_sigma"]),
-        sigma_u=float(st.session_state["sw_sigma_u"]),
-        noise_type=str(st.session_state["sw_noise_type"]),
-        N=int(st.session_state["sw_N"]),
-        seed=int(st.session_state["sw_seed"]),
+        step_id=str(st.session_state[_ws_key(wid, "preset_sel")]),
+        static=bool(st.session_state[_ws_key(wid, "sw_static")]),
+        controller_closed=bool(st.session_state[_ws_key(wid, "sw_controller_closed")]),
+        disturbance_on=bool(st.session_state[_ws_key(wid, "sw_disturbance_on")]),
+        hide_h=bool(st.session_state[_ws_key(wid, "sw_hide_h")]),
+        hide_v=bool(st.session_state[_ws_key(wid, "sw_hide_v")]),
+        hide_w=bool(st.session_state[_ws_key(wid, "sw_hide_w")]),
+        hide_u=bool(st.session_state[_ws_key(wid, "sw_hide_u")]),
+        hide_T=bool(st.session_state[_ws_key(wid, "sw_hide_T")]),
+        hide_s=bool(st.session_state[_ws_key(wid, "sw_hide_s")]),
+        interventions_on=bool(st.session_state[_ws_key(wid, "sw_interventions_on")]),
+        faults_on=bool(st.session_state[_ws_key(wid, "sw_faults_on")]),
+        hmm_wear_on=bool(st.session_state[_ws_key(wid, "sw_hmm_wear_on")]),
+        sampling_factor=int(st.session_state[_ws_key(wid, "sw_sampling_factor")]),
+        speed_sensor_noise=bool(st.session_state[_ws_key(wid, "sw_speed_sensor_noise")]),
+        nonlinear_tension=bool(st.session_state[_ws_key(wid, "sw_nonlinear_tension")]),
+        F1_transport_delay=bool(st.session_state[_ws_key(wid, "sw_F1_transport_delay")]),
+        delay_d=int(st.session_state[_ws_key(wid, "sw_delay_d")]),
+        F2_strong_self_dep=bool(st.session_state[_ws_key(wid, "sw_F2_strong_self_dep")]),
+        F3_common_driver=bool(st.session_state[_ws_key(wid, "sw_F3_common_driver")]),
+        F4_cancelling_ff=bool(st.session_state[_ws_key(wid, "sw_F4_cancelling_ff")]),
+        F5_weak_link=bool(st.session_state[_ws_key(wid, "sw_F5_weak_link")]),
+        F6_near_det_sensor=bool(st.session_state[_ws_key(wid, "sw_F6_near_det_sensor")]),
+        F7_second_sensor=bool(st.session_state[_ws_key(wid, "sw_F7_second_sensor")]),
+        F8_alarm_logic=bool(st.session_state[_ws_key(wid, "sw_F8_alarm_logic")]),
+        F9_mult_nonlin=bool(st.session_state[_ws_key(wid, "sw_F9_mult_nonlin")]),
+        F10_nonstationary=bool(st.session_state[_ws_key(wid, "sw_F10_nonstationary")]),
+        Kp=float(st.session_state[_ws_key(wid, "sw_Kp")]),
+        Ki=float(st.session_state[_ws_key(wid, "sw_Ki")]),
+        g=float(st.session_state[_ws_key(wid, "sw_g")]),
+        a_h=float(st.session_state[_ws_key(wid, "sw_a_h")]),
+        T_ref=float(st.session_state[_ws_key(wid, "sw_T_ref")]),
+        sigma=float(st.session_state[_ws_key(wid, "sw_sigma")]),
+        sigma_u=float(st.session_state[_ws_key(wid, "sw_sigma_u")]),
+        noise_type=str(st.session_state[_ws_key(wid, "sw_noise_type")]),
+        N=int(st.session_state[_ws_key(wid, "sw_N")]),
+        seed=int(st.session_state[_ws_key(wid, "sw_seed")]),
     )
 
 
@@ -290,7 +377,9 @@ def _render_equations_latex(
         if sw.F3_common_driver:
             lines.append(rf"{sym('s')} = e_s")
         lines.append(
-            rf"{sym('v_ref')} = {sym('s')} + e_{{v_{{\mathrm{{ref}}}}}}" if sw.F3_common_driver else rf"{sym('v_ref')} = e_{{v_{{\mathrm{{ref}}}}}}"
+            rf"{sym('v_ref')} = {sym('s')} + e_{{v_{{\mathrm{{ref}}}}}}"
+            if sw.F3_common_driver
+            else rf"{sym('v_ref')} = e_{{v_{{\mathrm{{ref}}}}}}"
         )
         lines.append(
             rf"{sym('u')} = 0.5\,{sym('s')} + e_u" if sw.F3_common_driver else rf"{sym('u')} = e_u"
@@ -364,7 +453,6 @@ def _render_equations_latex(
         return r"\begin{aligned}" + body + r"\end{aligned}"
     if align == "Middle":
         return r"\begin{gathered}" + r" \\ ".join(lines) + r"\end{gathered}"
-    # Right-aligned
     return r"\begin{aligned}" + r" \\ ".join(lines) + r"\end{aligned}"
 
 
@@ -386,157 +474,304 @@ def _render_color_legend() -> None:
     st.markdown(f'<div class="legend-row">{chips}</div>', unsafe_allow_html=True)
 
 
+def _render_diff_legend(name_a: str, name_b: str) -> None:
+    items = [
+        ("Same in both (=)", COLORS["found"], "="),
+        (f"Only in A: {name_a}", COLORS["wrong"], "A"),
+        (f"Only in B: {name_b}", "#2E8B57", "B"),
+        ("Not observed in both", COLORS["hidden"], ""),
+    ]
+    chips = "".join(
+        f'<span class="legend-chip"><span class="legend-box" style="background:{col};color:#FFFFFF;text-align:center;line-height:14px;font-size:10px;font-weight:700;">{mark}</span>{lbl}</span>'
+        for lbl, col, mark in items
+    )
+    st.markdown(f'<div class="legend-row">{chips}</div>', unsafe_allow_html=True)
+
+
+def _render_run_details_box(ws: Workspace) -> None:
+    """Collapsible reproducibility stamp card (Part B)."""
+    stamp = ws.stamp or ws.refresh_stamp()
+    one_line = format_stamp_one_line(stamp)
+    git = stamp.get("git", {})
+    with st.expander("Run details (reproducibility stamp)", expanded=False):
+        st.code(one_line, language=None)
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Git commit", git.get("commit_short", "unknown"), delta=git.get("status_text", ""), delta_color="off")
+        c2.metric("Python", stamp.get("python", "?"))
+        c3.metric("Preset / Seed", f"Step {stamp.get('preset', '?')} · s={stamp.get('seeds', ['?'])[0]}")
+        c4.metric("Timestamp", stamp.get("timestamp", ""))
+        col_pkg, col_cfg = st.columns(2)
+        with col_pkg:
+            pkgs = stamp.get("packages", {})
+            st.caption("Installed package versions")
+            st.dataframe(
+                pd.DataFrame({"Package": list(pkgs.keys()), "Version": list(pkgs.values())}),
+                width="stretch",
+                hide_index=True,
+                height=210,
+            )
+        with col_cfg:
+            st.caption("Full settings JSON")
+            st.json(stamp.get("settings", {}), expanded=False)
+
+
 # ---------------------------------------------------------------------------
-# Main Application
+# Main Application Boot
 # ---------------------------------------------------------------------------
 _init_state()
+workspaces: Dict[str, Workspace] = st.session_state["workspaces"]
+active_id: str = st.session_state["active_ws"]
+ws: Workspace = workspaces[active_id]
+_sync_widget_keys_from_workspace(ws, overwrite=False)
 
-# --- Sidebar ---
+# ===========================================================================
+# SIDEBAR — WORKSPACE MANAGER + ACTIVE WORKSPACE CONTROLS
+# ===========================================================================
 with st.sidebar:
-    st.markdown("## ⚙️ Controls")
+    st.markdown("## 📁 Workspaces")
+    ws_ids = list(workspaces.keys())
+
+    def _on_ws_select() -> None:
+        chosen = st.session_state.get("ws_selector_box")
+        if chosen in workspaces:
+            st.session_state["active_ws"] = chosen
+            st.session_state["confirm_delete_ws"] = None
+            st.session_state["rename_mode_ws"] = None
+
+    st.selectbox(
+        "Active workspace",
+        options=ws_ids,
+        format_func=lambda wid: f"{workspaces[wid].name}  [{workspaces[wid].status_label()}]",
+        key="ws_selector_box",
+        on_change=_on_ws_select,
+        label_visibility="collapsed",
+    )
+
+    st.caption(f"{ws.settings_summary()}  \nCreated {ws.created_at}")
+
+    # Workspace action buttons (2x2 clean grid)
+    wb1, wb2 = st.columns(2)
+    if wb1.button("➕ New", width="stretch", help="Create a new empty workspace from default Step 2"):
+        new_ws = create_workspace(step_id="2", existing_names=[w.name for w in workspaces.values()])
+        workspaces[new_ws.ws_id] = new_ws
+        _sync_widget_keys_from_workspace(new_ws, overwrite=True)
+        _request_active_workspace(new_ws.ws_id)
+        st.rerun()
+
+    if wb2.button("📋 Duplicate", width="stretch", help="Copy settings only (no data or results)"):
+        dup = duplicate_workspace(ws, existing_names=[w.name for w in workspaces.values()])
+        workspaces[dup.ws_id] = dup
+        _sync_widget_keys_from_workspace(dup, overwrite=True)
+        _request_active_workspace(dup.ws_id)
+        st.rerun()
+
+    wb3, wb4 = st.columns(2)
+    if wb3.button("✏️ Rename", width="stretch"):
+        st.session_state["rename_mode_ws"] = None if st.session_state.get("rename_mode_ws") == active_id else active_id
+        st.session_state["confirm_delete_ws"] = None
+        st.rerun()
+
+    if wb4.button("🗑️ Delete", width="stretch"):
+        st.session_state["confirm_delete_ws"] = active_id
+        st.session_state["rename_mode_ws"] = None
+        st.rerun()
+
+    # Inline Rename form
+    if st.session_state.get("rename_mode_ws") == active_id:
+        new_name_val = st.text_input("Workspace name", value=ws.name, key=_ws_key(active_id, "rename_input"))
+        rc1, rc2 = st.columns(2)
+        if rc1.button("Save name", type="primary", width="stretch"):
+            rename_workspace(workspaces, active_id, new_name_val)
+            st.session_state["rename_mode_ws"] = None
+            st.rerun()
+        if rc2.button("Cancel", key="cancel_rename_btn", width="stretch"):
+            st.session_state["rename_mode_ws"] = None
+            st.rerun()
+
+    # Inline Delete confirmation
+    if st.session_state.get("confirm_delete_ws") == active_id:
+        last_msg = " (A fresh empty workspace will be created.)" if len(workspaces) == 1 else ""
+        st.warning(f"Delete **{ws.name}**?{last_msg}")
+        dc1, dc2 = st.columns(2)
+        if dc1.button("Confirm delete", type="primary", width="stretch"):
+            old_id = active_id
+            next_id = delete_workspace(workspaces, old_id, default_step_id="2")
+            _cleanup_ws_widget_keys(old_id)
+            _sync_widget_keys_from_workspace(workspaces[next_id], overwrite=False)
+            _request_active_workspace(next_id)
+            st.rerun()
+        if dc2.button("Cancel", key="cancel_del_btn", width="stretch"):
+            st.session_state["confirm_delete_ws"] = None
+            st.rerun()
+
+    # Save / Load workspace sets (Part A4)
+    with st.expander("💾 Save / Load workspaces", expanded=False):
+        set_name = st.text_input("Save set name", value="session", key="ws_save_set_name")
+        if st.button("Save all workspaces", width="stretch"):
+            saved_path = save_workspaces(list(workspaces.values()), set_name=set_name or "session")
+            st.success(f"Saved {len(workspaces)} workspace(s) to `{saved_path.name}`.")
+        saved_sets = list_saved_workspace_sets()
+        if saved_sets:
+            if st.session_state.get("ws_load_set_idx", 0) >= len(saved_sets):
+                st.session_state["ws_load_set_idx"] = 0
+            chosen_idx = st.selectbox(
+                "Saved workspace sets",
+                options=list(range(len(saved_sets))),
+                format_func=lambda i: saved_sets[i]["label"],
+                key="ws_load_set_idx",
+            )
+            if st.button("Load workspaces", width="stretch"):
+                loaded = load_workspaces(saved_sets[chosen_idx]["path"], existing_workspaces=workspaces)
+                for lws in loaded:
+                    workspaces[lws.ws_id] = lws
+                    _sync_widget_keys_from_workspace(lws, overwrite=True)
+                if loaded:
+                    _request_active_workspace(loaded[0].ws_id)
+                    st.rerun()
+        else:
+            st.caption("No saved workspace sets in `workspaces/` yet.")
+
+    st.divider()
+
+    # --- Active Workspace Preset & Switches ---
+    st.markdown("## ⚙️ Controls (active workspace)")
     preset_labels = {s: f"Step {s} — {STEP_METADATA[s]['name']}" for s in STEP_ORDER}
+    preset_key = _ws_key(active_id, "preset_sel")
     selected_step = st.selectbox(
         "Step preset",
         options=STEP_ORDER,
-        index=STEP_ORDER.index(st.session_state["active_preset"]),
         format_func=lambda s: preset_labels[s],
-        help="Choosing a preset updates all switches below. Press 'Simulate' to generate data.",
+        key=preset_key,
+        help="Choosing a preset updates all switches in THIS workspace only. Press 'Simulate' to generate data.",
     )
-    if selected_step != st.session_state["active_preset"]:
-        _apply_preset_to_state(selected_step)
-        st.session_state["teaching_playing"] = False
+    if selected_step != ws.switches.step_id:
+        new_preset_sw = get_preset_switches(selected_step)
+        ws.update_switches(new_preset_sw)
+        _sync_widget_keys_from_workspace(ws, overwrite=True, include_preset=False)
         st.rerun()
 
     with st.expander("Advanced switches & parameters", expanded=False):
         st.caption("Core structure")
-        st.checkbox("Static version (no time lags)", key="sw_static")
-        st.checkbox("Controller closed (PI feedback loop)", key="sw_controller_closed")
-        st.checkbox("Hidden disturbance h on", key="sw_disturbance_on")
-        st.checkbox("Hide h (unobserved)", key="sw_hide_h")
-        st.checkbox("Hide v (hidden mediator)", key="sw_hide_v")
-        st.checkbox("Hide w (downstream speed)", key="sw_hide_w")
-        st.checkbox("Hide u (controller output)", key="sw_hide_u")
-        st.checkbox("Hide T (latent state)", key="sw_hide_T")
-        st.checkbox("Interventions on (Step 5)", key="sw_interventions_on")
-        st.checkbox("Faults on (Step 7)", key="sw_faults_on")
-        st.checkbox("2-state HMM roller wear (6b, EXPLORATORY)", key="sw_hmm_wear_on")
+        st.checkbox("Static version (no time lags)", key=_ws_key(active_id, "sw_static"))
+        st.checkbox("Controller closed (PI feedback loop)", key=_ws_key(active_id, "sw_controller_closed"))
+        st.checkbox("Hidden disturbance h on", key=_ws_key(active_id, "sw_disturbance_on"))
+        st.checkbox("Hide h (unobserved)", key=_ws_key(active_id, "sw_hide_h"))
+        st.checkbox("Hide v (hidden mediator)", key=_ws_key(active_id, "sw_hide_v"))
+        st.checkbox("Hide w (downstream speed)", key=_ws_key(active_id, "sw_hide_w"))
+        st.checkbox("Hide u (controller output)", key=_ws_key(active_id, "sw_hide_u"))
+        st.checkbox("Hide T (latent state)", key=_ws_key(active_id, "sw_hide_T"))
+        st.checkbox("Interventions on (Step 5)", key=_ws_key(active_id, "sw_interventions_on"))
+        st.checkbox("Faults on (Step 7)", key=_ws_key(active_id, "sw_faults_on"))
+        st.checkbox("2-state HMM roller wear (6b, EXPLORATORY)", key=_ws_key(active_id, "sw_hmm_wear_on"))
 
         st.divider()
         st.caption("Extra switches")
-        st.selectbox("Sampling factor k", options=[1, 2, 5, 10], key="sw_sampling_factor")
-        st.checkbox("Speed sensor noise on v, w", key="sw_speed_sensor_noise")
-        st.checkbox("Nonlinear tension tanh (EXPLORATORY)", key="sw_nonlinear_tension")
+        st.selectbox("Sampling factor k", options=[1, 2, 5, 10], key=_ws_key(active_id, "sw_sampling_factor"))
+        st.checkbox("Speed sensor noise on v, w", key=_ws_key(active_id, "sw_speed_sensor_noise"))
+        st.checkbox("Nonlinear tension tanh (EXPLORATORY)", key=_ws_key(active_id, "sw_nonlinear_tension"))
 
         st.divider()
         st.caption("Harder dependency features (F1–F10)")
-        st.checkbox("F1: Transport delay", key="sw_F1_transport_delay", help=FEATURE_TOOLTIPS["F1_transport_delay"])
-        if st.session_state["sw_F1_transport_delay"]:
-            st.slider("Delay d (samples)", 1, 8, key="sw_delay_d")
-        st.checkbox("F2: Strong self-dependence", key="sw_F2_strong_self_dep", help=FEATURE_TOOLTIPS["F2_strong_self_dep"])
-        st.checkbox("F3: Observed common driver (s)", key="sw_F3_common_driver", help=FEATURE_TOOLTIPS["F3_common_driver"])
-        if st.session_state["sw_F3_common_driver"]:
-            st.checkbox("Hide s (creates false v_ref–u link)", key="sw_hide_s")
-        st.checkbox("F4: Cancelling feedforward", key="sw_F4_cancelling_ff", help=FEATURE_TOOLTIPS["F4_cancelling_ff"])
-        st.checkbox("F5: Weak frame link (v_ref→w)", key="sw_F5_weak_link", help=FEATURE_TOOLTIPS["F5_weak_link"])
-        st.checkbox("F6: Near-deterministic sensor", key="sw_F6_near_det_sensor", help=FEATURE_TOOLTIPS["F6_near_det_sensor"])
-        st.checkbox("F7: Second sensor (proxy y2)", key="sw_F7_second_sensor", help=FEATURE_TOOLTIPS["F7_second_sensor"])
-        st.checkbox("F8: On/off PLC alarm (a)", key="sw_F8_alarm_logic", help=FEATURE_TOOLTIPS["F8_alarm_logic"])
-        st.checkbox("F9: Multiplicative nonlinearity", key="sw_F9_mult_nonlin", help=FEATURE_TOOLTIPS["F9_mult_nonlin"])
-        st.checkbox("F10: Non-stationary start-up ramp", key="sw_F10_nonstationary", help=FEATURE_TOOLTIPS["F10_nonstationary"])
+        st.checkbox("F1: Transport delay", key=_ws_key(active_id, "sw_F1_transport_delay"), help=FEATURE_TOOLTIPS["F1_transport_delay"])
+        if st.session_state[_ws_key(active_id, "sw_F1_transport_delay")]:
+            st.slider("Delay d (samples)", 1, 8, key=_ws_key(active_id, "sw_delay_d"))
+        st.checkbox("F2: Strong self-dependence", key=_ws_key(active_id, "sw_F2_strong_self_dep"), help=FEATURE_TOOLTIPS["F2_strong_self_dep"])
+        st.checkbox("F3: Observed common driver (s)", key=_ws_key(active_id, "sw_F3_common_driver"), help=FEATURE_TOOLTIPS["F3_common_driver"])
+        if st.session_state[_ws_key(active_id, "sw_F3_common_driver")]:
+            st.checkbox("Hide s (creates false v_ref–u link)", key=_ws_key(active_id, "sw_hide_s"))
+        st.checkbox("F4: Cancelling feedforward", key=_ws_key(active_id, "sw_F4_cancelling_ff"), help=FEATURE_TOOLTIPS["F4_cancelling_ff"])
+        st.checkbox("F5: Weak frame link (v_ref→w)", key=_ws_key(active_id, "sw_F5_weak_link"), help=FEATURE_TOOLTIPS["F5_weak_link"])
+        st.checkbox("F6: Near-deterministic sensor", key=_ws_key(active_id, "sw_F6_near_det_sensor"), help=FEATURE_TOOLTIPS["F6_near_det_sensor"])
+        st.checkbox("F7: Second sensor (proxy y2)", key=_ws_key(active_id, "sw_F7_second_sensor"), help=FEATURE_TOOLTIPS["F7_second_sensor"])
+        st.checkbox("F8: On/off PLC alarm (a)", key=_ws_key(active_id, "sw_F8_alarm_logic"), help=FEATURE_TOOLTIPS["F8_alarm_logic"])
+        st.checkbox("F9: Multiplicative nonlinearity", key=_ws_key(active_id, "sw_F9_mult_nonlin"), help=FEATURE_TOOLTIPS["F9_mult_nonlin"])
+        st.checkbox("F10: Non-stationary start-up ramp", key=_ws_key(active_id, "sw_F10_nonstationary"), help=FEATURE_TOOLTIPS["F10_nonstationary"])
 
         st.divider()
         st.caption("Numeric parameters")
         c1, c2 = st.columns(2)
-        c1.number_input("Kp", min_value=0.0, max_value=2.0, step=0.05, format="%.3f", key="sw_Kp")
-        c2.number_input("Ki", min_value=0.0, max_value=0.5, step=0.005, format="%.4f", key="sw_Ki")
+        c1.number_input("Kp", min_value=0.0, max_value=2.0, step=0.05, format="%.3f", key=_ws_key(active_id, "sw_Kp"))
+        c2.number_input("Ki", min_value=0.0, max_value=0.5, step=0.005, format="%.4f", key=_ws_key(active_id, "sw_Ki"))
         c3, c4 = st.columns(2)
-        c3.number_input("g (disturbance)", min_value=0.0, max_value=3.0, step=0.1, format="%.2f", key="sw_g")
-        c4.number_input("a_h (h persistence)", min_value=0.1, max_value=0.99, step=0.05, format="%.2f", key="sw_a_h")
+        c3.number_input("g (disturbance)", min_value=0.0, max_value=3.0, step=0.1, format="%.2f", key=_ws_key(active_id, "sw_g"))
+        c4.number_input("a_h (h persistence)", min_value=0.1, max_value=0.99, step=0.05, format="%.2f", key=_ws_key(active_id, "sw_a_h"))
         c3b, c4b = st.columns(2)
-        c3b.number_input("Noise sigma", min_value=0.0, max_value=1.0, step=0.02, format="%.3f", key="sw_sigma")
-        c4b.number_input("Actuator sigma_u", min_value=0.0, max_value=0.5, step=0.01, format="%.3f", key="sw_sigma_u")
-        st.selectbox("Noise distribution", options=["gaussian", "uniform", "laplace"], key="sw_noise_type")
+        c3b.number_input("Noise sigma", min_value=0.0, max_value=1.0, step=0.02, format="%.3f", key=_ws_key(active_id, "sw_sigma"))
+        c4b.number_input("Actuator sigma_u", min_value=0.0, max_value=0.5, step=0.01, format="%.3f", key=_ws_key(active_id, "sw_sigma_u"))
+        st.selectbox("Noise distribution", options=["gaussian", "uniform", "laplace"], key=_ws_key(active_id, "sw_noise_type"))
         c5, c6 = st.columns(2)
-        c5.number_input("N samples", min_value=200, max_value=20000, step=500, key="sw_N")
-        c6.number_input("Seed", min_value=0, max_value=99999, step=1, key="sw_seed")
+        c5.number_input("N samples", min_value=200, max_value=20000, step=500, key=_ws_key(active_id, "sw_N"))
+        c6.number_input("Seed", min_value=0, max_value=99999, step=1, key=_ws_key(active_id, "sw_seed"))
 
-    current_switches = _build_switches_from_state()
-    current_sig = current_switches.signature()
-    current_truth = true_graph(current_switches)
-
-    data_is_fresh = (
-        st.session_state["sim_result"] is not None
-        and st.session_state["sim_signature"] == current_sig
-    )
-    settings_changed = (
-        st.session_state["sim_result"] is not None
-        and st.session_state["sim_signature"] != current_sig
-    )
+    # Sync any edited switch/parameter into ONLY the active workspace
+    edited_switches = _build_switches_from_ws_widgets(ws)
+    ws.update_switches(edited_switches)
+    current_switches = ws.switches
+    current_truth = ws.current_truth()
+    data_is_fresh = ws.data_is_fresh()
+    settings_changed = ws.settings_changed_notice
 
     if settings_changed:
         st.warning("Settings changed — click **Simulate** again so results match the new system.")
 
     # Stage 1 button: Simulate
     st.markdown("### 1. Simulate data")
-    if st.button("▶ Simulate", type="primary", width="stretch"):
+    if st.button("▶ Simulate", type="primary", width="stretch", key=_ws_key(active_id, "sim_btn")):
         with st.spinner("Simulating mini web-tension line..."):
             sim_res = simulate(current_switches)
-            st.session_state["sim_result"] = sim_res
-            st.session_state["sim_signature"] = current_sig
-            st.session_state["method_cache"].setdefault(current_sig, {})
-            st.session_state["teaching_playing"] = False
+            interv_data = None
+            step_resp = None
             if current_switches.interventions_on and not current_switches.static:
                 interv_data = simulate_interventions(current_switches)
-                st.session_state["sim_interv_data"] = interv_data
-                st.session_state["sim_step_responses"] = compute_step_responses(interv_data)
-            else:
-                st.session_state["sim_interv_data"] = None
-                st.session_state["sim_step_responses"] = None
+                step_resp = compute_step_responses(interv_data)
+            ws.set_simulation(sim_res, interv_data=interv_data, step_responses=step_resp)
         st.rerun()
 
     # Stage 2 controls: Select & run methods (NONE ticked by default!)
+    sel_iid_key = _ws_key(active_id, "sel_all_iid")
+    sel_ts_key = _ws_key(active_id, "sel_all_ts")
+    sel_rm_key = _ws_key(active_id, "sel_remove_all")
+
     def _on_select_all_iid() -> None:
-        val = bool(st.session_state.get("sel_all_iid", False))
+        val = bool(st.session_state.get(sel_iid_key, False))
         for m in ALL_DISCOVERY_METHODS:
             if METHOD_DATA_TYPE.get(m) == "i.i.d.":
-                st.session_state[f"chk_{m}"] = val
+                st.session_state[_ws_key(active_id, f"chk_{m}")] = val
         if val:
-            st.session_state["sel_remove_all"] = False
+            st.session_state[sel_rm_key] = False
 
     def _on_select_all_ts() -> None:
-        val = bool(st.session_state.get("sel_all_ts", False))
+        val = bool(st.session_state.get(sel_ts_key, False))
         for m in ALL_DISCOVERY_METHODS:
             if METHOD_DATA_TYPE.get(m) == "time series":
-                st.session_state[f"chk_{m}"] = val
+                st.session_state[_ws_key(active_id, f"chk_{m}")] = val
         if val:
-            st.session_state["sel_remove_all"] = False
+            st.session_state[sel_rm_key] = False
 
     def _on_remove_all() -> None:
-        if st.session_state.get("sel_remove_all", False):
+        if st.session_state.get(sel_rm_key, False):
             for m in ALL_DISCOVERY_METHODS:
-                st.session_state[f"chk_{m}"] = False
-            st.session_state["sel_all_iid"] = False
-            st.session_state["sel_all_ts"] = False
-            st.session_state["sel_remove_all"] = False
+                st.session_state[_ws_key(active_id, f"chk_{m}")] = False
+            st.session_state[sel_iid_key] = False
+            st.session_state[sel_ts_key] = False
+            st.session_state[sel_rm_key] = False
 
-    if current_switches.static and st.session_state.get("sel_all_ts", False):
-        st.session_state["sel_all_ts"] = False
+    if current_switches.static and st.session_state.get(sel_ts_key, False):
+        st.session_state[sel_ts_key] = False
 
     st.markdown("### 2. Run methods")
     with st.container(border=True):
-        st.checkbox("Select all i.i.d.", key="sel_all_iid", on_change=_on_select_all_iid)
+        st.checkbox("Select all i.i.d.", key=sel_iid_key, on_change=_on_select_all_iid)
         st.checkbox(
             "Select all time series",
-            key="sel_all_ts",
+            key=sel_ts_key,
             disabled=current_switches.static,
             on_change=_on_select_all_ts,
             help="Disabled on static i.i.d. steps.",
         )
-        st.checkbox("Remove all", key="sel_remove_all", on_change=_on_remove_all)
+        st.checkbox("Remove all", key=sel_rm_key, on_change=_on_remove_all)
 
-    done_map: Dict[str, Any] = (
-        st.session_state["method_cache"].get(current_sig, {}) if data_is_fresh else {}
-    )
+    done_map = ws.method_results if data_is_fresh else {}
     recommended = set(STEP_METADATA[current_switches.step_id]["default_methods"])
     selected_methods: List[str] = []
     mismatched_iid: List[str] = []
@@ -558,11 +793,12 @@ with st.sidebar:
 
         rec_mark = " ★" if m_name in recommended else ""
         lbl = method_label(m_name)
+        chk_key = _ws_key(active_id, f"chk_{m_name}")
+        st.session_state.setdefault(chk_key, False)
         checked = st.checkbox(
             f"{lbl}{rec_mark}{badge}",
-            value=False,  # None ticked by default
             disabled=ts_disabled,
-            key=f"chk_{m_name}",
+            key=chk_key,
             help=(
                 "Requires time-series data; disabled on static i.i.d. step."
                 if ts_disabled
@@ -591,70 +827,83 @@ with st.sidebar:
         "▶ Run selected methods",
         disabled=(not data_is_fresh or len(selected_methods) == 0),
         width="stretch",
+        key=_ws_key(active_id, "run_btn"),
     )
 
-    if run_btn and data_is_fresh:
-        sim_res = st.session_state["sim_result"]
-        cache = st.session_state["method_cache"].setdefault(current_sig, {})
-        to_run = [m for m in selected_methods if m not in cache]
+    if run_btn and data_is_fresh and ws.sim_result is not None:
+        sim_res = ws.sim_result
+        to_run = [m for m in selected_methods if m not in ws.method_results]
         if not to_run:
-            st.info("All selected methods are already cached for this simulation.")
+            st.info("All selected methods are already cached for this workspace.")
         else:
             prog = st.progress(0.0, text="Starting selected methods...")
-            interv_data = st.session_state.get("sim_interv_data")
+            interv_data = ws.sim_interv_data
             for idx, m_name in enumerate(to_run):
                 prog.progress(idx / len(to_run), text=f"Running {method_label(m_name)}...")
                 res = run_method(m_name, sim_res, interv_data=interv_data)
                 if "interv_data" in res.extra and interv_data is None:
                     interv_data = res.extra["interv_data"]
-                    st.session_state["sim_interv_data"] = interv_data
-                    st.session_state["sim_step_responses"] = res.extra.get("step_responses")
-                cache[m_name] = res
+                    ws.sim_interv_data = interv_data
+                    ws.sim_step_responses = res.extra.get("step_responses")
+                ws.method_results[m_name] = res
+            ws.refresh_stamp()
             prog.progress(1.0, text="Done.")
             st.rerun()
 
-# --- Main Area Header ---
+
+# ===========================================================================
+# MAIN AREA HEADER & 3-GROUP PERSISTENT NAVIGATION
+# ===========================================================================
 step_info = STEP_METADATA[current_switches.step_id]
-st.title(f"Toy Causal Test Bed — Step {current_switches.step_id}: {step_info['name']}")
+st.title(f"{ws.name} — Step {current_switches.step_id}: {step_info['name']}")
+st.markdown(
+    f'<span class="ws-meta-pill">Workspace: {ws.name} · {ws.status_label()}</span> '
+    f'<span style="color:#5B6B82;font-size:0.9rem;">{ws.settings_summary()}</span>',
+    unsafe_allow_html=True,
+)
 
-if settings_changed:
-    st.markdown(
-        '<div class="ugent-warn"><strong>Settings changed — simulate again.</strong> '
-        "Old simulation and method results are hidden until you press <strong>Simulate</strong>.</div>",
-        unsafe_allow_html=True,
-    )
-elif not data_is_fresh:
-    st.markdown(
-        '<div class="ugent-banner"><strong>Ready.</strong> Review the system diagram and equations below, '
-        "then press <strong>Simulate</strong> in the sidebar to generate data. Nothing runs automatically.</div>",
-        unsafe_allow_html=True,
-    )
+# Top-level 3-group navigation (remembers group & tab when switching workspaces)
+with st.container(border=True):
+    nav_c1, nav_c2 = st.columns([1.05, 2.25])
+    with nav_c1:
+        active_group = st.segmented_control(
+            "Section",
+            options=list(NAV_GROUPS.keys()),
+            required=True,
+            key="nav_group",
+            label_visibility="collapsed",
+        )
+    tab_options = NAV_GROUPS[active_group]
+    with nav_c2:
+        active_tab = st.segmented_control(
+            "Tab",
+            options=tab_options,
+            required=True,
+            key=f"nav_tab_{active_group}",
+            label_visibility="collapsed",
+        )
 
-# --- Tabs (App Version 2: all 8 tabs) ---
-(
-    tab_sys,
-    tab_data,
-    tab_graphs,
-    tab_scores,
-    tab_why,
-    tab_how,
-    tab_bridge,
-    tab_rc,
-) = st.tabs([
-    "1. System",
-    "2. Data",
-    "3. Graphs",
-    "4. Scores",
-    "5. Why?",
-    "6. How it works",
-    "7. Bridge",
-    "8. Root cause (Step 7)",
-])
+# Status banners (shown on active-workspace tabs, not cluttering Compare)
+if active_tab != "Compare":
+    _render_run_details_box(ws)
+    if settings_changed:
+        st.markdown(
+            '<div class="ugent-warn"><strong>Settings changed — simulate again.</strong> '
+            "This workspace's old results were cleared; other workspaces are untouched. Press <strong>Simulate</strong> in the sidebar.</div>",
+            unsafe_allow_html=True,
+        )
+    elif not data_is_fresh:
+        st.markdown(
+            '<div class="ugent-banner"><strong>Ready.</strong> Review the system diagram and equations, '
+            "then press <strong>Simulate</strong> in the sidebar to generate data. Nothing runs automatically.</div>",
+            unsafe_allow_html=True,
+        )
+
 
 # ===========================================================================
-# TAB 1: SYSTEM
+# GROUP 1 — UNDERSTAND
 # ===========================================================================
-with tab_sys:
+if active_tab == "System":
     col_diag, col_info = st.columns([1.7, 1.0])
     with col_diag:
         st.plotly_chart(plot_true_graph_diagram(current_truth, current_switches), width="stretch")
@@ -688,7 +937,6 @@ with tab_sys:
         eq_align = st.radio(
             "Equation alignment",
             options=["Left", "Middle", "Right"],
-            index=0,
             horizontal=True,
             key="eq_align",
             label_visibility="collapsed",
@@ -700,20 +948,19 @@ with tab_sys:
     )
     st.latex(_render_equations_latex(current_switches, current_truth, align=eq_align))
 
-# ===========================================================================
-# TAB 2: DATA
-# ===========================================================================
-with tab_data:
-    if not data_is_fresh:
+
+elif active_tab == "Data":
+    if not data_is_fresh or ws.sim_result is None:
         st.info("No data for the current settings yet. Press **Simulate** in the sidebar.")
     else:
-        sim_res = st.session_state["sim_result"]
+        sim_res = ws.sim_result
         n_show = st.slider(
             "Samples to display",
             min_value=100,
             max_value=min(2000, len(sim_res.data_full)),
             value=min(600, len(sim_res.data_full)),
             step=100,
+            key=_ws_key(active_id, "data_n_show"),
         )
         st.plotly_chart(plot_timeseries(sim_res, max_points=n_show), width="stretch")
 
@@ -739,20 +986,399 @@ with tab_data:
                 "Closing the PI loop suppresses web tension variation Var(T) while shifting disturbance energy into controller output u."
             )
 
-        if st.session_state.get("sim_step_responses") is not None:
+        if ws.sim_step_responses is not None:
             st.subheader("Step 5: Average step response (Stepped − Twin vs Placebo band)")
-            sr = st.session_state["sim_step_responses"]
-            tgt = st.selectbox("Intervention target", options=list(sr.keys()))
+            sr = ws.sim_step_responses
+            tgt = st.selectbox("Intervention target", options=list(sr.keys()), key=_ws_key(active_id, "step_resp_tgt"))
             st.plotly_chart(plot_step_responses(sr, tgt), width="stretch")
 
-# ===========================================================================
-# TAB 3: GRAPHS
-# ===========================================================================
-with tab_graphs:
-    _render_color_legend()
-    view_mode = st.radio("Display mode", options=["Adjacency matrices", "Network view"], horizontal=True)
 
-    if not data_is_fresh:
+elif active_tab == "How it works":
+    st.subheader("How it works — step-by-step algorithm walkthrough")
+    if not data_is_fresh or ws.sim_result is None:
+        st.info("Press **Simulate** in the sidebar first so the step-by-step walkthrough runs on this workspace's data.")
+    else:
+        sim_res = ws.sim_result
+        obs_vars = sim_res.truth.observed_vars
+
+        teaching_options = [
+            "PC",
+            "Granger",
+            "Event study (placebo)",
+            "Event study (actuators only, placebo)",
+            "PCMCI+",
+            "DirectLiNGAM",
+            "Kalman filter",
+        ]
+        col_sel, col_opt, col_go = st.columns([1.4, 1.4, 1.0])
+        with col_sel:
+            chosen_algo = st.selectbox(
+                "Algorithm to animate",
+                options=teaching_options,
+                format_func=lambda m: f"{m} [{METHOD_DATA_TYPE.get(m, 'time series')}]",
+                key=_ws_key(active_id, "teach_algo"),
+            )
+        focus_pair = None
+        with col_opt:
+            if chosen_algo == "Granger" and len(obs_vars) >= 2:
+                c_src, c_dst = st.columns(2)
+                def_src = obs_vars.index("v") if "v" in obs_vars else 0
+                def_dst = obs_vars.index("T") if "T" in obs_vars else min(1, len(obs_vars) - 1)
+                f_src = c_src.selectbox("Focus cause", obs_vars, index=def_src, key=_ws_key(active_id, "teach_src"))
+                f_dst = c_dst.selectbox("Focus effect", obs_vars, index=def_dst, key=_ws_key(active_id, "teach_dst"))
+                focus_pair = (f_src, f_dst)
+            else:
+                st.caption(f"Uses workspace '{ws.name}' (seed {current_switches.seed}).")
+
+        algo_needs_ts = chosen_algo in (
+            "Granger",
+            "Event study (placebo)",
+            "Event study (actuators only, placebo)",
+            "PCMCI+",
+            "Kalman filter",
+        )
+        algo_disabled = algo_needs_ts and current_switches.static
+        if algo_disabled:
+            st.warning(f"`{chosen_algo}` requires time-series data — switch off 'Static version' or pick Step 2–8.")
+        elif METHOD_DATA_TYPE.get(chosen_algo) == "i.i.d." and not current_switches.static:
+            st.warning(f"⚠️ `{chosen_algo} [i.i.d.]` ignores time order on this time-series step.")
+
+        trace_key = (chosen_algo, focus_pair)
+        with col_go:
+            st.write("")
+            if st.button("▶ Build step-by-step trace", disabled=algo_disabled, width="stretch", key=_ws_key(active_id, "teach_go")):
+                with st.spinner(f"Tracing {chosen_algo}..."):
+                    if chosen_algo == "PC":
+                        tr = trace_pc(sim_res.data_obs)
+                        lib = run_method("PC", sim_res)
+                        tr.parity_matches, tr.parity_note = check_teaching_parity(tr, lib.adj, lib.undecided)
+                    elif chosen_algo == "Granger":
+                        tr = trace_granger(sim_res.data_obs, focus_pair=focus_pair)
+                        lib = run_method("Granger", sim_res)
+                        tr.parity_matches, tr.parity_note = check_teaching_parity(tr, lib.adj, lib.undecided)
+                    elif chosen_algo == "Event study (placebo)":
+                        iv = ws.sim_interv_data
+                        lib = run_method("Event study (placebo)", sim_res, interv_data=iv)
+                        iv_full = lib.extra.get("interv_data", iv)
+                        tr = trace_event_study(current_switches, mode="placebo", interv_data=iv_full)
+                        tr.parity_matches, tr.parity_note = check_teaching_parity(tr, lib.adj, lib.undecided)
+                    elif chosen_algo == "Event study (actuators only, placebo)":
+                        iv = ws.sim_interv_data
+                        lib = run_method("Event study (actuators only, placebo)", sim_res, interv_data=iv)
+                        iv_used = lib.extra.get("interv_data", iv)
+                        tr = trace_event_study(current_switches, mode="actuators_only", interv_data=iv_used)
+                        tr.parity_matches, tr.parity_note = check_teaching_parity(tr, lib.adj, lib.undecided)
+                    elif chosen_algo == "PCMCI+":
+                        tr = trace_pcmci_plus(sim_res.data_obs)
+                        lib = run_method("PCMCI+", sim_res)
+                        tr.parity_matches, tr.parity_note = check_teaching_parity(tr, lib.adj, lib.undecided)
+                    elif chosen_algo == "DirectLiNGAM":
+                        tr = trace_direct_lingam(sim_res.data_obs, seed=int(current_switches.seed))
+                        lib = run_method("DirectLiNGAM", sim_res)
+                        tr.parity_matches, tr.parity_note = check_teaching_parity(tr, lib.adj, lib.undecided)
+                    else:
+                        tr = trace_kalman(sim_res)
+
+                    ws.teaching_cache[trace_key] = tr
+                    ws.teaching_active_key = trace_key
+                    ws.teaching_step = 0
+                    ws.teaching_playing = False
+                st.rerun()
+
+        tr: TeachingTrace | None = ws.teaching_cache.get(trace_key)
+        if tr is None:
+            st.info("Select an algorithm above and click **Build step-by-step trace** to start the visual walkthrough.")
+        else:
+            if tr.parity_matches is True:
+                st.success(f"Library parity check passed: {tr.parity_note}")
+            elif tr.parity_matches is False:
+                st.error(f"⚠️ Teaching vs Library mismatch: {tr.parity_note}")
+
+            n_frames = len(tr.frames)
+            cur_idx = min(int(ws.teaching_step), n_frames - 1)
+
+            b1, b2, b3, b4 = st.columns([0.8, 1.0, 0.8, 3.4])
+            if b1.button("◀ Back", disabled=(cur_idx <= 0), width="stretch", key=_ws_key(active_id, "t_back")):
+                ws.teaching_playing = False
+                ws.teaching_step = max(0, cur_idx - 1)
+                st.rerun()
+            play_lbl = "⏸ Pause" if ws.teaching_playing else "▶ Play"
+            if b2.button(play_lbl, width="stretch", key=_ws_key(active_id, "t_play")):
+                ws.teaching_playing = not ws.teaching_playing
+                if ws.teaching_playing and cur_idx >= n_frames - 1:
+                    ws.teaching_step = 0
+                st.rerun()
+            if b3.button("Next ▶", disabled=(cur_idx >= n_frames - 1), width="stretch", key=_ws_key(active_id, "t_next")):
+                ws.teaching_playing = False
+                ws.teaching_step = min(n_frames - 1, cur_idx + 1)
+                st.rerun()
+            slider_val = b4.slider(
+                f"Jump to step (1–{n_frames})",
+                min_value=1,
+                max_value=max(2, n_frames),
+                value=cur_idx + 1,
+                key=_ws_key(active_id, f"t_slider_{chosen_algo}_{cur_idx}"),
+            )
+            if slider_val - 1 != cur_idx:
+                ws.teaching_playing = False
+                ws.teaching_step = min(n_frames - 1, slider_val - 1)
+                st.rerun()
+
+            frame = tr.frames[cur_idx]
+            st.markdown(
+                f'<div class="step-caption">Step {cur_idx + 1} of {n_frames}: {frame.caption}</div>',
+                unsafe_allow_html=True,
+            )
+
+            col_flow, col_vis = st.columns([0.9, 2.1])
+            with col_flow:
+                st.plotly_chart(plot_teaching_flowchart(tr.stages, frame.stage_idx), width="stretch")
+            with col_vis:
+                if frame.detail.get("kind") == "kalman_step":
+                    st.plotly_chart(plot_kalman_step_frame(frame.detail), width="stretch")
+                else:
+                    st.plotly_chart(
+                        plot_teaching_graph_frame(
+                            tr.variables,
+                            frame.adj,
+                            frame.undecided,
+                            highlight_edge=frame.highlight_edge,
+                            highlight_kind=frame.highlight_kind,
+                            highlight_cond=frame.highlight_cond,
+                            title=f"{tr.method_name} [{tr.data_type}] — Graph at Step {cur_idx + 1}/{n_frames}",
+                        ),
+                        width="stretch",
+                    )
+                    if frame.detail.get("kind") == "granger_residuals":
+                        st.plotly_chart(plot_granger_residuals_frame(frame.detail), width="stretch")
+                    elif frame.detail.get("kind") == "event_shifts":
+                        st.plotly_chart(plot_event_shifts_frame(frame.detail), width="stretch")
+
+            with st.expander(f"Show all tests ({len(tr.all_tests)} rows)", expanded=False):
+                st.dataframe(pd.DataFrame(tr.all_tests), width="stretch", hide_index=True)
+
+            if ws.teaching_playing:
+                if cur_idx < n_frames - 1:
+                    time.sleep(0.85)
+                    ws.teaching_step = cur_idx + 1
+                    st.rerun()
+                else:
+                    ws.teaching_playing = False
+
+
+elif active_tab == "Why?":
+    st.subheader(f"Why each method works or fails on Step {current_switches.step_id}")
+    st.caption("Each card summarizes the method in 4 lines, followed by a live diagnosis for this workspace's switches.")
+    done_map = ws.method_results if data_is_fresh else {}
+
+    card_methods = [m for m in ALL_DISCOVERY_METHODS if m in METHOD_CARDS]
+    cols_why = st.columns(2)
+    for idx, m_name in enumerate(card_methods):
+        card = METHOD_CARDS[m_name]
+        diag = diagnose_broken_assumption(m_name, current_switches)
+        live_score_str = ""
+        if m_name in done_map and done_map[m_name].status == "done" and data_is_fresh and ws.sim_result is not None:
+            sc = score_graph(done_map[m_name].adj, ws.sim_result.truth, done_map[m_name].undecided)
+            live_score_str = (
+                f" — <b>This run:</b> F1 strict = {sc.f1_strict:.2f}, F1 lenient = {sc.f1_lenient:.2f} "
+                f"(F={sc.found}, W={sc.wrong}, C={sc.chain}, M={sc.missed})"
+            )
+
+        with cols_why[idx % 2]:
+            st.markdown(
+                f"""
+                <div class="method-card">
+                    <h4>{method_label(m_name)}</h4>
+                    <p><b>How it works:</b> {card['how']}</p>
+                    <p><b>Assumes:</b> {card['assumes']}</p>
+                    <p><b>Outputs:</b> {card['outputs']}</p>
+                    <p><b>Main weakness:</b> {card['weakness']}</p>
+                    <p style="margin-top:0.5rem;padding-top:0.4rem;border-top:1px solid #EEF2F7;color:{COLORS['found']};">
+                        <b>Step {current_switches.step_id} diagnosis:</b> {diag}{live_score_str}
+                    </p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+
+elif active_tab == "Bridge":
+    st.subheader("Bridge: Adjacency Matrices, Dynamic Bayesian Networks, and HMMs")
+
+    st.markdown("### Panel A — VAR Coefficient Matrix (Weighted Adjacency) vs True Adjacency")
+    st.write(
+        "A linear VAR(1) coefficient matrix is simply a weighted adjacency matrix where entry `(i, j)` measures how strongly `i[t-1]` drives `j[t]`. "
+        "Comparing its magnitudes side-by-side with the binary true adjacency matrix shows how regression weights encode causal structure (and where lag-0 or feedback links leak)."
+    )
+    if not data_is_fresh or current_switches.static or ws.sim_result is None:
+        st.info("Simulate any time-series step (Steps 2–8) to compare the VAR(1) matrix with the true adjacency matrix.")
+    else:
+        sim_res = ws.sim_result
+        var_res = ws.method_results.get("Granger") or ws.bridge_var_result
+        if var_res is None:
+            if st.button("Compute VAR coefficient matrix (Panel A)", key=_ws_key(active_id, "bridge_var_btn")):
+                ws.bridge_var_result = run_method("Granger", sim_res)
+                st.rerun()
+        else:
+            c_a1, c_a2 = st.columns(2)
+            with c_a1:
+                st.plotly_chart(
+                    plot_weighted_matrix(
+                        var_res.weights,
+                        var_res.variables,
+                        var_res.variables,
+                        title="VAR Lag-1 Coefficient Matrix",
+                        subtitle="Rows = cause (t-1), columns = effect (t)",
+                    ),
+                    width="stretch",
+                )
+            with c_a2:
+                obs_true = sim_res.truth.submatrix_observed(sim_res.truth.direct_adj).astype(float)
+                st.plotly_chart(
+                    plot_weighted_matrix(
+                        obs_true,
+                        sim_res.truth.observed_vars,
+                        sim_res.truth.observed_vars,
+                        title="True Direct Adjacency Matrix",
+                        subtitle="Rows = cause, columns = effect (1 = direct arrow)",
+                    ),
+                    width="stretch",
+                )
+
+    st.divider()
+    st.markdown("### Panel B — Graph Surgery Demo: `do(X)` Cuts All Incoming Arrows")
+    st.write(
+        "Setting a variable by intervention `do(X = x)` replaces its physical equation, which zeros column `X` of the adjacency matrix. "
+        "**An intervention cuts all arrows into X**, severing any upstream confounding or feedback into `X` while preserving its downstream effects."
+    )
+    do_var = st.selectbox(
+        "Pick a variable X for do(X)",
+        options=current_truth.variables,
+        index=current_truth.variables.index("u") if "u" in current_truth.variables else 0,
+        key=_ws_key(active_id, "bridge_do_var"),
+    )
+    do_idx = current_truth.idx(do_var)
+    adj_before = current_truth.direct_adj.astype(float)
+    adj_after = do_cut_matrix(current_truth.direct_adj, do_idx).astype(float)
+    cb1, cb2 = st.columns(2)
+    with cb1:
+        st.plotly_chart(
+            plot_weighted_matrix(adj_before, current_truth.variables, current_truth.variables, f"Before do({do_var})"),
+            width="stretch",
+        )
+    with cb2:
+        st.plotly_chart(
+            plot_weighted_matrix(adj_after, current_truth.variables, current_truth.variables, f"After do({do_var}) — column '{do_var}' zeroed"),
+            width="stretch",
+        )
+
+    if st.button(f"Simulate do({do_var} = +1.0) at t = 150 vs baseline", key=_ws_key(active_id, "bridge_do_btn")):
+        sw_demo = SimSwitches(**{**current_switches.to_dict(), "N": 300, "static": False})
+        r_base = simulate(sw_demo)
+        r_do = simulate(sw_demo, do_interventions={do_var: (150, 1.0)})
+        fig_do = go.Figure()
+        t_ax = np.arange(300)
+        for v_plot in ["v", "w", "T", "u"]:
+            if v_plot in r_base.data_full.columns:
+                diff = r_do.data_full[v_plot].to_numpy() - r_base.data_full[v_plot].to_numpy()
+                fig_do.add_trace(go.Scatter(x=t_ax, y=diff, mode="lines", name=f"Δ {v_plot}"))
+        fig_do.add_vline(x=150, line_dash="dash", line_color=COLORS["wrong"])
+        fig_do.update_layout(
+            title=f"Effect of do({do_var} = +1.0) at t = 150 (Intervened minus Twin Baseline)",
+            xaxis_title="Sample index t",
+            yaxis_title="Change relative to twin",
+            plot_bgcolor="#FFFFFF",
+            paper_bgcolor="#FFFFFF",
+            height=300,
+        )
+        st.plotly_chart(fig_do, width="stretch")
+
+    st.divider()
+    st.markdown("### Panel C — Unrolled Dynamic Bayesian Network (Two Time Slices)")
+    st.write(
+        "Unrolling a time-series system across slices `t − 1 → t` turns any cyclic feedback summary graph (`T → y → u → w → T`) into an acyclic Dynamic Bayesian Network. "
+        "Lag-0 mechanisms (`T → y`, `y → u`) act vertically within slice `t`, while lag-1/lag-d dynamics cross cleanly from `t − 1` to `t`."
+    )
+    st.plotly_chart(plot_dbn_unrolled(current_truth, current_switches), width="stretch")
+
+    st.divider()
+    st.markdown("### Panel D — Hidden State (Kalman Filter) & Discrete Mode (Step 6b HMM)")
+    st.write(
+        "When web tension `T` is unmeasured, the state-transition matrix `A` (hidden → next hidden) and measurement matrix `C` (hidden → sensor) are the weighted adjacency matrices of a linear-Gaussian state-space DBN. "
+        "In contrast, a Hidden Markov Model's 2×2 transition matrix links discrete latent *states* (healthy vs worn), not physical *variables*, so it is not a causal graph by itself."
+    )
+    if not data_is_fresh or current_switches.static or ws.sim_result is None:
+        st.info("Simulate any time-series step (especially Step 6) to run the Kalman state-space recovery and optional Step 6b HMM.")
+    else:
+        sim_res = ws.sim_result
+        col_kbtn, col_hbtn = st.columns(2)
+        if col_kbtn.button("Run Kalman filter (recover hidden T)", width="stretch", key=_ws_key(active_id, "bridge_kf_btn")):
+            ws.bridge_kalman_result = run_kalman_tension(sim_res)
+        if col_hbtn.button("Run Step 6b 2-state HMM (EXPLORATORY)", width="stretch", key=_ws_key(active_id, "bridge_hmm_btn")):
+            sw_6b = SimSwitches(**{**current_switches.to_dict(), "hmm_wear_on": True})
+            sim_6b = simulate(sw_6b) if not current_switches.hmm_wear_on else sim_res
+            ws.bridge_hmm_result = run_hmm_roller_wear(sim_6b)
+
+        kf_res = ws.bridge_kalman_result
+        if kf_res is not None:
+            st.plotly_chart(plot_kalman_recovery(kf_res), width="stretch")
+            cm1, cm2 = st.columns(2)
+            with cm1:
+                st.plotly_chart(
+                    plot_weighted_matrix(
+                        kf_res["A_mat"],
+                        kf_res["state_labels"],
+                        kf_res["state_labels"],
+                        title="State Transition Matrix A",
+                        subtitle="Hidden state(t-1) → Hidden state(t) (row=effect, col=cause in x_t = A x_{t-1})",
+                    ),
+                    width="stretch",
+                )
+            with cm2:
+                st.plotly_chart(
+                    plot_weighted_matrix(
+                        kf_res["C_mat"],
+                        kf_res["obs_labels"],
+                        kf_res["state_labels"],
+                        title="Measurement Matrix C",
+                        subtitle="Hidden state(t) → Recorded observation(t) (y_t = C x_t)",
+                    ),
+                    width="stretch",
+                )
+
+        hmm_res = ws.bridge_hmm_result
+        if hmm_res is not None:
+            st.markdown("#### Step 6b (`EXPLORATORY`) — 2-State Gaussian HMM on Upstream Roller `v` Residuals")
+            ch1, ch2 = st.columns([2.0, 1.0])
+            with ch1:
+                st.plotly_chart(plot_hmm_decoding(hmm_res), width="stretch")
+            with ch2:
+                st.plotly_chart(
+                    plot_weighted_matrix(
+                        hmm_res["transmat_learned"],
+                        hmm_res["state_names"],
+                        hmm_res["state_names"],
+                        title="Learned 2×2 HMM Transition Matrix",
+                        subtitle="P(state t | state t-1) — links states, not variables",
+                        height=330,
+                    ),
+                    width="stretch",
+                )
+
+
+# ===========================================================================
+# GROUP 2 — RESULTS
+# ===========================================================================
+elif active_tab == "Graphs":
+    _render_color_legend()
+    view_mode = st.radio(
+        "Display mode",
+        options=["Adjacency matrices", "Network view"],
+        horizontal=True,
+        key=_ws_key(active_id, "graphs_view_mode"),
+    )
+
+    if not data_is_fresh or ws.sim_result is None:
         st.info("Press **Simulate** first, then tick methods and press **Run selected methods**.")
         truth_st = build_full_status_matrix(current_truth, is_truth_matrix=True)
         fig_t = (
@@ -762,8 +1388,8 @@ with tab_graphs:
         )
         st.plotly_chart(fig_t, width="content")
     else:
-        sim_res = st.session_state["sim_result"]
-        done_map = st.session_state["method_cache"].get(current_sig, {})
+        sim_res = ws.sim_result
+        done_map = ws.method_results
 
         panels: List[Dict[str, Any]] = [
             {
@@ -797,7 +1423,7 @@ with tab_graphs:
             )
 
         if len(panels) == 1:
-            st.info("No methods have been run on this simulation yet. Tick methods in the sidebar and click **Run selected methods**.")
+            st.info("No methods have been run in this workspace yet. Tick methods in the sidebar and click **Run selected methods**.")
 
         ncols = 3
         for row_start in range(0, len(panels), ncols):
@@ -823,6 +1449,21 @@ with tab_graphs:
                         )
                     st.plotly_chart(fig, width="stretch")
 
+        if len(panels) > 1:
+            stamp_line = format_stamp_one_line(ws.stamp)
+            png_bytes = export_adjacency_grid_png_bytes(
+                sim_res.truth,
+                [(p["title"], p["status_mat"], p["caption"]) for p in panels],
+                suptitle=f"{ws.name} (Step {current_switches.step_id}, Seed {current_switches.seed})",
+                stamp_line=stamp_line,
+            )
+            st.download_button(
+                "⬇ Download matrices PNG (with stamp)",
+                data=png_bytes,
+                file_name=f"matrices_{ws.switches.step_id}_seed{ws.switches.seed}.png",
+                mime="image/png",
+            )
+
         not_run = [method_label(m) for m in ALL_DISCOVERY_METHODS if m not in done_map]
         failed = [f"{method_label(m)} ({done_map[m].notes})" for m in done_map if done_map[m].status != "done"]
         if failed:
@@ -830,16 +1471,14 @@ with tab_graphs:
         if not_run:
             st.caption("Not run yet: " + ", ".join(not_run))
 
-# ===========================================================================
-# TAB 4: SCORES
-# ===========================================================================
-with tab_scores:
-    st.subheader(f"Current single-run scores (seed {current_switches.seed})")
-    if not data_is_fresh:
+
+elif active_tab == "Scores":
+    st.subheader(f"Current single-run scores — {ws.name} (seed {current_switches.seed})")
+    if not data_is_fresh or ws.sim_result is None:
         st.info("Press **Simulate** and **Run selected methods** to compute single-run scores.")
     else:
-        sim_res = st.session_state["sim_result"]
-        done_map = st.session_state["method_cache"].get(current_sig, {})
+        sim_res = ws.sim_result
+        done_map = ws.method_results
         score_map: Dict[str, ScoreSummary] = {}
         table_rows: List[Dict[str, Any]] = []
 
@@ -885,18 +1524,44 @@ with tab_scores:
             )
 
         if not score_map:
-            st.info("No methods have finished yet for this simulation. Tick methods and click **Run selected methods**.")
+            st.info("No methods have finished yet for this workspace. Tick methods and click **Run selected methods**.")
         else:
             plot_scores = dict(score_map)
-            if "Baseline: all" not in plot_scores:
-                b_all = run_method("Baseline: all", sim_res)
-                plot_scores["Baseline: all"] = score_graph(b_all.adj, sim_res.truth, b_all.undecided)
-            if "Baseline: empty" not in plot_scores:
-                b_emp = run_method("Baseline: empty", sim_res)
-                plot_scores["Baseline: empty"] = score_graph(b_emp.adj, sim_res.truth, b_emp.undecided)
+            for bname in ("Baseline: all", "Baseline: empty"):
+                if bname not in plot_scores:
+                    bres = run_method(bname, sim_res)
+                    bsc = score_graph(bres.adj, sim_res.truth, bres.undecided)
+                    plot_scores[bname] = bsc
+                    table_rows.append(
+                        {
+                            "Method": bname,
+                            "Data type": "any",
+                            "Status": "baseline",
+                            "Found": bsc.found,
+                            "Wrong": bsc.wrong,
+                            "Chain": bsc.chain,
+                            "Missed": bsc.missed,
+                            "Undecided": bsc.undecided,
+                            "Precision (strict)": round(bsc.precision_strict, 3),
+                            "Recall": round(bsc.recall_strict, 3),
+                            "F1 strict": round(bsc.f1_strict, 3),
+                            "F1 lenient": round(bsc.f1_lenient, 3),
+                            "Ancestral F1": round(bsc.ancestral_f1, 3),
+                            "SHD": bsc.shd,
+                            "Runtime (s)": 0.0,
+                            "Notes": bres.notes,
+                        }
+                    )
 
             st.plotly_chart(plot_f1_bar_chart(plot_scores), width="stretch")
-            st.dataframe(pd.DataFrame(table_rows), width="stretch", hide_index=True)
+            scores_df = pd.DataFrame(table_rows)
+            st.dataframe(scores_df, width="stretch", hide_index=True)
+            st.download_button(
+                "⬇ Download scores CSV (with stamp)",
+                data=dataframe_to_stamped_csv(scores_df, format_stamp_one_line(ws.stamp)),
+                file_name=f"scores_step{ws.switches.step_id}_seed{ws.switches.seed}.csv",
+                mime="text/csv",
+            )
 
     st.divider()
     st.subheader("Saved 20-seed benchmark results (seeds 42–61)")
@@ -960,393 +1625,10 @@ with tab_scores:
                 )
                 st.dataframe(disp, width="stretch", hide_index=True)
             else:
-                st.info(f"No saved discovery benchmark table for Step `{current_switches.step_id}` (see Tab 8 for Step 7 root cause).")
+                st.info(f"No saved discovery benchmark table for Step `{current_switches.step_id}` (see Root cause tab for Step 7).")
 
-# ===========================================================================
-# TAB 5: WHY? (METHOD CARDS)
-# ===========================================================================
-with tab_why:
-    st.subheader(f"Why each method works or fails on Step {current_switches.step_id}")
-    st.caption("Each card summarizes the method in 4 lines, followed by a live diagnosis for the currently selected switches.")
-    done_map = st.session_state["method_cache"].get(current_sig, {}) if data_is_fresh else {}
 
-    card_methods = [m for m in ALL_DISCOVERY_METHODS if m in METHOD_CARDS]
-    cols_why = st.columns(2)
-    for idx, m_name in enumerate(card_methods):
-        card = METHOD_CARDS[m_name]
-        diag = diagnose_broken_assumption(m_name, current_switches)
-        live_score_str = ""
-        if m_name in done_map and done_map[m_name].status == "done" and data_is_fresh:
-            sc = score_graph(done_map[m_name].adj, st.session_state["sim_result"].truth, done_map[m_name].undecided)
-            live_score_str = (
-                f" — <b>This run:</b> F1 strict = {sc.f1_strict:.2f}, F1 lenient = {sc.f1_lenient:.2f} "
-                f"(F={sc.found}, W={sc.wrong}, C={sc.chain}, M={sc.missed})"
-            )
-
-        with cols_why[idx % 2]:
-            st.markdown(
-                f"""
-                <div class="method-card">
-                    <h4>{method_label(m_name)}</h4>
-                    <p><b>How it works:</b> {card['how']}</p>
-                    <p><b>Assumes:</b> {card['assumes']}</p>
-                    <p><b>Outputs:</b> {card['outputs']}</p>
-                    <p><b>Main weakness:</b> {card['weakness']}</p>
-                    <p style="margin-top:0.5rem;padding-top:0.4rem;border-top:1px solid #EEF2F7;color:{COLORS['found']};">
-                        <b>Step {current_switches.step_id} diagnosis:</b> {diag}{live_score_str}
-                    </p>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-# ===========================================================================
-# TAB 6: HOW IT WORKS (STEP-BY-STEP VISUAL ALGORITHM EXPLAINER)
-# ===========================================================================
-with tab_how:
-    st.subheader("How it works — step-by-step algorithm walkthrough")
-    if not data_is_fresh:
-        st.info("Press **Simulate** in the sidebar first so the step-by-step walkthrough runs on the current step's data.")
-    else:
-        sim_res = st.session_state["sim_result"]
-        obs_vars = sim_res.truth.observed_vars
-
-        teaching_options = [
-            "PC",
-            "Granger",
-            "Event study (placebo)",
-            "Event study (actuators only, placebo)",
-            "PCMCI+",
-            "DirectLiNGAM",
-            "Kalman filter",
-        ]
-        # Filter options neatly by static vs time series while allowing PC / DirectLiNGAM with warning
-        col_sel, col_opt, col_go = st.columns([1.4, 1.4, 1.0])
-        with col_sel:
-            chosen_algo = st.selectbox(
-                "Algorithm to animate",
-                options=teaching_options,
-                format_func=lambda m: f"{m} [{METHOD_DATA_TYPE.get(m, 'time series')}]",
-            )
-        focus_pair = None
-        with col_opt:
-            if chosen_algo == "Granger" and len(obs_vars) >= 2:
-                c_src, c_dst = st.columns(2)
-                def_src = obs_vars.index("v") if "v" in obs_vars else 0
-                def_dst = obs_vars.index("T") if "T" in obs_vars else min(1, len(obs_vars) - 1)
-                f_src = c_src.selectbox("Focus cause", obs_vars, index=def_src)
-                f_dst = c_dst.selectbox("Focus effect", obs_vars, index=def_dst)
-                focus_pair = (f_src, f_dst)
-            else:
-                st.caption("Uses the current simulated dataset (seed " + str(current_switches.seed) + ").")
-
-        algo_needs_ts = chosen_algo in (
-            "Granger",
-            "Event study (placebo)",
-            "Event study (actuators only, placebo)",
-            "PCMCI+",
-            "Kalman filter",
-        )
-        algo_disabled = algo_needs_ts and current_switches.static
-        if algo_disabled:
-            st.warning(f"`{chosen_algo}` requires time-series data — switch off 'Static version' or pick Step 2–8.")
-        elif METHOD_DATA_TYPE.get(chosen_algo) == "i.i.d." and not current_switches.static:
-            st.warning(f"⚠️ `{chosen_algo} [i.i.d.]` ignores time order on this time-series step.")
-
-        trace_key = (current_sig, chosen_algo, focus_pair)
-        with col_go:
-            st.write("")
-            if st.button("▶ Build step-by-step trace", disabled=algo_disabled, width="stretch"):
-                with st.spinner(f"Tracing {chosen_algo}..."):
-                    if chosen_algo == "PC":
-                        tr = trace_pc(sim_res.data_obs)
-                        lib = run_method("PC", sim_res)
-                        tr.parity_matches, tr.parity_note = check_teaching_parity(tr, lib.adj, lib.undecided)
-                    elif chosen_algo == "Granger":
-                        tr = trace_granger(sim_res.data_obs, focus_pair=focus_pair)
-                        lib = run_method("Granger", sim_res)
-                        tr.parity_matches, tr.parity_note = check_teaching_parity(tr, lib.adj, lib.undecided)
-                    elif chosen_algo == "Event study (placebo)":
-                        iv = st.session_state.get("sim_interv_data")
-                        lib = run_method("Event study (placebo)", sim_res, interv_data=iv)
-                        iv_full = lib.extra.get("interv_data", iv)
-                        tr = trace_event_study(current_switches, mode="placebo", interv_data=iv_full)
-                        tr.parity_matches, tr.parity_note = check_teaching_parity(tr, lib.adj, lib.undecided)
-                    elif chosen_algo == "Event study (actuators only, placebo)":
-                        iv = st.session_state.get("sim_interv_data")
-                        lib = run_method("Event study (actuators only, placebo)", sim_res, interv_data=iv)
-                        iv_used = lib.extra.get("interv_data", iv)
-                        tr = trace_event_study(current_switches, mode="actuators_only", interv_data=iv_used)
-                        tr.parity_matches, tr.parity_note = check_teaching_parity(tr, lib.adj, lib.undecided)
-                    elif chosen_algo == "PCMCI+":
-                        tr = trace_pcmci_plus(sim_res.data_obs)
-                        lib = run_method("PCMCI+", sim_res)
-                        tr.parity_matches, tr.parity_note = check_teaching_parity(tr, lib.adj, lib.undecided)
-                    elif chosen_algo == "DirectLiNGAM":
-                        tr = trace_direct_lingam(sim_res.data_obs, seed=int(current_switches.seed))
-                        lib = run_method("DirectLiNGAM", sim_res)
-                        tr.parity_matches, tr.parity_note = check_teaching_parity(tr, lib.adj, lib.undecided)
-                    else:
-                        tr = trace_kalman(sim_res)
-
-                    st.session_state["teaching_cache"][trace_key] = tr
-                    st.session_state["teaching_active_key"] = trace_key
-                    st.session_state["teaching_step"] = 0
-                    st.session_state["teaching_playing"] = False
-                st.rerun()
-
-        tr: TeachingTrace | None = st.session_state["teaching_cache"].get(trace_key)
-        if tr is None:
-            st.info("Select an algorithm above and click **Build step-by-step trace** to start the visual walkthrough.")
-        else:
-            # Parity check banner (never hide mismatches!)
-            if tr.parity_matches is True:
-                st.success(f"Library parity check passed: {tr.parity_note}")
-            elif tr.parity_matches is False:
-                st.error(f"⚠️ Teaching vs Library mismatch: {tr.parity_note}")
-
-            n_frames = len(tr.frames)
-            cur_idx = min(int(st.session_state.get("teaching_step", 0)), n_frames - 1)
-
-            # Navigation controls: Back / Play-Pause / Next / Slider
-            b1, b2, b3, b4 = st.columns([0.8, 1.0, 0.8, 3.4])
-            if b1.button("◀ Back", disabled=(cur_idx <= 0), width="stretch"):
-                st.session_state["teaching_playing"] = False
-                st.session_state["teaching_step"] = max(0, cur_idx - 1)
-                st.rerun()
-            play_lbl = "⏸ Pause" if st.session_state["teaching_playing"] else "▶ Play"
-            if b2.button(play_lbl, width="stretch"):
-                st.session_state["teaching_playing"] = not st.session_state["teaching_playing"]
-                if st.session_state["teaching_playing"] and cur_idx >= n_frames - 1:
-                    st.session_state["teaching_step"] = 0
-                st.rerun()
-            if b3.button("Next ▶", disabled=(cur_idx >= n_frames - 1), width="stretch"):
-                st.session_state["teaching_playing"] = False
-                st.session_state["teaching_step"] = min(n_frames - 1, cur_idx + 1)
-                st.rerun()
-            slider_val = b4.slider(
-                f"Jump to step (1–{n_frames})",
-                min_value=1,
-                max_value=max(2, n_frames),
-                value=cur_idx + 1,
-            )
-            if slider_val - 1 != cur_idx:
-                st.session_state["teaching_playing"] = False
-                st.session_state["teaching_step"] = min(n_frames - 1, slider_val - 1)
-                st.rerun()
-
-            frame = tr.frames[cur_idx]
-            st.markdown(
-                f'<div class="step-caption">Step {cur_idx + 1} of {n_frames}: {frame.caption}</div>',
-                unsafe_allow_html=True,
-            )
-
-            col_flow, col_vis = st.columns([0.9, 2.1])
-            with col_flow:
-                st.plotly_chart(plot_teaching_flowchart(tr.stages, frame.stage_idx), width="stretch")
-            with col_vis:
-                if frame.detail.get("kind") == "kalman_step":
-                    st.plotly_chart(plot_kalman_step_frame(frame.detail), width="stretch")
-                else:
-                    st.plotly_chart(
-                        plot_teaching_graph_frame(
-                            tr.variables,
-                            frame.adj,
-                            frame.undecided,
-                            highlight_edge=frame.highlight_edge,
-                            highlight_kind=frame.highlight_kind,
-                            highlight_cond=frame.highlight_cond,
-                            title=f"{tr.method_name} [{tr.data_type}] — Graph at Step {cur_idx + 1}/{n_frames}",
-                        ),
-                        width="stretch",
-                    )
-                    if frame.detail.get("kind") == "granger_residuals":
-                        st.plotly_chart(plot_granger_residuals_frame(frame.detail), width="stretch")
-                    elif frame.detail.get("kind") == "event_shifts":
-                        st.plotly_chart(plot_event_shifts_frame(frame.detail), width="stretch")
-
-            with st.expander(f"Show all tests ({len(tr.all_tests)} rows)", expanded=False):
-                st.dataframe(pd.DataFrame(tr.all_tests), width="stretch", hide_index=True)
-
-            # Auto-advance when Play is active
-            if st.session_state["teaching_playing"]:
-                if cur_idx < n_frames - 1:
-                    time.sleep(0.85)
-                    st.session_state["teaching_step"] = cur_idx + 1
-                    st.rerun()
-                else:
-                    st.session_state["teaching_playing"] = False
-
-# ===========================================================================
-# TAB 7: BRIDGE — MATRICES, BAYESIAN NETWORKS, HMMS
-# ===========================================================================
-with tab_bridge:
-    st.subheader("Bridge: Adjacency Matrices, Dynamic Bayesian Networks, and HMMs")
-
-    # --- Panel A: VAR coefficient matrix vs True adjacency ---
-    st.markdown("### Panel A — VAR Coefficient Matrix (Weighted Adjacency) vs True Adjacency")
-    st.write(
-        "A linear VAR(1) coefficient matrix is simply a weighted adjacency matrix where entry `(i, j)` measures how strongly `i[t-1]` drives `j[t]`. "
-        "Comparing its magnitudes side-by-side with the binary true adjacency matrix shows how regression weights encode causal structure (and where lag-0 or feedback links leak)."
-    )
-    if not data_is_fresh or current_switches.static:
-        st.info("Simulate any time-series step (Steps 2–8) to compare the VAR(1) matrix with the true adjacency matrix.")
-    else:
-        sim_res = st.session_state["sim_result"]
-        done_map = st.session_state["method_cache"].get(current_sig, {})
-        var_res = done_map.get("Granger") or st.session_state["bridge_var_cache"].get(current_sig)
-        if var_res is None:
-            if st.button("Compute VAR coefficient matrix (Panel A)"):
-                st.session_state["bridge_var_cache"][current_sig] = run_method("Granger", sim_res)
-                st.rerun()
-        else:
-            c_a1, c_a2 = st.columns(2)
-            with c_a1:
-                st.plotly_chart(
-                    plot_weighted_matrix(
-                        var_res.weights,
-                        var_res.variables,
-                        var_res.variables,
-                        title="VAR Lag-1 Coefficient Matrix",
-                        subtitle="Rows = cause (t-1), columns = effect (t)",
-                    ),
-                    width="stretch",
-                )
-            with c_a2:
-                obs_true = sim_res.truth.submatrix_observed(sim_res.truth.direct_adj).astype(float)
-                st.plotly_chart(
-                    plot_weighted_matrix(
-                        obs_true,
-                        sim_res.truth.observed_vars,
-                        sim_res.truth.observed_vars,
-                        title="True Direct Adjacency Matrix",
-                        subtitle="Rows = cause, columns = effect (1 = direct arrow)",
-                    ),
-                    width="stretch",
-                )
-
-    st.divider()
-    # --- Panel B: do(X) graph surgery demo ---
-    st.markdown("### Panel B — Graph Surgery Demo: `do(X)` Cuts All Incoming Arrows")
-    st.write(
-        "Setting a variable by intervention `do(X = x)` replaces its physical equation, which zeros column `X` of the adjacency matrix. "
-        "**An intervention cuts all arrows into X**, severing any upstream confounding or feedback into `X` while preserving its downstream effects."
-    )
-    do_var = st.selectbox("Pick a variable X for do(X)", options=current_truth.variables, index=current_truth.variables.index("u") if "u" in current_truth.variables else 0)
-    do_idx = current_truth.idx(do_var)
-    adj_before = current_truth.direct_adj.astype(float)
-    adj_after = do_cut_matrix(current_truth.direct_adj, do_idx).astype(float)
-    cb1, cb2 = st.columns(2)
-    with cb1:
-        st.plotly_chart(
-            plot_weighted_matrix(adj_before, current_truth.variables, current_truth.variables, f"Before do({do_var})"),
-            width="stretch",
-        )
-    with cb2:
-        st.plotly_chart(
-            plot_weighted_matrix(adj_after, current_truth.variables, current_truth.variables, f"After do({do_var}) — column '{do_var}' zeroed"),
-            width="stretch",
-        )
-
-    if st.button(f"Simulate do({do_var} = +1.0) at t = 150 vs baseline"):
-        sw_demo = SimSwitches(**{**current_switches.to_dict(), "N": 300, "static": False})
-        r_base = simulate(sw_demo)
-        r_do = simulate(sw_demo, do_interventions={do_var: (150, 1.0)})
-        fig_do = go.Figure()
-        t_ax = np.arange(300)
-        for v_plot in ["v", "w", "T", "u"]:
-            if v_plot in r_base.data_full.columns:
-                diff = r_do.data_full[v_plot].to_numpy() - r_base.data_full[v_plot].to_numpy()
-                fig_do.add_trace(go.Scatter(x=t_ax, y=diff, mode="lines", name=f"Δ {v_plot}"))
-        fig_do.add_vline(x=150, line_dash="dash", line_color=COLORS["wrong"])
-        fig_do.update_layout(
-            title=f"Effect of do({do_var} = +1.0) at t = 150 (Intervened minus Twin Baseline)",
-            xaxis_title="Sample index t",
-            yaxis_title="Change relative to twin",
-            plot_bgcolor="#FFFFFF",
-            paper_bgcolor="#FFFFFF",
-            height=300,
-        )
-        st.plotly_chart(fig_do, width="stretch")
-
-    st.divider()
-    # --- Panel C: Unrolled DBN ---
-    st.markdown("### Panel C — Unrolled Dynamic Bayesian Network (Two Time Slices)")
-    st.write(
-        "Unrolling a time-series system across slices `t − 1 → t` turns any cyclic feedback summary graph (`T → y → u → w → T`) into an acyclic Dynamic Bayesian Network. "
-        "Lag-0 mechanisms (`T → y`, `y → u`) act vertically within slice `t`, while lag-1/lag-d dynamics cross cleanly from `t − 1` to `t`."
-    )
-    st.plotly_chart(plot_dbn_unrolled(current_truth, current_switches), width="stretch")
-
-    st.divider()
-    # --- Panel D: Step 6 Kalman & Step 6b HMM ---
-    st.markdown("### Panel D — Hidden State (Kalman Filter) & Discrete Mode (Step 6b HMM)")
-    st.write(
-        "When web tension `T` is unmeasured, the state-transition matrix `A` (hidden → next hidden) and measurement matrix `C` (hidden → sensor) are the weighted adjacency matrices of a linear-Gaussian state-space DBN. "
-        "In contrast, a Hidden Markov Model's 2×2 transition matrix links discrete latent *states* (healthy vs worn), not physical *variables*, so it is not a causal graph by itself."
-    )
-    if not data_is_fresh or current_switches.static:
-        st.info("Simulate any time-series step (especially Step 6) to run the Kalman state-space recovery and optional Step 6b HMM.")
-    else:
-        sim_res = st.session_state["sim_result"]
-        col_kbtn, col_hbtn = st.columns(2)
-        if col_kbtn.button("Run Kalman filter (recover hidden T)", width="stretch"):
-            st.session_state["bridge_kalman_cache"][current_sig] = run_kalman_tension(sim_res)
-        if col_hbtn.button("Run Step 6b 2-state HMM (EXPLORATORY)", width="stretch"):
-            sw_6b = SimSwitches(**{**current_switches.to_dict(), "hmm_wear_on": True})
-            sim_6b = simulate(sw_6b) if not current_switches.hmm_wear_on else sim_res
-            st.session_state["bridge_hmm_cache"][current_sig] = run_hmm_roller_wear(sim_6b)
-
-        kf_res = st.session_state["bridge_kalman_cache"].get(current_sig)
-        if kf_res is not None:
-            st.plotly_chart(plot_kalman_recovery(kf_res), width="stretch")
-            cm1, cm2 = st.columns(2)
-            with cm1:
-                st.plotly_chart(
-                    plot_weighted_matrix(
-                        kf_res["A_mat"],
-                        kf_res["state_labels"],
-                        kf_res["state_labels"],
-                        title="State Transition Matrix A",
-                        subtitle="Hidden state(t-1) → Hidden state(t) (row=effect, col=cause in x_t = A x_{t-1})",
-                    ),
-                    width="stretch",
-                )
-            with cm2:
-                st.plotly_chart(
-                    plot_weighted_matrix(
-                        kf_res["C_mat"],
-                        kf_res["obs_labels"],
-                        kf_res["state_labels"],
-                        title="Measurement Matrix C",
-                        subtitle="Hidden state(t) → Recorded observation(t) (y_t = C x_t)",
-                    ),
-                    width="stretch",
-                )
-
-        hmm_res = st.session_state["bridge_hmm_cache"].get(current_sig)
-        if hmm_res is not None:
-            st.markdown("#### Step 6b (`EXPLORATORY`) — 2-State Gaussian HMM on Upstream Roller `v` Residuals")
-            ch1, ch2 = st.columns([2.0, 1.0])
-            with ch1:
-                st.plotly_chart(plot_hmm_decoding(hmm_res), width="stretch")
-            with ch2:
-                st.plotly_chart(
-                    plot_weighted_matrix(
-                        hmm_res["transmat_learned"],
-                        hmm_res["state_names"],
-                        hmm_res["state_names"],
-                        title="Learned 2×2 HMM Transition Matrix",
-                        subtitle="P(state t | state t-1) — links states, not variables",
-                        height=330,
-                    ),
-                    width="stretch",
-                )
-
-# ===========================================================================
-# TAB 8: ROOT CAUSE (STEP 7)
-# ===========================================================================
-with tab_rc:
+elif active_tab == "Root cause":
     st.subheader("Step 7 — Root-Cause Analysis (Fingerprints vs Kalman-T vs Structural-Residual Graph RCA)")
     st.markdown(
         """
@@ -1360,7 +1642,7 @@ with tab_rc:
     )
 
     rc_b1, rc_b2 = st.columns(2)
-    if rc_b1.button("▶ Run Step 7 root-cause study (current seed)", width="stretch"):
+    if rc_b1.button("▶ Run Step 7 root-cause study (this workspace seed)", width="stretch", key=_ws_key(active_id, "rc_run_btn")):
         with st.spinner("Simulating 4 faults × 3 sizes × 30 runs + 50 no-fault runs and scoring..."):
             sw4_s = get_preset_switches("4", seed=current_switches.seed)
             sim4_s = simulate(sw4_s)
@@ -1369,16 +1651,16 @@ with tab_rc:
                 rg = run_method(m_g, sim4_s)
                 if rg.status == "done":
                     learned[m_g] = (rg.adj, rg.variables)
-            st.session_state["rc_live_cache"][current_switches.seed] = run_root_cause_study(
+            ws.rc_live_result = run_root_cause_study(
                 get_preset_switches("7", seed=current_switches.seed),
                 learned_graphs=learned,
             )
     if rc_b2.button("Load saved 20-seed Step 7 results", width="stretch"):
         st.session_state["show_saved_rc"] = True
 
-    rc_live = st.session_state["rc_live_cache"].get(current_switches.seed)
+    rc_live = ws.rc_live_result
     if rc_live is not None:
-        st.markdown(f"#### Single-seed Step 7 results (seed {current_switches.seed})")
+        st.markdown(f"#### Single-seed Step 7 results ({ws.name}, seed {current_switches.seed})")
         fp_rows = []
         for k, lbl in [
             ("fingerprint_no_T", "Observed without T (v_ref,v,u,w,y)"),
@@ -1468,3 +1750,255 @@ with tab_rc:
                     }
                 )
             st.dataframe(pd.DataFrame(gr20_rows), width="stretch", hide_index=True)
+
+
+# ===========================================================================
+# GROUP 3 — COMPARE & CHECK
+# ===========================================================================
+elif active_tab == "Compare":
+    st.subheader("Compare Workspaces Side by Side")
+
+    all_ids = list(workspaces.keys())
+    if len(all_ids) < 2:
+        st.info(
+            "Open at least **2 workspaces** to compare them side by side. "
+            "Use **➕ New** or **📋 Duplicate** in the sidebar Workspace Manager."
+        )
+    else:
+        with_results = [wid for wid in all_ids if len(workspaces[wid].done_methods()) > 0]
+        default_sel = with_results if len(with_results) >= 2 else all_ids
+        if "cmp_ws_multiselect" not in st.session_state:
+            st.session_state["cmp_ws_multiselect"] = list(default_sel)
+        else:
+            cleaned = [wid for wid in st.session_state["cmp_ws_multiselect"] if wid in workspaces]
+            if len(cleaned) < 2 and len(default_sel) >= 2:
+                cleaned = list(default_sel)
+            st.session_state["cmp_ws_multiselect"] = cleaned
+
+        sel_ids = st.multiselect(
+            "Workspaces to compare (choose 2 or more)",
+            options=all_ids,
+            format_func=lambda wid: f"{workspaces[wid].name} [{workspaces[wid].status_label()}]",
+            key="cmp_ws_multiselect",
+        )
+        sel_ws: List[Workspace] = [workspaces[wid] for wid in sel_ids if wid in workspaces]
+
+        if len(sel_ws) < 2:
+            st.warning("Select at least **2 workspaces** above.")
+        else:
+            # Reproducibility stamps for selected workspaces (Part B)
+            compare_stamp_line = format_compare_stamp_one_line([w.stamp for w in sel_ws])
+            with st.expander("Run details (reproducibility stamps for compared workspaces)", expanded=False):
+                st.code(compare_stamp_line, language=None)
+                for w in sel_ws:
+                    st.caption(f"**{w.name}** — `{format_stamp_one_line(w.stamp)}`")
+
+            # --- 1. Settings difference table ---
+            st.markdown("### 1. Settings differences")
+            show_all_settings = st.checkbox("Show all settings", value=False, key="cmp_show_all_settings")
+            diff_df, diff_labels = build_settings_diff_table(sel_ws, show_all=show_all_settings)
+            if diff_df.empty:
+                st.info("All selected workspaces currently have identical settings.")
+            else:
+                diff_set = set(diff_labels)
+
+                def _highlight_diff_row(row: pd.Series) -> List[str]:
+                    if row["Setting"] in diff_set:
+                        return ["background-color: #FFF9DB; font-weight: 600;" for _ in row]
+                    return ["" for _ in row]
+
+                st.dataframe(
+                    diff_df.style.apply(_highlight_diff_row, axis=1),
+                    width="stretch",
+                    hide_index=True,
+                )
+
+            # --- 2. Graphs side by side ---
+            st.divider()
+            st.markdown("### 2. Graphs side by side")
+            avail_methods = methods_run_in_any(sel_ws)
+            chosen_method: str | None = None
+            diff_info: Dict[str, Any] | None = None
+
+            if not avail_methods:
+                st.info("No methods have been run in the selected workspaces yet. Run at least one method in a workspace first.")
+            else:
+                if st.session_state.get("cmp_method_sel") not in avail_methods:
+                    st.session_state["cmp_method_sel"] = avail_methods[0]
+                g_c1, g_c2 = st.columns([1.6, 1.0])
+                chosen_method = g_c1.selectbox(
+                    "Method to compare",
+                    options=avail_methods,
+                    format_func=method_label,
+                    key="cmp_method_sel",
+                )
+                cmp_view = g_c2.radio(
+                    "Graph view",
+                    options=["Adjacency matrices", "Network view"],
+                    horizontal=True,
+                    key="cmp_graph_view",
+                )
+                _render_color_legend()
+
+                # Wrap into rows of 3 workspaces (Truth row above Method row)
+                for chunk_start in range(0, len(sel_ws), 3):
+                    chunk = sel_ws[chunk_start : chunk_start + 3]
+                    n_c = len(chunk)
+
+                    # Truth row
+                    t_cols = st.columns(n_c)
+                    for idx, w in enumerate(chunk):
+                        tg = w.current_truth()
+                        t_st = build_full_status_matrix(tg, is_truth_matrix=True)
+                        t_title = f"{w.name} — Truth"
+                        t_cap = f"Step {w.switches.step_id} · {len(tg.direct_edges)} direct edges"
+                        with t_cols[idx]:
+                            fig_t = (
+                                plot_adjacency_matrix(tg, t_st, w.switches, t_title, t_cap, height=340)
+                                if cmp_view == "Adjacency matrices"
+                                else plot_network_view(tg, t_st, w.switches, t_title, t_cap, height=340)
+                            )
+                            st.plotly_chart(fig_t, width="stretch", key=f"cmp_t_{w.ws_id}_{chosen_method}_{cmp_view}")
+
+                    # Method row
+                    m_cols = st.columns(n_c)
+                    for idx, w in enumerate(chunk):
+                        m_res = w.method_results.get(chosen_method) if w.data_is_fresh() else None
+                        with m_cols[idx]:
+                            if m_res is not None and m_res.status == "done" and w.sim_result is not None:
+                                sc = score_graph(m_res.adj, w.sim_result.truth, m_res.undecided)
+                                m_st = build_full_status_matrix(w.sim_result.truth, m_res.adj, m_res.undecided)
+                                m_title = f"{w.name} — {method_label(chosen_method)}"
+                                m_cap = f"F1={sc.f1_strict:.2f} · found {sc.found} · wrong {sc.wrong} · chain {sc.chain} · missed {sc.missed}"
+                                fig_m = (
+                                    plot_adjacency_matrix(
+                                        w.sim_result.truth, m_st, w.switches, m_title, m_cap,
+                                        method_lag_info=m_res.lag_info, height=360,
+                                    )
+                                    if cmp_view == "Adjacency matrices"
+                                    else plot_network_view(w.sim_result.truth, m_st, w.switches, m_title, m_cap, height=360)
+                                )
+                                st.plotly_chart(fig_m, width="stretch", key=f"cmp_m_{w.ws_id}_{chosen_method}_{cmp_view}")
+                            else:
+                                st.plotly_chart(
+                                    plot_not_run_placeholder(w.name, method_label(chosen_method), height=360),
+                                    width="stretch",
+                                    key=f"cmp_nr_{w.ws_id}_{chosen_method}",
+                                )
+
+                # --- 3. Difference matrix (exact 2 workspaces only) ---
+                if len(sel_ws) == 2 and chosen_method is not None:
+                    st.markdown("### 3. Difference matrix (A vs B)")
+                    diff_info = compute_two_workspace_diff(sel_ws[0], sel_ws[1], chosen_method)
+                    if diff_info.get("ready"):
+                        _render_diff_legend(sel_ws[0].name, sel_ws[1].name)
+                        d_left, d_right = st.columns([1.15, 1.0])
+                        with d_left:
+                            st.plotly_chart(
+                                plot_workspace_diff_matrix(diff_info, height=390),
+                                width="stretch",
+                                key=f"cmp_diff_{sel_ws[0].ws_id}_{sel_ws[1].ws_id}_{chosen_method}",
+                            )
+                        with d_right:
+                            cnt = diff_info["counts"]
+                            st.markdown(
+                                f"**A:** {sel_ws[0].name}  \n"
+                                f"**B:** {sel_ws[1].name}  \n"
+                                f"**Method:** {method_label(chosen_method)}\n\n"
+                                f"- **Same in both (`=`):** {cnt['same_both']} arrows\n"
+                                f"- **Only in A (`A`):** {cnt['only_a']} arrows\n"
+                                f"- **Only in B (`B`):** {cnt['only_b']} arrows"
+                            )
+                    else:
+                        st.info(diff_info.get("reason", "Run the selected method in both workspaces to view the difference matrix."))
+
+            # --- 4. Scores side by side ---
+            st.divider()
+            st.markdown("### 4. Scores side by side")
+            long_scores, wide_scores = build_compare_scores(sel_ws, include_baselines=True)
+            if long_scores.empty:
+                st.info("Simulate and run at least one method in the selected workspaces to compare scores.")
+            else:
+                metric_choice = st.radio(
+                    "Chart metric",
+                    options=["f1_strict", "f1_lenient", "shd"],
+                    format_func=lambda m: {"f1_strict": "F1 strict", "f1_lenient": "F1 lenient", "shd": "SHD (lower is better)"}[m],
+                    horizontal=True,
+                    key="cmp_score_metric",
+                )
+                st.plotly_chart(plot_compare_scores_bar(long_scores, metric=metric_choice), width="stretch")
+                st.caption("Table cells show: `F1 strict / F1 lenient (F=found W=wrong C=chain M=missed)`. Trivial baselines included.")
+                st.dataframe(wide_scores, width="stretch", hide_index=True)
+
+            # --- 5. Data side by side (optional toggle) ---
+            st.divider()
+            show_data_cmp = st.checkbox("Show data side by side (stacked signal comparison)", value=False, key="cmp_show_data")
+            if show_data_cmp:
+                sim_ws = [w for w in sel_ws if w.data_is_fresh() and w.sim_result is not None]
+                if not sim_ws:
+                    st.info("No simulated data in the selected workspaces yet.")
+                else:
+                    all_avail = [
+                        v
+                        for v in ALL_VARS
+                        if any(v in w.sim_result.data_full.columns for w in sim_ws)
+                    ]
+                    dc1, dc2 = st.columns([1.0, 2.0])
+                    cmp_var = dc1.selectbox(
+                        "Variable to plot",
+                        options=all_avail,
+                        index=all_avail.index("T") if "T" in all_avail else 0,
+                        key="cmp_data_var",
+                    )
+                    cmp_n = dc2.slider("Samples to display", 100, 2000, 600, step=100, key="cmp_data_n")
+                    st.plotly_chart(plot_compare_variable_timeseries(sim_ws, cmp_var, max_points=cmp_n), width="stretch")
+
+            # --- 6. Export comparison (CSV + PNG with reproducibility stamp) ---
+            st.divider()
+            st.markdown("### Export comparison (for slides & RR3)")
+            ex1, ex2 = st.columns(2)
+            with ex1:
+                if not long_scores.empty:
+                    csv_bytes = dataframe_to_stamped_csv(long_scores, compare_stamp_line)
+                    st.download_button(
+                        "⬇ Download score table (CSV, stamped)",
+                        data=csv_bytes,
+                        file_name="workspace_comparison_scores.csv",
+                        mime="text/csv",
+                        width="stretch",
+                    )
+                else:
+                    st.caption("Run at least one method to export scores CSV.")
+            with ex2:
+                if chosen_method is not None:
+                    png_bytes = export_compare_matrices_png_bytes(
+                        sel_ws,
+                        chosen_method,
+                        method_label(chosen_method),
+                        stamp_line=compare_stamp_line,
+                        diff_info=diff_info,
+                    )
+                    st.download_button(
+                        "⬇ Download side-by-side matrices (PNG, stamped)",
+                        data=png_bytes,
+                        file_name=f"workspace_comparison_{chosen_method.lower().replace(' ', '_')}.png",
+                        mime="image/png",
+                        width="stretch",
+                    )
+                else:
+                    st.caption("Select a run method above to export the side-by-side PNG.")
+
+
+elif active_tab == "Sweep":
+    st.subheader("Parameter Sweep (Part C1)")
+    st.info("Parameter Sweep will be added in **Part C** after you review Workspaces (Part A) and Reproducibility Stamps (Part B).")
+
+
+elif active_tab == "Stability":
+    st.subheader("Arrow Stability & Bootstrap (Part C2)")
+    st.info("Arrow Stability & Bootstrap will be added in **Part C** after you review Workspaces (Part A) and Reproducibility Stamps (Part B).")
+
+
+elif active_tab == "Verify":
+    st.subheader("Verification Checks (Part D)")
+    st.info("Verification Checks (RR3) will be added in **Part D**.")
