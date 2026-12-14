@@ -1,0 +1,291 @@
+"""Ground-truth causal graphs derived strictly from SimSwitches.
+
+Provides:
+- Direct summary adjacency matrix (rows = cause, columns = effect, no self-loops)
+- Lagged graph mapping (cause, effect) -> sorted list of lags (including self-loops)
+- Ancestral (total-effect / reachability) adjacency matrix (no self-loops)
+- Human-readable edge explanations for interactive plots and reports
+"""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Set, Tuple
+
+import numpy as np
+
+from config import ALL_VARS, SimSwitches
+
+
+@dataclass
+class TrueGraphResult:
+    """Container for ground-truth causal structures."""
+    variables: List[str]
+    observed_vars: List[str]
+    hidden_vars: List[str]
+    direct_adj: np.ndarray              # shape (V, V), int 0/1, diag = 0
+    ancestral_adj: np.ndarray           # shape (V, V), int 0/1, diag = 0
+    lagged_edges: Dict[Tuple[str, str], List[int]]
+    direct_edges: List[Tuple[str, str]]
+    notes: List[str] = field(default_factory=list)
+
+    def idx(self, var: str) -> int:
+        return self.variables.index(var)
+
+    def observed_indices(self) -> List[int]:
+        return [self.variables.index(v) for v in self.observed_vars]
+
+    def submatrix_observed(self, matrix: np.ndarray) -> np.ndarray:
+        idx = self.observed_indices()
+        return matrix[np.ix_(idx, idx)]
+
+    def shortest_path(self, src: str, dst: str) -> Optional[List[str]]:
+        """Shortest directed path from src to dst in the direct summary graph."""
+        if src == dst or src not in self.variables or dst not in self.variables:
+            return None
+        adj_list: Dict[str, List[str]] = {v: [] for v in self.variables}
+        for u, v in self.direct_edges:
+            adj_list[u].append(v)
+        q: deque[List[str]] = deque([[src]])
+        visited: Set[str] = {src}
+        while q:
+            path = q.popleft()
+            node = path[-1]
+            for nxt in adj_list[node]:
+                if nxt == dst:
+                    return path + [nxt]
+                if nxt not in visited:
+                    visited.add(nxt)
+                    q.append(path + [nxt])
+        return None
+
+
+def _add_edge(
+    lagged: Dict[Tuple[str, str], Set[int]],
+    src: str,
+    dst: str,
+    lag: int,
+) -> None:
+    lagged.setdefault((src, dst), set()).add(int(lag))
+
+
+def true_graph(switches: SimSwitches) -> TrueGraphResult:
+    """Compute direct, lagged, and ancestral causal graphs from switches."""
+    # 1. Active variables in canonical order
+    active_set: Set[str] = {"u", "v", "c", "w", "T", "y"}
+    if switches.F3_common_driver:
+        active_set.add("s")
+    if switches.F7_second_sensor:
+        active_set.add("y2")
+    if switches.F8_alarm_logic:
+        active_set.add("a")
+    if switches.disturbance_on:
+        active_set.add("h")
+
+    variables = [v for v in ALL_VARS if v in active_set]
+
+    # 2. Hidden vs observed
+    hidden_set: Set[str] = set()
+    if switches.disturbance_on and switches.hide_h:
+        hidden_set.add("h")
+    if switches.hide_v:
+        hidden_set.add("v")
+    if switches.hide_w:
+        hidden_set.add("w")
+    if switches.hide_c:
+        hidden_set.add("c")
+    if switches.hide_T:
+        hidden_set.add("T")
+    if switches.F3_common_driver and switches.hide_s:
+        hidden_set.add("s")
+
+    hidden_vars = [v for v in variables if v in hidden_set]
+    observed_vars = [v for v in variables if v not in hidden_set]
+
+    # 3. Direct & lagged edges
+    lagged_sets: Dict[Tuple[str, str], Set[int]] = {}
+    notes: List[str] = []
+
+    if switches.static:
+        _add_edge(lagged_sets, "u", "v", 0)
+        _add_edge(lagged_sets, "c", "w", 0)
+        _add_edge(lagged_sets, "v", "T", 0)
+        _add_edge(lagged_sets, "w", "T", 0)
+        _add_edge(lagged_sets, "T", "y", 0)
+
+        if switches.disturbance_on:
+            _add_edge(lagged_sets, "h", "v", 0)
+            _add_edge(lagged_sets, "h", "w", 0)
+        if switches.F3_common_driver:
+            _add_edge(lagged_sets, "s", "u", 0)
+            _add_edge(lagged_sets, "s", "c", 0)
+        if switches.F5_weak_link:
+            _add_edge(lagged_sets, "u", "w", 0)
+        if switches.F7_second_sensor:
+            _add_edge(lagged_sets, "T", "y2", 0)
+        if switches.F8_alarm_logic:
+            _add_edge(lagged_sets, "y", "a", 0)
+        if switches.F9_mult_nonlin and switches.disturbance_on:
+            _add_edge(lagged_sets, "h", "T", 0)
+    else:
+        d = int(switches.delay_d) if switches.F1_transport_delay else 1
+
+        # Core plant arrows
+        _add_edge(lagged_sets, "u", "v", 1)
+        _add_edge(lagged_sets, "c", "w", 1)
+        _add_edge(lagged_sets, "v", "T", d)
+        _add_edge(lagged_sets, "w", "T", d)
+        _add_edge(lagged_sets, "T", "y", 0)
+
+        # Autoregressive self-loops (kept in lagged_edges, excluded from summary matrix)
+        _add_edge(lagged_sets, "v", "v", 1)
+        _add_edge(lagged_sets, "w", "w", 1)
+        _add_edge(lagged_sets, "T", "T", 1)
+
+        if switches.disturbance_on:
+            _add_edge(lagged_sets, "h", "h", 1)
+            _add_edge(lagged_sets, "h", "v", 1)
+            _add_edge(lagged_sets, "h", "w", 1)
+
+        if switches.controller_closed:
+            _add_edge(lagged_sets, "c", "c", 1)
+            _add_edge(lagged_sets, "y", "c", 0)
+            _add_edge(lagged_sets, "y", "c", 1)
+
+        if switches.F3_common_driver:
+            _add_edge(lagged_sets, "s", "u", 0)
+            _add_edge(lagged_sets, "s", "c", 0)
+
+        if switches.F4_cancelling_ff and switches.controller_closed:
+            _add_edge(lagged_sets, "v", "c", 1)
+            notes.append(
+                "F4 cancels the total effect of v on T; multivariate time-series methods can still see the direct lag-1 arrow."
+            )
+
+        if switches.F5_weak_link:
+            _add_edge(lagged_sets, "u", "w", 1)
+
+        if switches.F6_near_det_sensor:
+            notes.append(
+                "F6 active: T -> y is still real, but sigma_y = 0.001 makes y nearly "
+                "deterministic so conditioning on y hides T's links."
+            )
+
+        if switches.F7_second_sensor:
+            _add_edge(lagged_sets, "T", "y2", 1)
+
+        if switches.F8_alarm_logic:
+            _add_edge(lagged_sets, "y", "a", 0)
+            if switches.controller_closed:
+                _add_edge(lagged_sets, "a", "c", 0)
+
+        if switches.F9_mult_nonlin and switches.disturbance_on:
+            _add_edge(lagged_sets, "h", "T", 1)
+
+    lagged_edges: Dict[Tuple[str, str], List[int]] = {
+        k: sorted(v) for k, v in lagged_sets.items()
+    }
+
+    # 4. Direct summary adjacency matrix (excluding self-loops)
+    n_vars = len(variables)
+    var_to_i = {v: i for i, v in enumerate(variables)}
+    direct_adj = np.zeros((n_vars, n_vars), dtype=int)
+    direct_edges: List[Tuple[str, str]] = []
+    for (src, dst) in lagged_edges:
+        if src != dst:
+            direct_adj[var_to_i[src], var_to_i[dst]] = 1
+            direct_edges.append((src, dst))
+
+    # 5. Ancestral (transitive closure, excluding self-loops)
+    ancestral_adj = direct_adj.copy().astype(bool)
+    for k in range(n_vars):
+        ancestral_adj |= ancestral_adj[:, k : k + 1] & ancestral_adj[k : k + 1, :]
+    np.fill_diagonal(ancestral_adj, False)
+    ancestral_adj = ancestral_adj.astype(int)
+
+    return TrueGraphResult(
+        variables=variables,
+        observed_vars=observed_vars,
+        hidden_vars=hidden_vars,
+        direct_adj=direct_adj,
+        ancestral_adj=ancestral_adj,
+        lagged_edges=lagged_edges,
+        direct_edges=sorted(direct_edges),
+        notes=notes,
+    )
+
+
+def do_cut_matrix(adj: np.ndarray, var_idx: int) -> np.ndarray:
+    """Graph surgery for do(X): zero the column of X (cut all incoming arrows)."""
+    out = adj.copy()
+    out[:, var_idx] = 0
+    return out
+
+
+def explain_cell(
+    src: str,
+    dst: str,
+    status: str,
+    truth: TrueGraphResult,
+    switches: SimSwitches,
+) -> str:
+    """Return a concise one-line causal explanation for a cell (src -> dst)."""
+    if src == dst:
+        lags = truth.lagged_edges.get((src, dst), [])
+        return f"Self-loop (lag {lags}); excluded from scoring." if lags else "Diagonal (excluded)."
+
+    if src in truth.hidden_vars or dst in truth.hidden_vars:
+        return f"Involves hidden variable ({src if src in truth.hidden_vars else dst}); unobserved by methods."
+
+    lags = truth.lagged_edges.get((src, dst), [])
+    path = truth.shortest_path(src, dst)
+
+    if status == "truth":
+        return f"True direct arrow (lag {lags})."
+
+    if status == "found":
+        return f"Correctly recovered direct arrow (lag {lags})."
+
+    if status == "missed":
+        if src == "v" and dst == "T" and switches.F4_cancelling_ff and switches.controller_closed:
+            return "F4 cancels the total effect of v on T; low-order/marginal screening can prune v -> T even though the direct lag-1 arrow exists."
+        if switches.F1_transport_delay and lags and max(lags) > 3:
+            return f"Missed: true transport delay d={max(lags)} exceeds small max-lag settings."
+        if src == "u" and dst == "w" and switches.F5_weak_link:
+            return "Missed weak frame-coupling arrow (gain 0.05)."
+        if switches.sampling_factor > 1:
+            return f"Missed: subsampling (k={switches.sampling_factor}) turns lag-1 physics into same-time links."
+        if switches.F6_near_det_sensor and (src in ("T", "y") or dst in ("T", "y")):
+            return "Missed: near-deterministic sensor y ≈ T breaks conditional independence tests (F6)."
+        return f"True direct arrow (lag {lags}) not drawn by this method."
+
+    if status == "chain":
+        via = " -> ".join(path) if path else f"{src} -> ... -> {dst}"
+        if path and any(n in truth.hidden_vars for n in path[1:-1]):
+            hid = [n for n in path[1:-1] if n in truth.hidden_vars]
+            return f"Shortcut chain via hidden {','.join(hid)} ({via})."
+        if switches.controller_closed and set(path or []) & {"c", "y"}:
+            return f"Indirect chain through feedback loop ({via})."
+        return f"Real indirect chain ({via})."
+
+    if status == "undecided":
+        if switches.disturbance_on and switches.hide_h and {src, dst} == {"v", "w"}:
+            return "Uncertain mark: correctly flags hidden common cause h between v and w."
+        if switches.static:
+            return "Markov-equivalent orientation: undirected without non-Gaussianity or time."
+        return "Method marked this pair as uncertain/undirected."
+
+    if status == "wrong":
+        if switches.disturbance_on and switches.hide_h and {src, dst} == {"v", "w"}:
+            return "False shortcut caused by hidden common cause h pushing both v and w."
+        if switches.F3_common_driver and switches.hide_s and {src, dst} == {"u", "c"}:
+            return "False link caused by hidden common speed reference s."
+        if switches.controller_closed:
+            return "Spurious arrow induced by closed-loop feedback coupling."
+        if switches.F10_nonstationary:
+            return "False link induced by shared non-stationary start-up trend (F10)."
+        if switches.F7_second_sensor and ("y2" in (src, dst)):
+            return "Misrouted arrow involving lagged proxy sensor y2 (F7)."
+        return "False arrow (no directed causal path in the true system)."
+
+    return "No arrow drawn and none in true direct graph."

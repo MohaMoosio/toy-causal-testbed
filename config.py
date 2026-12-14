@@ -1,0 +1,573 @@
+"""Central configuration for the toy causal test bed.
+
+All simulation parameters, presets, method hyperparameters, scoring constants,
+and plotting colours live here so nothing is tuned ad hoc.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+# ---------------------------------------------------------------------------
+# Paths (relative to this project folder, OS-agnostic via pathlib)
+# ---------------------------------------------------------------------------
+PROJECT_ROOT = Path(__file__).resolve().parent
+RESULTS_DIR = PROJECT_ROOT / "results"
+FIGURES_DIR = PROJECT_ROOT / "figures"
+
+# ---------------------------------------------------------------------------
+# Reproducibility
+# ---------------------------------------------------------------------------
+DEFAULT_SEED: int = 42
+BENCHMARK_SEEDS: List[int] = list(range(42, 62))  # 20 seeds: 42..61
+
+# ---------------------------------------------------------------------------
+# Variables & Metadata
+# ---------------------------------------------------------------------------
+ALL_VARS: List[str] = ["s", "u", "v", "c", "w", "T", "y", "y2", "a", "h"]
+CORE_VARS: List[str] = ["u", "v", "c", "w", "T", "y"]
+
+VAR_INFO: Dict[str, Dict[str, str]] = {
+    "s": {
+        "label": "Line-speed ref (s)",
+        "role": "Master speed reference shared by both drives (F3)",
+    },
+    "u": {
+        "label": "Upstream cmd (u)",
+        "role": "Upstream motor speed command (exogenous input)",
+    },
+    "v": {
+        "label": "Upstream speed (v)",
+        "role": "Upstream roller speed following u with lag",
+    },
+    "c": {
+        "label": "Controller cmd (c)",
+        "role": "Downstream motor command (input if open, PI output if closed)",
+    },
+    "w": {
+        "label": "Downstream speed (w)",
+        "role": "Downstream roller speed following c with lag",
+    },
+    "T": {
+        "label": "Web tension (T)",
+        "role": "Physical web tension driven by speed difference (w - v)",
+    },
+    "y": {
+        "label": "Tension sensor (y)",
+        "role": "Instantaneous tension sensor reading (T + noise)",
+    },
+    "y2": {
+        "label": "Proxy sensor (y2)",
+        "role": "Second tension sensor reading lagged by 1 step (F7)",
+    },
+    "a": {
+        "label": "PLC alarm (a)",
+        "role": "Binary alarm (1 if y > threshold) feeding PLC rule (F8)",
+    },
+    "h": {
+        "label": "Hidden disturbance (h)",
+        "role": "Slow drift (e.g. supply voltage) pushing both v and w",
+    },
+}
+
+# ---------------------------------------------------------------------------
+# Exact Colour Palette (Section 5 & Section 6)
+# ---------------------------------------------------------------------------
+COLORS: Dict[str, str] = {
+    "truth": "#0E2A52",      # Navy
+    "found": "#1E64C8",      # UGent blue
+    "missed": "#C5CEDA",     # Grey
+    "wrong": "#F2A65E",      # Orange
+    "chain": "#FFD200",      # UGent yellow
+    "undecided": "#9CC0EE",  # Light blue (drawn with hatch / dot)
+    "hidden": "#E6ECF5",     # Light grey-blue shading
+    "bg": "#FFFFFF",
+    "text": "#0E2A52",
+}
+
+# ---------------------------------------------------------------------------
+# Default Physical & Simulation Parameters
+# ---------------------------------------------------------------------------
+DEFAULT_PARAMS: Dict[str, Any] = {
+    # Time-series dynamics
+    "a_h": 0.95,
+    "a_v": 0.70,
+    "b_uv": 0.50,
+    "a_w": 0.70,
+    "b_cw": 0.50,
+    "a_T": 0.80,
+    "b_T": 0.60,
+    "g": 0.50,
+    # F2 overrides (Option 3: scale input gains by (1 - a_new)/(1 - a_old) to preserve DC gain)
+    "f2_a_v": 0.95,
+    "f2_a_w": 0.95,
+    "f2_a_T": 0.97,
+    "f2_scale_v": (1.0 - 0.95) / (1.0 - 0.70),  # 1/6 = 0.166667 -> b_uv=0.083333, g_v=0.083333
+    "f2_scale_w": (1.0 - 0.95) / (1.0 - 0.70),  # 1/6 = 0.166667 -> b_cw=0.083333, g_w=0.083333
+    "f2_scale_T": (1.0 - 0.97) / (1.0 - 0.80),  # 0.15 -> b_T=0.09
+    # Static dynamics (Step 1)
+    "static_b_uv": 0.80,
+    "static_b_cw": 0.80,
+    "static_b_T": 0.70,
+    # Controller defaults (unified across all closed-loop presets 4..8 after STOP gate A)
+    # Note: With F1 (d=4) + F2 (a_T=0.97, a_w=0.95), the mathematical infimum of max|eig|
+    # over all PI gains is 0.9740 (since open-loop a_T=0.97 > 0.95). Kp=0.40, Ki=0.015
+    # achieves max|eig|=0.9739 (4..7) and 0.9849 (4d, 8), max|x| <= 1.65x Step 4,
+    # 76-85% std(T) reduction, and <10% peak F4 cancellation on both 4b and 8.
+    "T_ref": 0.0,
+    "Kp": 0.40,
+    "Ki": 0.015,
+    # Noise
+    "sigma": 0.10,
+    "sigma_c": 0.02,           # closed-loop actuator noise e_c (breaks exact PI singularity)
+    "noise_type": "gaussian",  # "gaussian", "uniform", "laplace"
+    "sigma_m": 0.10,           # speed sensor noise when enabled
+    "sigma_y_det": 0.001,      # F6 near-deterministic sensor
+    "input_noise_sigma": 0.05, # small noise on exogenous random-step inputs
+    # Exogenous random-step generator
+    "step_hold_min": 50,
+    "step_hold_max": 150,
+    "s_hold_min": 150,
+    "s_hold_max": 300,
+    # Dependency feature parameters
+    "delay_d": 4,              # F1 transport delay (1..8)
+    "f3_c_gain": 0.50,         # F3 master speed gain into c
+    "f4_kf": None,             # F4 feedforward gain; None -> computed from equations
+    "f5_weak_gain": 0.05,      # F5 weak frame coupling u[t-1] -> w[t]
+    "f8_alarm_thresh": 1.0,    # F8 alarm threshold on y[t]
+    "f8_alarm_step": -0.5,     # F8 PLC step added to c[t] when a[t] == 1
+    "f9_mult_coeff": 0.50,     # F9 multiplicative modulation by h
+    "f10_ramp_target": 2.0,    # F10 ramp from 0 to 2 starting halfway through
+    # Length & burn-in
+    "N": 5000,
+    "burn_in": 200,
+    "stability_steps": 10000,
+    "stability_max_abs": 1e4,
+    # Interventions (Step 5)
+    "interv_step_size": 1.0,
+    "interv_n_repeats": 30,
+    "interv_n_placebos": 50,
+    "interv_run_length": 400,
+    "interv_step_min": 150,
+    "interv_step_max": 250,
+    # Step 6b (HMM roller wear mode)
+    "hmm_p_stay_healthy": 0.995,
+    "hmm_p_stay_worn": 0.990,
+    "hmm_worn_gain_factor": 0.50,
+    # Step 7 (Root cause faults)
+    "fault_n_runs": 30,
+    "fault_n_nofault": 50,
+    "fault_run_length": 400,
+    "fault_onset_min": 150,
+    "fault_onset_max": 250,
+    "fault_before_win": 30,
+    "fault_after_start": 5,
+    "fault_after_end": 45,
+    "fault_sizes": {
+        "small": {
+            "roller_wear": 0.425,       # gain drops 0.5 -> 0.425
+            "sensor_bias": 0.15,        # +0.15 on y
+            "downstream_slip": 0.425,   # gain drops 0.5 -> 0.425
+            "disturbance_burst": 0.50,  # +0.5 on h
+        },
+        "medium": {
+            "roller_wear": 0.35,        # gain drops 0.5 -> 0.35 (prompt default)
+            "sensor_bias": 0.30,        # +0.30 on y (prompt default)
+            "downstream_slip": 0.35,    # gain drops 0.5 -> 0.35 (prompt default)
+            "disturbance_burst": 1.00,  # +1.0 on h (prompt default)
+        },
+        "large": {
+            "roller_wear": 0.25,        # gain drops 0.5 -> 0.25
+            "sensor_bias": 0.60,        # +0.60 on y
+            "downstream_slip": 0.25,    # gain drops 0.5 -> 0.25
+            "disturbance_burst": 2.00,  # +2.0 on h
+        },
+    },
+}
+
+# ---------------------------------------------------------------------------
+# Method Hyperparameters (Section 4)
+# ---------------------------------------------------------------------------
+METHOD_CONFIG: Dict[str, Dict[str, Any]] = {
+    "PC": {
+        "indep_test": "fisherz",
+        "alpha": 0.01,
+    },
+    "FCI": {
+        "indep_test": "fisherz",
+        "alpha": 0.01,
+    },
+    "GES": {
+        "score_func": "local_score_BIC",
+    },
+    "DirectLiNGAM": {
+        "threshold": 0.05,
+    },
+    "Granger": {
+        "maxlags": 5,
+        "ic": "bic",
+        "alpha": 0.01,
+        "correction": "fdr_bh",  # Benjamini-Hochberg FDR
+    },
+    "VAR-LiNGAM": {
+        "lags": 2,
+        "threshold": 0.05,
+    },
+    "PCMCI+": {
+        "cond_ind_test": "ParCorr",
+        "tau_max": 3,
+        "pc_alpha": 0.01,
+    },
+    "PCMCI+ (ParCorr, matched)": {
+        "cond_ind_test": "ParCorr",
+        "tau_max": 1,
+        "pc_alpha": 0.05,
+        "max_samples": 400,    # exact matched budget with PCMCI+ (CMIknn) for fair Step 4e-nonlin comparison
+    },
+    "PCMCI+ (CMIknn)": {
+        "cond_ind_test": "CMIknn",
+        "tau_max": 1,
+        "pc_alpha": 0.05,
+        "knn": 0.1,
+        "shuffle_neighbors": 5,
+        "sig_samples": 30,
+        "max_samples": 400,    # default N=5000, tau_max=3 exceeds STOP gate B (5 min); capped here & noted in report
+    },
+    "LPCMCI": {
+        "cond_ind_test": "ParCorr",
+        "tau_max": 3,
+        "pc_alpha": 0.01,
+    },
+    "Event study (actuators only, placebo)": {
+        "before_win": 20,
+        "after_start": 2,
+        "after_end": 20,
+        "fdr_alpha": 0.05,
+    },
+    "Event study (placebo)": {
+        "before_win": 20,
+        "after_start": 2,
+        "after_end": 20,
+        "fdr_alpha": 0.05,
+    },
+    "Event study (twin, simulator only)": {
+        "before_win": 20,
+        "after_start": 2,
+        "after_end": 20,
+        "fdr_alpha": 0.05,
+    },
+    "Baseline: all": {},
+    "Baseline: empty": {},
+    "METHOD_TIMEOUT_SEC": 300,  # STOP gate B: 5 minutes
+}
+
+# Data-type compatibility tag for every method ("i.i.d." | "time series" | "any")
+METHOD_DATA_TYPE: Dict[str, str] = {
+    "PC": "i.i.d.",
+    "FCI": "i.i.d.",
+    "GES": "i.i.d.",
+    "DirectLiNGAM": "i.i.d.",
+    "DirectLiNGAM (Gaussian)": "i.i.d.",
+    "DirectLiNGAM (Laplace)": "i.i.d.",
+    "Granger": "time series",
+    "VAR-LiNGAM": "time series",
+    "PCMCI+": "time series",
+    "PCMCI+ (ParCorr, matched)": "time series",
+    "PCMCI+ (CMIknn)": "time series",
+    "LPCMCI": "time series",
+    "Event study (actuators only, placebo)": "time series",
+    "Event study (placebo)": "time series",
+    "Event study (twin, simulator only)": "time series",
+    "Baseline: all": "any",
+    "Baseline: empty": "any",
+}
+
+
+def method_tag(method_name: str) -> str:
+    """Return formatted data-type tag, e.g. '[time series]' or '[i.i.d.]'."""
+    dt = METHOD_DATA_TYPE.get(method_name, "any")
+    return f"[{dt}]"
+
+
+def method_label(method_name: str) -> str:
+    """Return method name with data-type tag for tables, captions, and checkboxes."""
+    dt = METHOD_DATA_TYPE.get(method_name, "any")
+    if dt == "any":
+        return method_name
+    return f"{method_name} [{dt}]"
+
+# ---------------------------------------------------------------------------
+# Simulation Switch Specification
+# ---------------------------------------------------------------------------
+@dataclass
+class SimSwitches:
+    """All boolean switches and tunable knobs for a simulation run."""
+    step_id: str = "2"
+    static: bool = False
+    controller_closed: bool = False
+    disturbance_on: bool = False
+    hide_h: bool = True
+    hide_v: bool = False
+    hide_w: bool = False
+    hide_c: bool = False
+    hide_T: bool = False
+    hide_s: bool = False
+    interventions_on: bool = False
+    faults_on: bool = False
+    hmm_wear_on: bool = False
+
+    # Extra switches (Section 2.1)
+    sampling_factor: int = 1
+    speed_sensor_noise: bool = False
+    nonlinear_tension: bool = False
+
+    # Dependency features F1-F10 (Section 2.1b)
+    F1_transport_delay: bool = False
+    delay_d: int = 4
+    F2_strong_self_dep: bool = False
+    F3_common_driver: bool = False
+    F4_cancelling_ff: bool = False
+    F5_weak_link: bool = False
+    F6_near_det_sensor: bool = False
+    F7_second_sensor: bool = False
+    F8_alarm_logic: bool = False
+    F9_mult_nonlin: bool = False
+    F10_nonstationary: bool = False
+
+    # Core numeric knobs exposed in UI
+    Kp: float = DEFAULT_PARAMS["Kp"]
+    Ki: float = DEFAULT_PARAMS["Ki"]
+    g: float = DEFAULT_PARAMS["g"]
+    a_h: float = DEFAULT_PARAMS["a_h"]
+    T_ref: float = DEFAULT_PARAMS["T_ref"]
+    sigma: float = DEFAULT_PARAMS["sigma"]
+    sigma_c: float = DEFAULT_PARAMS["sigma_c"]
+    noise_type: str = DEFAULT_PARAMS["noise_type"]
+    N: int = DEFAULT_PARAMS["N"]
+    seed: int = DEFAULT_SEED
+    f4_kf: Optional[float] = None  # None -> auto-computed from equations
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    def signature(self) -> tuple:
+        """Hashable signature for cache invalidation in the app."""
+        d = self.to_dict()
+        return tuple(sorted(d.items()))
+
+
+# ---------------------------------------------------------------------------
+# Feature Tooltips (used in Sidebar Advanced section)
+# ---------------------------------------------------------------------------
+FEATURE_TOOLTIPS: Dict[str, str] = {
+    "F1_transport_delay": "F1 Transport delay: web takes d steps (default 4) to travel between rollers; trips up small tau_max and static methods.",
+    "F2_strong_self_dep": "F2 Strong self-dependence: slow dynamics (0.95/0.97) create persistent trends that fool static methods.",
+    "F3_common_driver": "F3 Observed common driver (s): master speed reference drives both u and c; hiding s creates a false u-c link.",
+    "F4_cancelling_ff": "F4 Cancelling feedforward: c adds kf*v[t-1] so w tracks v and net effect v->T is near zero (faithfulness violation).",
+    "F5_weak_link": "F5 Weak link: small mechanical coupling +0.05*u[t-1] into w; tests sample-size limits.",
+    "F6_near_det_sensor": "F6 Near-deterministic sensor: sigma_y = 0.001 makes y nearly a copy of T, hurting conditional independence tests.",
+    "F7_second_sensor": "F7 Second sensor (y2): lagged proxy y2[t] = T[t-1] + noise; methods may route arrows through the wrong sensor.",
+    "F8_alarm_logic": "F8 On/off PLC alarm (a): binary alarm when y > 1.0 triggers -0.5 step in c; breaks Gaussian/linear assumptions.",
+    "F9_mult_nonlin": "F9 Multiplicative nonlinearity: tension term scales with (1 + 0.5*h); breaks linear methods.",
+    "F10_nonstationary": "F10 Non-stationarity: speed ramps from 0 to 2 halfway through the run (start-up); breaks stationarity.",
+}
+
+# ---------------------------------------------------------------------------
+# Step Presets (Section 3)
+# ---------------------------------------------------------------------------
+STEP_ORDER: List[str] = [
+    "1", "2", "2b", "3a", "3b", "3b-strong", "4", "4b", "4b-hidden", "4c", "4d", "4e-nonlin", "5", "6", "7", "8"
+]
+
+STEP_METADATA: Dict[str, Dict[str, Any]] = {
+    "1": {
+        "name": "Static chain and collider",
+        "adds": "Independent samples (no time lags), open loop, all six core variables observed.",
+        "watch_for": "PC and GES orient the collider v -> T <- w but leave the upstream edges undirected; DirectLiNGAM needs non-Gaussian noise to orient all arrows.",
+        "switches": dict(step_id="1", static=True),
+        "default_methods": ["PC", "FCI", "GES", "DirectLiNGAM", "Baseline: all", "Baseline: empty"],
+    },
+    "2": {
+        "name": "Add time",
+        "adds": "Discrete-time lag-1 dynamics with random-step inputs u and c, open loop, all six variables observed.",
+        "watch_for": "Time order resolves arrow directions: Granger (VAR) and PCMCI+ recover the causal chain cleanly, and VAR coefficients act as a weighted adjacency matrix.",
+        "switches": dict(step_id="2"),
+        "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "Baseline: all", "Baseline: empty"],
+    },
+    "2b": {
+        "name": "Slow logger",
+        "adds": "Subsampling by factor k = 5: the machine runs fast, but the data logger only keeps every 5th sample.",
+        "watch_for": "Lag-1 physical effects collapse into same-time correlations. Granger only checks lags >= 1 and misses them; PCMCI+ needs contemporaneous links.",
+        "switches": dict(step_id="2b", sampling_factor=5),
+        "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "Baseline: all", "Baseline: empty"],
+    },
+    "3a": {
+        "name": "Hidden mediator",
+        "adds": "Upstream roller speed v is unmeasured (hidden from the methods).",
+        "watch_for": "Methods draw a shortcut u -> T. This is a chain arrow (real indirect effect via v), shown in yellow — not an invented cause.",
+        "switches": dict(step_id="3a", hide_v=True),
+        "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "Baseline: all", "Baseline: empty"],
+    },
+    "3b": {
+        "name": "Hidden common cause",
+        "adds": "Slow disturbance h (g=0.5, a_h=0.95) pushes both v and w, but h is unmeasured (hidden).",
+        "watch_for": "There is no arrow between v and w, yet watching methods invent a false v-w link (orange). LPCMCI and FCI should mark uncertain confounders.",
+        "switches": dict(step_id="3b", disturbance_on=True, hide_h=True),
+        "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "LPCMCI", "FCI", "Baseline: all", "Baseline: empty"],
+    },
+    "3b-strong": {
+        "name": "Hidden common cause (strong/fast h)",
+        "adds": "Stronger, faster hidden disturbance h (g=1.0, a_h=0.70) pushes both v and w so lagged conditioning on v,w cannot absorb h.",
+        "watch_for": "Now even PCMCI+ is strongly confounded between v and w; compare directly against mild Step 3b (g=0.5, a_h=0.95).",
+        "switches": dict(step_id="3b-strong", disturbance_on=True, hide_h=True, g=1.0, a_h=0.70),
+        "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "LPCMCI", "FCI", "Baseline: all", "Baseline: empty"],
+    },
+    "4": {
+        "name": "Close the controller loop",
+        "adds": "Incremental PI controller feeds y back to c (plus actuator noise sigma_c=0.02), creating the cycle T -> y -> c -> w -> T.",
+        "watch_for": "Feedback links almost everything, making learned graphs dense with reverse arrows. The controller also hides tension shifts while moving c strongly.",
+        "switches": dict(step_id="4", controller_closed=True),
+        "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "LPCMCI", "Baseline: all", "Baseline: empty"],
+    },
+    "4b": {
+        "name": "Feedforward cancels (F4)",
+        "adds": "Closed loop plus speed feedforward c += 0.6*v[t-1] so w tracks v and cancels v's total effect on T.",
+        "watch_for": "Cancellation hides the pairwise / total effect of v on T, while multivariate methods that condition on the cancelling path (w, c) still detect the direct v -> T arrow.",
+        "switches": dict(step_id="4b", controller_closed=True, F4_cancelling_ff=True),
+        "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "Baseline: all", "Baseline: empty"],
+    },
+    "4b-hidden": {
+        "name": "Feedforward cancels (w, c hidden)",
+        "adds": "Step 4b with the cancelling path (w and c) unrecorded, leaving only u, v, T, y observed.",
+        "watch_for": "Without w and c to condition on, the direct v -> T arrow and the hidden cancelling path merge into the near-zero total effect, so even multivariate methods lose or weaken v -> T.",
+        "switches": dict(step_id="4b-hidden", controller_closed=True, F4_cancelling_ff=True, hide_w=True, hide_c=True),
+        "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "Baseline: all", "Baseline: empty"],
+    },
+    "4c": {
+        "name": "Alarms and logic (F8)",
+        "adds": "Closed loop plus binary PLC alarm a (1 when y > 1.0) that steps c by -0.5.",
+        "watch_for": "Mixed continuous + binary threshold logic (as in causRCA) breaks linear Gaussian assumptions in VAR/Granger and ParCorr.",
+        "switches": dict(step_id="4c", controller_closed=True, F8_alarm_logic=True),
+        "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "Baseline: all", "Baseline: empty"],
+    },
+    "4d": {
+        "name": "Delay, slow trends, start-up (F1+F2+F10)",
+        "adds": "Closed loop with 4-step web transport delay (F1), slow 0.95/0.97 states (F2), and a start-up ramp (F10).",
+        "watch_for": "Delay d=4 exceeds PCMCI+ tau_max=3, slow trends inflate correlations, and the ramp breaks stationarity assumptions.",
+        "switches": dict(
+            step_id="4d",
+            controller_closed=True,
+            F1_transport_delay=True,
+            F2_strong_self_dep=True,
+            F10_nonstationary=True,
+        ),
+        "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "Baseline: all", "Baseline: empty"],
+    },
+    "4e-nonlin": {
+        "name": "Multiplicative nonlinearity (F9)",
+        "adds": "Open loop with observed h modulating tension gain: 0.6*(w - v)*(1 + 0.5*h). Linear correlation between h and T is zero.",
+        "watch_for": "Linear methods (Granger, ParCorr PCMCI+) miss h -> T completely; nonlinear PCMCI+ (CMIknn) tests conditional mutual information to detect it.",
+        "switches": dict(
+            step_id="4e-nonlin",
+            controller_closed=False,
+            disturbance_on=True,
+            hide_h=False,
+            F9_mult_nonlin=True,
+        ),
+        "default_methods": ["Granger", "PCMCI+", "PCMCI+ (CMIknn)", "Baseline: all", "Baseline: empty"],
+    },
+    "5": {
+        "name": "Intervene",
+        "adds": "Closed loop plus active step interventions on u, c (open & closed additive), and T_ref, with twin and placebo runs.",
+        "watch_for": "Compares realistic actuators-only event study (u, c, T_ref) against full simulator do-interventions: active steps recover reachability cleanly but cannot separate direct arrows from chains.",
+        "switches": dict(step_id="5", controller_closed=True, interventions_on=True),
+        "default_methods": [
+            "Event study (actuators only, placebo)",
+            "Event study (placebo)",
+            "Event study (twin, simulator only)",
+            "Granger",
+            "PCMCI+",
+            "Baseline: all",
+            "Baseline: empty",
+        ],
+    },
+    "6": {
+        "name": "Hidden state (HMM / Kalman bridge)",
+        "adds": "True web tension T is hidden; only noisy sensor y is recorded. Optionally adds a 2-state hidden roller-wear HMM.",
+        "watch_for": "T becomes a latent state in a dynamic Bayesian network. A Kalman filter recovers T from y; matrices A and C are state-space adjacency matrices.",
+        "switches": dict(step_id="6", controller_closed=True, hide_T=True),
+        "default_methods": ["Granger", "PCMCI+", "Baseline: all", "Baseline: empty"],
+    },
+    "7": {
+        "name": "Root cause (which fault?)",
+        "adds": "Closed loop with 4 injected faults (roller wear, sensor bias, downstream slip, hidden disturbance burst) at 3 severities.",
+        "watch_for": "Compares shift-fingerprint classification against graph-based parent ranking (true vs learned graphs), and checks whether Kalman T separates sensor bias from tension faults.",
+        "switches": dict(step_id="7", controller_closed=True, disturbance_on=True, hide_h=True, faults_on=True),
+        "default_methods": ["Granger", "PCMCI+", "Baseline: all", "Baseline: empty"],
+    },
+    "8": {
+        "name": "Realistic",
+        "adds": "Closed loop with F1 (delay), F2 (slow states), F3 (master speed s observed), F4 (feedforward), F5 (weak link), F7 (proxy y2), F8 (PLC alarm), F10 (ramp), plus hidden disturbance h.",
+        "watch_for": "Closest analogue to the real web-winding machine: every observational method degrades sharply compared to clean Step 4.",
+        "switches": dict(
+            step_id="8",
+            controller_closed=True,
+            disturbance_on=True,
+            hide_h=True,
+            F1_transport_delay=True,
+            F2_strong_self_dep=True,
+            F3_common_driver=True,
+            hide_s=False,
+            F4_cancelling_ff=True,
+            F5_weak_link=True,
+            F7_second_sensor=True,
+            F8_alarm_logic=True,
+            F10_nonstationary=True,
+        ),
+        "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "Baseline: all", "Baseline: empty"],
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Verified STOP Gate A Table (Option 3 F2 DC-gain scaling, Kp=0.40, Ki=0.015)
+# Generated by simulate.check_all_presets_stability() & verify_f4_cancellation()
+# ---------------------------------------------------------------------------
+F2_SCALED_INPUT_GAINS: Dict[str, float] = {
+    "scale_v": (1.0 - 0.95) / (1.0 - 0.70),  # 0.166667
+    "scale_w": (1.0 - 0.95) / (1.0 - 0.70),  # 0.166667
+    "scale_T": (1.0 - 0.97) / (1.0 - 0.80),  # 0.150000
+    "b_uv_f2": 0.50 * (1.0 - 0.95) / (1.0 - 0.70),
+    "b_cw_f2": 0.50 * (1.0 - 0.95) / (1.0 - 0.70),
+    "b_T_f2": 0.60 * (1.0 - 0.97) / (1.0 - 0.80),
+    "g_v_f2": 0.50 * (1.0 - 0.95) / (1.0 - 0.70),
+    "g_w_f2": 0.50 * (1.0 - 0.95) / (1.0 - 0.70),
+    "f5_weak_gain_f2": 0.05 * (1.0 - 0.95) / (1.0 - 0.70),
+    "f4_kf_both_4b_and_8": 0.60,
+}
+
+STOP_GATE_A_VERIFIED: Dict[str, Dict[str, Any]] = {
+    "1":  {"cl": False, "max_eig": 0.00000, "max_abs_10k": 0.000, "stable": True},
+    "2":  {"cl": False, "max_eig": 0.80000, "max_abs_10k": 17.501, "stable": True},
+    "2b": {"cl": False, "max_eig": 0.80000, "max_abs_10k": 17.501, "stable": True},
+    "3a": {"cl": False, "max_eig": 0.80000, "max_abs_10k": 17.501, "stable": True},
+    "3b": {"cl": False, "max_eig": 0.95000, "max_abs_10k": 17.501, "stable": True},
+    "4":  {"cl": True,  "max_eig": 0.97385, "max_abs_10k": 5.570, "stable": True},
+    "4b": {"cl": True,  "max_eig": 0.97385, "max_abs_10k": 5.694, "stable": True},
+    "4c": {"cl": True,  "max_eig": 0.97385, "max_abs_10k": 5.248, "stable": True},
+    "4d": {"cl": True,  "max_eig": 0.98489, "max_abs_10k": 9.186, "stable": True},
+    "5":  {"cl": True,  "max_eig": 0.97385, "max_abs_10k": 5.570, "stable": True},
+    "6":  {"cl": True,  "max_eig": 0.97385, "max_abs_10k": 5.570, "stable": True},
+    "7":  {"cl": True,  "max_eig": 0.97385, "max_abs_10k": 5.570, "stable": True},
+    "8":  {"cl": True,  "max_eig": 0.98489, "max_abs_10k": 6.622, "stable": True},
+}
+
+
+def get_preset_switches(step_id: str, **overrides: Any) -> SimSwitches:
+    """Build a SimSwitches instance for a named preset with optional overrides."""
+    if step_id not in STEP_METADATA:
+        raise ValueError(f"Unknown step preset: {step_id!r}. Valid: {STEP_ORDER}")
+    kw = dict(STEP_METADATA[step_id]["switches"])
+    kw.update(overrides)
+    return SimSwitches(**kw)

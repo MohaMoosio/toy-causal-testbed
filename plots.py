@@ -1,0 +1,1426 @@
+"""Plotly interactive visualizations and Matplotlib static slide exports.
+
+Uses the exact colour palette from Section 5 & Section 6:
+  truth     #0E2A52   (navy)
+  found     #1E64C8   (UGent blue)
+  missed    #C5CEDA   (grey)
+  wrong     #F2A65E   (orange)
+  chain     #FFD200   (UGent yellow)
+  undecided #9CC0EE   (light blue, with dot/circle mark)
+  hidden    #E6ECF5   (light grey-blue shading)
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+
+from config import COLORS, SimSwitches
+from scoring import ScoreSummary
+from simulate import SimResult
+from truth import TrueGraphResult, explain_cell
+
+# Fixed production-line coordinates (left to right)
+NODE_POS: Dict[str, Tuple[float, float]] = {
+    "s": (-1.35, 0.55),
+    "u": (0.0, 1.05),
+    "v": (1.45, 1.05),
+    "c": (0.0, 0.05),
+    "w": (1.45, 0.05),
+    "T": (2.95, 0.55),
+    "y": (4.35, 0.55),
+    "y2": (4.35, 1.35),
+    "a": (4.35, -0.30),
+    "h": (1.45, 1.90),
+}
+
+STATUS_CODES: Dict[str, int] = {
+    "empty": 0,
+    "diag": 1,
+    "hidden": 2,
+    "missed": 3,
+    "undecided": 4,
+    "chain": 5,
+    "wrong": 6,
+    "found": 7,
+    "truth": 8,
+}
+
+STATUS_COLOR_MAP: Dict[str, str] = {
+    "empty": "#FFFFFF",
+    "diag": "#F4F6FA",
+    "hidden": COLORS["hidden"],
+    "missed": COLORS["missed"],
+    "undecided": COLORS["undecided"],
+    "chain": COLORS["chain"],
+    "wrong": COLORS["wrong"],
+    "found": COLORS["found"],
+    "truth": COLORS["truth"],
+}
+
+
+def _discrete_colorscale() -> List[List[Any]]:
+    ordered = ["empty", "diag", "hidden", "missed", "undecided", "chain", "wrong", "found", "truth"]
+    n = len(ordered)
+    scale: List[List[Any]] = []
+    for idx, key in enumerate(ordered):
+        lo = idx / n
+        hi = (idx + 1) / n
+        col = STATUS_COLOR_MAP[key]
+        scale.append([lo, col])
+        scale.append([hi, col])
+    return scale
+
+
+def _quadratic_bezier(
+    p0: Tuple[float, float],
+    p1: Tuple[float, float],
+    p2: Tuple[float, float],
+    n_pts: int = 30,
+) -> Tuple[np.ndarray, np.ndarray]:
+    t = np.linspace(0.0, 1.0, n_pts)
+    xs = (1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * p1[0] + t ** 2 * p2[0]
+    ys = (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * p1[1] + t ** 2 * p2[1]
+    return xs, ys
+
+
+def _control_point(src: str, dst: str, p0: Tuple[float, float], p2: Tuple[float, float]) -> Tuple[float, float]:
+    mx = 0.5 * (p0[0] + p2[0])
+    my = 0.5 * (p0[1] + p2[1])
+    # Special curved feedback and cross-line arcs so arrows never overlap nodes
+    if src == "y" and dst == "c":
+        return (2.15, -1.05)
+    if src == "a" and dst == "c":
+        return (2.15, -0.78)
+    if src == "v" and dst == "c":
+        return (0.45, 0.65)
+    if src == "u" and dst == "w":
+        return (0.95, 0.72)
+    if src == "h" and dst == "w":
+        return (2.15, 1.00)
+    if src == "h" and dst == "T":
+        return (2.55, 1.45)
+    # Slight curve for bidirectional / long edges
+    dx, dy = p2[0] - p0[0], p2[1] - p0[1]
+    dist = max(np.hypot(dx, dy), 1e-6)
+    if dist > 2.2:
+        return (mx - 0.18 * dy, my + 0.18 * dx)
+    return (mx, my)
+
+
+def plot_true_graph_diagram(truth: TrueGraphResult, switches: SimSwitches) -> go.Figure:
+    """Production-line causal diagram (Tab 1: System)."""
+    fig = go.Figure()
+    hidden_set = set(truth.hidden_vars)
+
+    # Draw edges with lag labels
+    for src, dst in truth.direct_edges:
+        p0 = NODE_POS[src]
+        p2 = NODE_POS[dst]
+        p1 = _control_point(src, dst, p0, p2)
+        xs, ys = _quadratic_bezier(p0, p1, p2, n_pts=25)
+        is_hid = (src in hidden_set) or (dst in hidden_set)
+        is_fb = (src == "y" and dst == "c") or (src == "a" and dst == "c")
+        color = "#9AA8BC" if is_hid else (COLORS["found"] if is_fb else COLORS["truth"])
+        dash = "dash" if is_hid else "solid"
+
+        # Trim ends slightly so arrows stop at node borders
+        fig.add_trace(
+            go.Scatter(
+                x=xs[2:-2],
+                y=ys[2:-2],
+                mode="lines",
+                line=dict(color=color, width=2.6, dash=dash),
+                hoverinfo="text",
+                text=f"{src} → {dst} (lag {truth.lagged_edges.get((src, dst), [0])})",
+                showlegend=False,
+            )
+        )
+        # Arrowhead annotation
+        fig.add_annotation(
+            x=xs[-3],
+            y=ys[-3],
+            ax=xs[-5],
+            ay=ys[-5],
+            xref="x",
+            yref="y",
+            axref="x",
+            ayref="y",
+            showarrow=True,
+            arrowhead=3,
+            arrowsize=1.3,
+            arrowwidth=2.2,
+            arrowcolor=color,
+        )
+        # Lag label at midpoint
+        lags = truth.lagged_edges.get((src, dst), [0])
+        lag_txt = ",".join(f"t-{l}" if l > 0 else "t" for l in lags)
+        if switches.static:
+            lag_txt = ""
+        if lag_txt:
+            fig.add_annotation(
+                x=xs[12],
+                y=ys[12] + (0.11 if not is_fb else -0.12),
+                text=f"<b>{lag_txt}</b>",
+                showarrow=False,
+                font=dict(size=11, color=color),
+                bgcolor="rgba(255,255,255,0.85)",
+            )
+
+    # Draw nodes
+    for var in truth.variables:
+        x, y = NODE_POS[var]
+        is_hid = var in hidden_set
+        fig.add_trace(
+            go.Scatter(
+                x=[x],
+                y=[y],
+                mode="markers+text",
+                marker=dict(
+                    size=44,
+                    color=COLORS["hidden"] if is_hid else "#FFFFFF",
+                    line=dict(
+                        color="#8A99AE" if is_hid else COLORS["truth"],
+                        width=2.5,
+                    ),
+                ),
+                text=[f"<b>{var}</b>" + ("<br>(hidden)" if is_hid else "")],
+                textposition="middle center",
+                textfont=dict(
+                    size=13 if not is_hid else 11,
+                    color="#6B7A90" if is_hid else COLORS["truth"],
+                ),
+                hoverinfo="text",
+                hovertext=f"Variable: {var}" + (" (hidden from methods)" if is_hid else " (observed)"),
+                showlegend=False,
+            )
+        )
+
+    xs_all = [NODE_POS[v][0] for v in truth.variables]
+    ys_all = [NODE_POS[v][1] for v in truth.variables]
+    y_min = min(ys_all) - (1.15 if switches.controller_closed else 0.55)
+    y_max = max(ys_all) + 0.55
+
+    fig.update_layout(
+        title=dict(
+            text="True Causal Graph (Production-Line Layout)",
+            font=dict(size=17, color=COLORS["truth"]),
+        ),
+        xaxis=dict(visible=False, range=[min(xs_all) - 0.7, max(xs_all) + 0.7]),
+        yaxis=dict(visible=False, range=[y_min, y_max], scaleanchor="x", scaleratio=1.0),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        margin=dict(l=15, r=15, t=45, b=15),
+        height=390,
+    )
+    return fig
+
+
+def plot_timeseries(
+    sim_res: SimResult,
+    max_points: int = 800,
+    vlines: Optional[List[int]] = None,
+) -> go.Figure:
+    """Stacked shared-x time-series plot (Tab 2: Data)."""
+    df = sim_res.data_full.iloc[:max_points]
+    vars_list = list(df.columns)
+    hidden_set = set(sim_res.truth.hidden_vars)
+    n = len(vars_list)
+
+    fig = make_subplots(
+        rows=n,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.025,
+        subplot_titles=[
+            f"{v} (hidden)" if v in hidden_set else v for v in vars_list
+        ],
+    )
+    x_idx = np.arange(len(df))
+    for i, var in enumerate(vars_list, start=1):
+        is_hid = var in hidden_set
+        fig.add_trace(
+            go.Scatter(
+                x=x_idx,
+                y=df[var].to_numpy(dtype=float),
+                mode="lines",
+                line=dict(
+                    color="#7C8DA6" if is_hid else COLORS["found"],
+                    width=1.6,
+                    dash="dash" if is_hid else "solid",
+                ),
+                name=var,
+                showlegend=False,
+            ),
+            row=i,
+            col=1,
+        )
+        if vlines:
+            for vl in vlines:
+                fig.add_vline(x=vl, line_dash="dot", line_color=COLORS["wrong"], row=i, col=1)
+
+    fig.update_layout(
+        title=dict(
+            text=f"Simulated Signals (first {len(df)} of {len(sim_res.data_full)} samples; hidden dashed)",
+            font=dict(size=16, color=COLORS["truth"]),
+        ),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=max(320, 105 * n),
+        margin=dict(l=50, r=20, t=55, b=40),
+    )
+    fig.update_xaxes(title_text="Sample index t" if not sim_res.switches.static else "Sample index", row=n, col=1)
+    return fig
+
+
+def plot_step_responses(step_responses: Dict[str, Any], target: str) -> go.Figure:
+    """Plot Step 5 average step response: stepped - twin AND stepped vs placebo band."""
+    if target not in step_responses:
+        return go.Figure()
+    info = step_responses[target]
+    lags = info["lags"]
+    vars_list = list(info["variables"].keys())
+    n = len(vars_list)
+
+    fig = make_subplots(
+        rows=n,
+        cols=2,
+        shared_xaxes=True,
+        vertical_spacing=0.04,
+        horizontal_spacing=0.08,
+        subplot_titles=[
+            t
+            for v in vars_list
+            for t in (f"{v}: Stepped − Twin (simulator only)", f"{v}: Stepped vs Placebo ±2σ")
+        ],
+    )
+    for row_i, v in enumerate(vars_list, start=1):
+        d = info["variables"][v]
+        # Col 1: Twin difference
+        fig.add_trace(
+            go.Scatter(
+                x=np.concatenate([lags, lags[::-1]]),
+                y=np.concatenate([d["twin_diff_mean"] + d["twin_diff_std"], (d["twin_diff_mean"] - d["twin_diff_std"])[::-1]]),
+                fill="toself",
+                fillcolor="rgba(30, 100, 200, 0.18)",
+                line=dict(color="rgba(0,0,0,0)"),
+                showlegend=False,
+                hoverinfo="skip",
+            ),
+            row=row_i,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=lags,
+                y=d["twin_diff_mean"],
+                mode="lines",
+                line=dict(color=COLORS["found"], width=2.2),
+                name="Stepped − Twin",
+                showlegend=(row_i == 1),
+            ),
+            row=row_i,
+            col=1,
+        )
+        # Col 2: Stepped vs Placebo band
+        fig.add_trace(
+            go.Scatter(
+                x=np.concatenate([lags, lags[::-1]]),
+                y=np.concatenate([d["placebo_mean"] + 2 * d["placebo_std"], (d["placebo_mean"] - 2 * d["placebo_std"])[::-1]]),
+                fill="toself",
+                fillcolor="rgba(197, 206, 218, 0.45)",
+                line=dict(color="rgba(0,0,0,0)"),
+                name="Placebo ±2σ",
+                showlegend=(row_i == 1),
+            ),
+            row=row_i,
+            col=2,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=lags,
+                y=d["step_mean"],
+                mode="lines",
+                line=dict(color=COLORS["truth"], width=2.2),
+                name="Stepped mean",
+                showlegend=(row_i == 1),
+            ),
+            row=row_i,
+            col=2,
+        )
+        fig.add_vline(x=0, line_dash="dash", line_color=COLORS["wrong"], row=row_i, col=1)
+        fig.add_vline(x=0, line_dash="dash", line_color=COLORS["wrong"], row=row_i, col=2)
+
+    fig.update_layout(
+        title=dict(
+            text=f"Step-Response Event Study for Intervention Target: {target}",
+            font=dict(size=16, color=COLORS["truth"]),
+        ),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=max(360, 120 * n),
+        margin=dict(l=45, r=20, t=65, b=40),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+    )
+    fig.update_xaxes(title_text="Samples relative to step", row=n, col=1)
+    fig.update_xaxes(title_text="Samples relative to step", row=n, col=2)
+    return fig
+
+
+def plot_adjacency_matrix(
+    truth: TrueGraphResult,
+    status_matrix: List[List[str]],
+    switches: SimSwitches,
+    title: str,
+    caption: str = "",
+    method_lag_info: Optional[Dict[Tuple[str, str], List[int]]] = None,
+    height: int = 360,
+) -> go.Figure:
+    """Colour-coded adjacency matrix with hover explanations (Tab 3: Graphs)."""
+    vars_list = truth.variables
+    n = len(vars_list)
+    z = np.zeros((n, n), dtype=float)
+    hover_text: List[List[str]] = [["" for _ in range(n)] for _ in range(n)]
+    cell_symbols: List[List[str]] = [["" for _ in range(n)] for _ in range(n)]
+
+    for i, src in enumerate(vars_list):
+        for j, dst in enumerate(vars_list):
+            st = status_matrix[i][j]
+            z[i, j] = STATUS_CODES.get(st, 0) + 0.5
+            true_lags = truth.lagged_edges.get((src, dst), [])
+            m_lags = method_lag_info.get((src, dst), []) if method_lag_info else []
+            reason = explain_cell(src, dst, st, truth, switches)
+            lag_str = f"True lags: {true_lags}" if true_lags else "True lags: none"
+            if m_lags:
+                lag_str += f" | Method lags: {m_lags}"
+            hover_text[i][j] = (
+                f"<b>{src} → {dst}</b><br>"
+                f"Status: <b>{st}</b><br>"
+                f"{lag_str}<br>"
+                f"{reason}"
+            )
+            if st == "undecided":
+                cell_symbols[i][j] = "○"
+            elif st == "found":
+                cell_symbols[i][j] = "✓"
+            elif st == "wrong":
+                cell_symbols[i][j] = "✕"
+            elif st == "chain":
+                cell_symbols[i][j] = "⇢"
+            elif st == "truth":
+                cell_symbols[i][j] = "●"
+
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=z,
+            x=vars_list,
+            y=vars_list,
+            zmin=0,
+            zmax=len(STATUS_CODES),
+            colorscale=_discrete_colorscale(),
+            showscale=False,
+            text=cell_symbols,
+            texttemplate="%{text}",
+            textfont=dict(size=13, color="#0E2A52"),
+            hoverinfo="text",
+            hovertext=hover_text,
+            xgap=2,
+            ygap=2,
+        )
+    )
+
+    subtitle = f"<br><sup>{caption} · Rows = cause, columns = effect</sup>" if caption else "<br><sup>Rows = cause, columns = effect</sup>"
+    fig.update_layout(
+        title=dict(text=f"<b>{title}</b>{subtitle}", font=dict(size=14, color=COLORS["truth"])),
+        xaxis=dict(title="Effect (column)", side="top", tickfont=dict(size=12)),
+        yaxis=dict(title="Cause (row)", autorange="reversed", tickfont=dict(size=12)),
+        plot_bgcolor="#D9E2EC",
+        paper_bgcolor="#FFFFFF",
+        margin=dict(l=48, r=16, t=82, b=16),
+        height=height,
+    )
+    return fig
+
+
+def plot_network_view(
+    truth: TrueGraphResult,
+    status_matrix: List[List[str]],
+    switches: SimSwitches,
+    title: str,
+    caption: str = "",
+    height: int = 360,
+) -> go.Figure:
+    """Network view of a learned or true graph using the exact adjacency colour code."""
+    fig = go.Figure()
+    vars_list = truth.variables
+    hidden_set = set(truth.hidden_vars)
+
+    edge_style = {
+        "truth": (COLORS["truth"], "solid", 2.6),
+        "found": (COLORS["found"], "solid", 2.8),
+        "missed": (COLORS["missed"], "dash", 2.0),
+        "wrong": (COLORS["wrong"], "solid", 2.4),
+        "chain": (COLORS["chain"], "solid", 2.4),
+        "undecided": (COLORS["undecided"], "dot", 2.2),
+    }
+
+    for i, src in enumerate(vars_list):
+        for j, dst in enumerate(vars_list):
+            if i == j:
+                continue
+            st = status_matrix[i][j]
+            if st not in edge_style:
+                continue
+            color, dash, width = edge_style[st]
+            p0, p2 = NODE_POS[src], NODE_POS[dst]
+            p1 = _control_point(src, dst, p0, p2)
+            xs, ys = _quadratic_bezier(p0, p1, p2, n_pts=21)
+            reason = explain_cell(src, dst, st, truth, switches)
+            fig.add_trace(
+                go.Scatter(
+                    x=xs[2:-2],
+                    y=ys[2:-2],
+                    mode="lines",
+                    line=dict(color=color, width=width, dash=dash),
+                    hoverinfo="text",
+                    text=f"{src} → {dst} ({st}): {reason}",
+                    showlegend=False,
+                )
+            )
+            if st != "undecided":
+                fig.add_annotation(
+                    x=xs[-3],
+                    y=ys[-3],
+                    ax=xs[-5],
+                    ay=ys[-5],
+                    xref="x",
+                    yref="y",
+                    axref="x",
+                    ayref="y",
+                    showarrow=True,
+                    arrowhead=3,
+                    arrowsize=1.15,
+                    arrowwidth=1.9,
+                    arrowcolor=color,
+                )
+
+    for var in vars_list:
+        x, y = NODE_POS[var]
+        is_hid = var in hidden_set
+        fig.add_trace(
+            go.Scatter(
+                x=[x],
+                y=[y],
+                mode="markers+text",
+                marker=dict(
+                    size=36,
+                    color=COLORS["hidden"] if is_hid else "#FFFFFF",
+                    line=dict(color="#8A99AE" if is_hid else COLORS["truth"], width=2),
+                ),
+                text=[f"<b>{var}</b>"],
+                textposition="middle center",
+                textfont=dict(size=12, color="#6B7A90" if is_hid else COLORS["truth"]),
+                hoverinfo="text",
+                hovertext=var + (" (hidden)" if is_hid else ""),
+                showlegend=False,
+            )
+        )
+
+    xs_all = [NODE_POS[v][0] for v in vars_list]
+    ys_all = [NODE_POS[v][1] for v in vars_list]
+    subtitle = f"<br><sup>{caption}</sup>" if caption else ""
+    fig.update_layout(
+        title=dict(text=f"<b>{title}</b>{subtitle}", font=dict(size=14, color=COLORS["truth"])),
+        xaxis=dict(visible=False, range=[min(xs_all) - 0.65, max(xs_all) + 0.65]),
+        yaxis=dict(visible=False, range=[min(ys_all) - 1.0, max(ys_all) + 0.55], scaleanchor="x", scaleratio=1.0),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        margin=dict(l=10, r=10, t=55, b=10),
+        height=height,
+    )
+    return fig
+
+
+def plot_f1_bar_chart(scores: Dict[str, ScoreSummary]) -> go.Figure:
+    """Grouped F1 strict vs lenient bar chart with baseline reference lines (Tab 4)."""
+    base_all = scores.get("Baseline: all")
+    base_empty = scores.get("Baseline: empty")
+
+    methods = [m for m in scores if not m.startswith("Baseline:")]
+    if not methods:
+        methods = list(scores.keys())
+
+    f1_strict = [scores[m].f1_strict for m in methods]
+    f1_lenient = [scores[m].f1_lenient for m in methods]
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Bar(
+            name="F1 strict (chains = FP)",
+            x=methods,
+            y=f1_strict,
+            marker_color=COLORS["truth"],
+            text=[f"{v:.2f}" for v in f1_strict],
+            textposition="outside",
+        )
+    )
+    fig.add_trace(
+        go.Bar(
+            name="F1 lenient (chains excluded)",
+            x=methods,
+            y=f1_lenient,
+            marker_color=COLORS["found"],
+            text=[f"{v:.2f}" for v in f1_lenient],
+            textposition="outside",
+        )
+    )
+    if base_all is not None:
+        fig.add_hline(
+            y=base_all.f1_strict,
+            line_dash="dash",
+            line_color=COLORS["wrong"],
+            annotation_text=f"Baseline: all (F1={base_all.f1_strict:.2f})",
+            annotation_position="top right",
+        )
+    if base_empty is not None:
+        fig.add_hline(
+            y=base_empty.f1_strict,
+            line_dash="dot",
+            line_color="#7C8DA6",
+            annotation_text="Baseline: empty (F1=0.00)",
+            annotation_position="bottom right",
+        )
+
+    fig.update_layout(
+        barmode="group",
+        title=dict(text="Method F1 Scores (Strict vs Lenient)", font=dict(size=16, color=COLORS["truth"])),
+        yaxis=dict(title="F1 score", range=[0, 1.12]),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=390,
+        margin=dict(l=45, r=20, t=55, b=55),
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0),
+    )
+    return fig
+
+
+def plot_cross_step_f1(summary_df: pd.DataFrame, steps: Optional[List[str]] = None) -> go.Figure:
+    """Line chart of 20-seed mean F1 strict across steps with 95% CI error bars."""
+    df = summary_df.copy()
+    if steps is not None:
+        df = df[df["step_id"].isin(steps)]
+    else:
+        steps = list(dict.fromkeys(df["step_id"].tolist()))
+
+    palette = [
+        COLORS["found"],
+        COLORS["truth"],
+        COLORS["wrong"],
+        "#2E8B57",
+        "#8B5CF6",
+        "#D946EF",
+        "#0EA5E9",
+        "#64748B",
+    ]
+    fig = go.Figure()
+    methods = [m for m in df["method"].unique() if not str(m).startswith("Baseline:")]
+    for idx, m in enumerate(methods):
+        sub = df[df["method"] == m].set_index("step_id").reindex(steps).dropna(subset=["f1_strict_mean"])
+        if sub.empty:
+            continue
+        err_hi = (sub["f1_strict_ci_high"] - sub["f1_strict_mean"]).clip(lower=0.0)
+        err_lo = (sub["f1_strict_mean"] - sub["f1_strict_ci_low"]).clip(lower=0.0)
+        fig.add_trace(
+            go.Scatter(
+                x=sub.index.tolist(),
+                y=sub["f1_strict_mean"].tolist(),
+                error_y=dict(type="data", symmetric=False, array=err_hi.tolist(), arrayminus=err_lo.tolist()),
+                mode="lines+markers",
+                name=m,
+                line=dict(width=2.4, color=palette[idx % len(palette)]),
+                marker=dict(size=7),
+            )
+        )
+
+    # Add Baseline: all as dashed reference
+    sub_all = df[df["method"] == "Baseline: all"].set_index("step_id").reindex(steps).dropna(subset=["f1_strict_mean"])
+    if not sub_all.empty:
+        fig.add_trace(
+            go.Scatter(
+                x=sub_all.index.tolist(),
+                y=sub_all["f1_strict_mean"].tolist(),
+                mode="lines",
+                name="Baseline: all",
+                line=dict(width=1.8, dash="dash", color="#94A3B8"),
+            )
+        )
+
+    fig.update_layout(
+        title=dict(text="F1 Strict Across Steps (20-seed mean ± 95% CI)", font=dict(size=16, color=COLORS["truth"])),
+        xaxis=dict(title="Step preset", type="category"),
+        yaxis=dict(title="F1 strict", range=[-0.03, 1.08]),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=410,
+        margin=dict(l=45, r=20, t=55, b=45),
+    )
+    return fig
+
+
+def plot_weighted_matrix(
+    mat: np.ndarray,
+    row_labels: List[str],
+    col_labels: List[str],
+    title: str,
+    subtitle: str = "Rows = cause, columns = effect",
+    height: int = 340,
+) -> go.Figure:
+    """Heatmap for weighted matrices (VAR, A, C, HMM transition, do(X))."""
+    vmax = float(np.max(np.abs(mat))) if mat.size else 1.0
+    vmax = max(vmax, 1e-6)
+    text_mat = [[f"{mat[i, j]:.2f}" for j in range(mat.shape[1])] for i in range(mat.shape[0])]
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=mat,
+            x=col_labels,
+            y=row_labels,
+            zmin=-vmax,
+            zmax=vmax,
+            colorscale=[[0.0, COLORS["wrong"]], [0.5, "#FFFFFF"], [1.0, COLORS["found"]]],
+            text=text_mat,
+            texttemplate="%{text}",
+            textfont=dict(size=12, color=COLORS["truth"]),
+            xgap=2,
+            ygap=2,
+        )
+    )
+    fig.update_layout(
+        title=dict(text=f"<b>{title}</b><br><sup>{subtitle}</sup>", font=dict(size=14, color=COLORS["truth"])),
+        xaxis=dict(side="top"),
+        yaxis=dict(autorange="reversed"),
+        plot_bgcolor="#D9E2EC",
+        paper_bgcolor="#FFFFFF",
+        height=height,
+        margin=dict(l=60, r=20, t=78, b=20),
+    )
+    return fig
+
+
+def plot_dbn_unrolled(truth: TrueGraphResult, switches: SimSwitches) -> go.Figure:
+    """Two-slice Dynamic Bayesian Network (t-1 -> t) visualization (Tab 6 Panel C)."""
+    fig = go.Figure()
+    vars_list = truth.variables
+    hidden_set = set(truth.hidden_vars)
+    n = len(vars_list)
+    y_pos = {v: float(n - 1 - i) for i, v in enumerate(vars_list)}
+
+    # Draw edges across slices (lag >= 1) and within slice t (lag == 0)
+    for (src, dst), lags in truth.lagged_edges.items():
+        for lag in lags:
+            is_self = src == dst
+            color = "#9AA8BC" if (src in hidden_set or dst in hidden_set) else (
+                "#CBD5E1" if is_self else (COLORS["found"] if lag == 0 else COLORS["truth"])
+            )
+            if lag == 0:
+                # Within slice t (curved vertical arrow on right)
+                x0, y0 = 2.0, y_pos[src]
+                x2, y2 = 2.0, y_pos[dst]
+                p1 = (2.55, 0.5 * (y0 + y2))
+                xs, ys = _quadratic_bezier((x0, y0), p1, (x2, y2), n_pts=20)
+            else:
+                # Across slices: t-1 (x=0) -> t (x=2)
+                xs = np.linspace(0.18, 1.82, 12)
+                ys = np.linspace(y_pos[src], y_pos[dst], 12)
+            fig.add_trace(
+                go.Scatter(
+                    x=xs,
+                    y=ys,
+                    mode="lines",
+                    line=dict(color=color, width=1.6 if is_self else 2.4, dash="dot" if is_self else "solid"),
+                    hoverinfo="text",
+                    text=f"{src}[t-{lag}] → {dst}[t]" if lag > 0 else f"{src}[t] → {dst}[t]",
+                    showlegend=False,
+                )
+            )
+            fig.add_annotation(
+                x=xs[-1],
+                y=ys[-1],
+                ax=xs[-3],
+                ay=ys[-3],
+                xref="x",
+                yref="y",
+                axref="x",
+                ayref="y",
+                showarrow=True,
+                arrowhead=3,
+                arrowsize=1.1,
+                arrowwidth=1.5 if is_self else 2.0,
+                arrowcolor=color,
+            )
+
+    # Nodes in slice t-1 and slice t
+    for x_slice, label in [(0.0, "t − 1"), (2.0, "t")]:
+        for var in vars_list:
+            is_hid = var in hidden_set
+            fig.add_trace(
+                go.Scatter(
+                    x=[x_slice],
+                    y=[y_pos[var]],
+                    mode="markers+text",
+                    marker=dict(
+                        size=34,
+                        color=COLORS["hidden"] if is_hid else "#FFFFFF",
+                        line=dict(color="#8A99AE" if is_hid else COLORS["truth"], width=2),
+                    ),
+                    text=[f"<b>{var}</b>"],
+                    textposition="middle center",
+                    textfont=dict(size=12, color="#6B7A90" if is_hid else COLORS["truth"]),
+                    showlegend=False,
+                )
+            )
+        fig.add_annotation(
+            x=x_slice,
+            y=n - 0.2,
+            text=f"<b>Slice {label}</b>",
+            showarrow=False,
+            font=dict(size=13, color=COLORS["truth"]),
+        )
+
+    fig.update_layout(
+        title=dict(text="Unrolled Dynamic Bayesian Network (Two Time Slices)", font=dict(size=15, color=COLORS["truth"])),
+        xaxis=dict(visible=False, range=[-0.6, 2.85]),
+        yaxis=dict(visible=False, range=[-0.7, n + 0.3]),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=max(360, 58 * n),
+        margin=dict(l=10, r=10, t=45, b=10),
+    )
+    return fig
+
+
+def plot_kalman_recovery(kf_res: Dict[str, Any], max_points: int = 350) -> go.Figure:
+    """Step 6: True hidden T vs Kalman estimate ±2σ and noisy sensor y."""
+    sl = slice(0, min(max_points, len(kf_res["T_true"])))
+    t = np.arange(sl.stop)
+    T_true = kf_res["T_true"][sl]
+    T_hat = kf_res["T_hat"][sl]
+    T_std = kf_res["T_std"][sl]
+    y = kf_res["y"][sl]
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=np.concatenate([t, t[::-1]]),
+            y=np.concatenate([T_hat + 2 * T_std, (T_hat - 2 * T_std)[::-1]]),
+            fill="toself",
+            fillcolor="rgba(30, 100, 200, 0.18)",
+            line=dict(color="rgba(0,0,0,0)"),
+            name="Kalman ±2σ band",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=t,
+            y=y,
+            mode="markers",
+            marker=dict(size=4, color="#9AA8BC", opacity=0.65),
+            name="Sensor y (observed)",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=t,
+            y=T_true,
+            mode="lines",
+            line=dict(color=COLORS["truth"], width=2.0),
+            name="True T (hidden)",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=t,
+            y=T_hat,
+            mode="lines",
+            line=dict(color=COLORS["found"], width=2.0, dash="dash"),
+            name="Kalman estimate T̂",
+        )
+    )
+    fig.update_layout(
+        title=dict(
+            text=(
+                f"Hidden Tension Recovery (Kalman RMSE={kf_res['rmse_kalman']:.4f} vs "
+                f"raw sensor y RMSE={kf_res['rmse_raw_y']:.4f}, 2σ coverage={100*kf_res['coverage_2sigma']:.1f}%)"
+            ),
+            font=dict(size=14, color=COLORS["truth"]),
+        ),
+        xaxis=dict(title="Sample index t"),
+        yaxis=dict(title="Web tension"),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=370,
+        margin=dict(l=45, r=20, t=55, b=40),
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0),
+    )
+    return fig
+
+
+def plot_hmm_decoding(hmm_res: Dict[str, Any], max_points: int = 800) -> go.Figure:
+    """Step 6b: True roller-wear mode vs 2-state Gaussian HMM decoded mode."""
+    n = min(max_points, len(hmm_res["decoded_mode"]))
+    t = np.arange(n)
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.08,
+        subplot_titles=["Roller Wear Mode (0 = Healthy, 1 = Worn)", "Upstream Roller Residual r_v"],
+    )
+    if hmm_res["true_mode"] is not None:
+        fig.add_trace(
+            go.Scatter(
+                x=t,
+                y=hmm_res["true_mode"][:n],
+                mode="lines",
+                line=dict(color=COLORS["truth"], width=2.4),
+                name="True mode",
+            ),
+            row=1,
+            col=1,
+        )
+    fig.add_trace(
+        go.Scatter(
+            x=t,
+            y=hmm_res["decoded_mode"][:n],
+            mode="lines",
+            line=dict(color=COLORS["wrong"], width=2.0, dash="dash"),
+            name="HMM decoded mode",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=t,
+            y=hmm_res["residuals_v"][:n],
+            mode="lines",
+            line=dict(color=COLORS["found"], width=1.3),
+            name="v residual",
+        ),
+        row=2,
+        col=1,
+    )
+    fig.update_layout(
+        title=dict(
+            text=f"Step 6b HMM Decoding (accuracy={100*hmm_res['accuracy']:.1f}%, balanced={100*hmm_res['balanced_accuracy']:.1f}%)",
+            font=dict(size=14, color=COLORS["truth"]),
+        ),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=390,
+        margin=dict(l=45, r=20, t=55, b=40),
+    )
+    return fig
+
+
+def plot_confusion_matrix(conf: np.ndarray, labels: List[str], title: str) -> go.Figure:
+    """Step 7 fault classification confusion matrix."""
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=conf,
+            x=labels,
+            y=labels,
+            colorscale=[[0.0, "#FFFFFF"], [1.0, COLORS["found"]]],
+            text=conf.astype(str),
+            texttemplate="%{text}",
+            textfont=dict(size=13, color=COLORS["truth"]),
+            showscale=False,
+            xgap=2,
+            ygap=2,
+        )
+    )
+    fig.update_layout(
+        title=dict(text=title, font=dict(size=14, color=COLORS["truth"])),
+        xaxis=dict(title="Predicted fault", side="top"),
+        yaxis=dict(title="True fault", autorange="reversed"),
+        plot_bgcolor="#D9E2EC",
+        paper_bgcolor="#FFFFFF",
+        height=340,
+        margin=dict(l=110, r=20, t=75, b=20),
+    )
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Teaching ('How it works') Step-by-Step Visualizers
+# ---------------------------------------------------------------------------
+def plot_teaching_flowchart(stages: List[str], active_idx: int) -> go.Figure:
+    """Vertical stage flowchart with the active stage highlighted in UGent blue."""
+    fig = go.Figure()
+    n = len(stages)
+    for idx, label in enumerate(stages):
+        y = n - 1 - idx
+        is_act = idx == active_idx
+        is_done = idx < active_idx
+        fill = COLORS["found"] if is_act else ("#E8F0FC" if is_done else "#F8FAFC")
+        border = COLORS["truth"] if is_act else ("#9CC0EE" if is_done else "#CBD5E1")
+        txt_col = "#FFFFFF" if is_act else COLORS["truth"]
+
+        fig.add_shape(
+            type="rect",
+            x0=0.05, x1=0.95, y0=y - 0.34, y1=y + 0.34,
+            fillcolor=fill,
+            line=dict(color=border, width=2.4 if is_act else 1.4),
+        )
+        fig.add_annotation(
+            x=0.50, y=y,
+            text=f"<b>{label}</b>" if is_act else label,
+            showarrow=False,
+            font=dict(size=13, color=txt_col),
+        )
+        if idx < n - 1:
+            fig.add_annotation(
+                x=0.50, y=y - 0.62,
+                ax=0.50, ay=y - 0.36,
+                xref="x", yref="y", axref="x", ayref="y",
+                showarrow=True,
+                arrowhead=3,
+                arrowsize=1.2,
+                arrowwidth=1.8,
+                arrowcolor=COLORS["found"] if is_done else "#94A3B8",
+            )
+
+    fig.update_layout(
+        title=dict(text="Algorithm Stages", font=dict(size=14, color=COLORS["truth"])),
+        xaxis=dict(visible=False, range=[0, 1]),
+        yaxis=dict(visible=False, range=[-0.6, n - 0.4]),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=max(260, 88 * n),
+        margin=dict(l=8, r=8, t=40, b=8),
+    )
+    return fig
+
+
+def plot_teaching_graph_frame(
+    variables: List[str],
+    adj: np.ndarray,
+    undecided: np.ndarray,
+    highlight_edge: Optional[Tuple[str, str]] = None,
+    highlight_kind: str = "none",
+    highlight_cond: Optional[List[str]] = None,
+    title: str = "Evolving Graph",
+) -> go.Figure:
+    """Plot current step of an algorithm's evolving graph with highlighted test edge & Z nodes."""
+    fig = go.Figure()
+    cond_set = set(highlight_cond or [])
+    n = len(variables)
+
+    # Undirected / skeleton edges
+    for i in range(n):
+        for j in range(i + 1, n):
+            if undecided[i, j] == 1 or undecided[j, i] == 1:
+                src, dst = variables[i], variables[j]
+                p0, p2 = NODE_POS[src], NODE_POS[dst]
+                p1 = _control_point(src, dst, p0, p2)
+                xs, ys = _quadratic_bezier(p0, p1, p2, n_pts=19)
+                fig.add_trace(
+                    go.Scatter(
+                        x=xs[2:-2], y=ys[2:-2], mode="lines",
+                        line=dict(color=COLORS["undecided"], width=2.4, dash="solid"),
+                        hoverinfo="text", text=f"{src} — {dst} (undirected/candidate)",
+                        showlegend=False,
+                    )
+                )
+
+    # Directed edges
+    for i in range(n):
+        for j in range(n):
+            if i == j or adj[i, j] == 0:
+                continue
+            src, dst = variables[i], variables[j]
+            p0, p2 = NODE_POS[src], NODE_POS[dst]
+            p1 = _control_point(src, dst, p0, p2)
+            xs, ys = _quadratic_bezier(p0, p1, p2, n_pts=21)
+            is_hi = highlight_edge == (src, dst) and highlight_kind in ("add", "orient")
+            col = COLORS["found"] if is_hi else COLORS["truth"]
+            fig.add_trace(
+                go.Scatter(
+                    x=xs[2:-2], y=ys[2:-2], mode="lines",
+                    line=dict(color=col, width=3.6 if is_hi else 2.5),
+                    hoverinfo="text", text=f"{src} → {dst}",
+                    showlegend=False,
+                )
+            )
+            fig.add_annotation(
+                x=xs[-3], y=ys[-3], ax=xs[-5], ay=ys[-5],
+                xref="x", yref="y", axref="x", ayref="y",
+                showarrow=True, arrowhead=3, arrowsize=1.3,
+                arrowwidth=2.4 if is_hi else 1.9, arrowcolor=col,
+            )
+
+    # Highlighted edge currently being tested or removed
+    if highlight_edge is not None and highlight_edge[0] in NODE_POS and highlight_edge[1] in NODE_POS:
+        src, dst = highlight_edge
+        p0, p2 = NODE_POS[src], NODE_POS[dst]
+        p1 = _control_point(src, dst, p0, p2)
+        xs, ys = _quadratic_bezier(p0, p1, p2, n_pts=21)
+        if highlight_kind == "remove":
+            fig.add_trace(
+                go.Scatter(
+                    x=xs[2:-2], y=ys[2:-2], mode="lines",
+                    line=dict(color=COLORS["wrong"], width=3.5, dash="dot"),
+                    hoverinfo="text", text=f"Removed: {src} — {dst}",
+                    showlegend=False,
+                )
+            )
+        elif highlight_kind == "test":
+            fig.add_trace(
+                go.Scatter(
+                    x=xs[2:-2], y=ys[2:-2], mode="lines",
+                    line=dict(color=COLORS["chain"], width=3.6, dash="dash"),
+                    hoverinfo="text", text=f"Testing: {src} → {dst}",
+                    showlegend=False,
+                )
+            )
+
+    # Nodes (conditioning set highlighted in UGent yellow)
+    for var in variables:
+        x, y = NODE_POS[var]
+        in_z = var in cond_set
+        fig.add_trace(
+            go.Scatter(
+                x=[x], y=[y], mode="markers+text",
+                marker=dict(
+                    size=40,
+                    color=COLORS["chain"] if in_z else "#FFFFFF",
+                    line=dict(color=COLORS["truth"], width=2.8 if in_z else 2.2),
+                ),
+                text=[f"<b>{var}</b>"],
+                textposition="middle center",
+                textfont=dict(size=13, color=COLORS["truth"]),
+                hoverinfo="text",
+                hovertext=f"{var} (in conditioning/focus set)" if in_z else var,
+                showlegend=False,
+            )
+        )
+
+    xs_all = [NODE_POS[v][0] for v in variables]
+    ys_all = [NODE_POS[v][1] for v in variables]
+    fig.update_layout(
+        title=dict(text=title, font=dict(size=15, color=COLORS["truth"])),
+        xaxis=dict(visible=False, range=[min(xs_all) - 0.65, max(xs_all) + 0.65]),
+        yaxis=dict(visible=False, range=[min(ys_all) - 1.0, max(ys_all) + 0.55], scaleanchor="x", scaleratio=1.0),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=370,
+        margin=dict(l=10, r=10, t=42, b=10),
+    )
+    return fig
+
+
+def plot_granger_residuals_frame(detail: Dict[str, Any]) -> go.Figure:
+    """Side-by-side restricted vs full VAR prediction residuals for one Granger test."""
+    res_r = detail["res_restricted"]
+    res_f = detail["res_full"]
+    t = np.arange(len(res_r))
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=t, y=res_r, mode="lines",
+            line=dict(color=COLORS["wrong"], width=1.6),
+            name=f"Restricted (without {detail['cause']}, MSE={detail['mse_restricted']:.4f})",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=t, y=res_f, mode="lines",
+            line=dict(color=COLORS["found"], width=1.6),
+            name=f"Full (with {detail['cause']}, MSE={detail['mse_full']:.4f})",
+        )
+    )
+    fig.update_layout(
+        title=dict(
+            text=f"Granger Residual Comparison: {detail['cause']} → {detail['effect']} (F = {detail['f_stat']:.1f}, q = {detail['q_val']:.4f})",
+            font=dict(size=13.5, color=COLORS["truth"]),
+        ),
+        xaxis=dict(title="Sample index"),
+        yaxis=dict(title=f"Prediction error on {detail['effect']}"),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=270,
+        margin=dict(l=45, r=15, t=45, b=35),
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0),
+    )
+    return fig
+
+
+def plot_event_shifts_frame(detail: Dict[str, Any]) -> go.Figure:
+    """Overlaid histogram of stepped shifts vs calm placebo shift distribution."""
+    fig = go.Figure()
+    fig.add_trace(
+        go.Histogram(
+            x=detail["placebo_shifts"],
+            name="50 calm placebos (no step)",
+            marker_color=COLORS["missed"],
+            opacity=0.75,
+            nbinsx=16,
+        )
+    )
+    fig.add_trace(
+        go.Histogram(
+            x=detail["step_shifts"],
+            name=f"30 runs stepping {detail['cause']}",
+            marker_color=COLORS["found"],
+            opacity=0.72,
+            nbinsx=16,
+        )
+    )
+    fig.update_layout(
+        barmode="overlay",
+        title=dict(
+            text=f"Before/After Shift Distribution on {detail['effect']} (mean diff = {detail['mean_diff']:+.3f}, q = {detail['q_val']:.4f})",
+            font=dict(size=13.5, color=COLORS["truth"]),
+        ),
+        xaxis=dict(title=f"Post-step minus pre-step shift in {detail['effect']}"),
+        yaxis=dict(title="Run count"),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=270,
+        margin=dict(l=45, r=15, t=45, b=35),
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0),
+    )
+    return fig
+
+
+def plot_kalman_step_frame(detail: Dict[str, Any]) -> go.Figure:
+    """Zoomed live Kalman predict/update window up to sample t."""
+    kf = detail["kf"]
+    t_now = int(detail["t"])
+    lo = int(detail["window_lo"])
+    phase = detail["phase"]
+    ts = np.arange(lo, t_now + 1)
+
+    T_true = kf["T_true"][lo : t_now + 1]
+    T_hat = kf["T_hat"][lo : t_now + 1].copy()
+    T_std = kf["T_std"][lo : t_now + 1].copy()
+    y = kf["y"][lo : t_now + 1]
+
+    # On predict phase, show prior T_pred[t_now] and widened uncertainty before assimilating y[t_now]
+    if phase == "predict":
+        T_hat[-1] = kf["T_pred"][t_now]
+        T_std[-1] = float(np.sqrt((kf["a_T_true"] * T_std[-2]) ** 2 + (kf["rmse_raw_y"]) ** 2)) if len(T_std) > 1 else T_std[-1] * 1.4
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=np.concatenate([ts, ts[::-1]]),
+            y=np.concatenate([T_hat + 2 * T_std, (T_hat - 2 * T_std)[::-1]]),
+            fill="toself",
+            fillcolor="rgba(30, 100, 200, 0.22)",
+            line=dict(color="rgba(0,0,0,0)"),
+            name="±2σ uncertainty band",
+        )
+    )
+    fig.add_trace(go.Scatter(x=ts, y=T_true, mode="lines+markers", line=dict(color=COLORS["truth"], width=2.2), name="True hidden T"))
+    fig.add_trace(go.Scatter(x=ts, y=T_hat, mode="lines+markers", line=dict(color=COLORS["found"], width=2.2, dash="dash"), name="Kalman estimate"))
+    y_show_end = t_now if phase == "predict" else t_now + 1
+    fig.add_trace(
+        go.Scatter(
+            x=np.arange(lo, y_show_end),
+            y=kf["y"][lo:y_show_end],
+            mode="markers",
+            marker=dict(size=8, color=COLORS["wrong"], symbol="x"),
+            name="Observed sensor y",
+        )
+    )
+    fig.update_layout(
+        title=dict(
+            text=f"Kalman Filter at t = {t_now} ({phase.upper()} phase)",
+            font=dict(size=14.5, color=COLORS["truth"]),
+        ),
+        xaxis=dict(title="Sample index t", range=[lo - 0.5, t_now + 1.5]),
+        yaxis=dict(title="Web tension T"),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=350,
+        margin=dict(l=45, r=15, t=45, b=35),
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0),
+    )
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Static Matplotlib PNG Exporters (for slides in figures/)
+# ---------------------------------------------------------------------------
+def save_adjacency_grid_png(
+    truth: TrueGraphResult,
+    panels: List[Tuple[str, List[List[str]], str]],
+    out_path: Path,
+    suptitle: str,
+) -> None:
+    """Export a clean slide-ready PNG grid of adjacency matrices using exact colours."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Patch, Rectangle
+
+    n_panels = len(panels)
+    ncols = min(4, n_panels)
+    nrows = int(np.ceil(n_panels / ncols))
+    vars_list = truth.variables
+    nv = len(vars_list)
+
+    fig, axes = plt.subplots(nrows, ncols, figsize=(3.4 * ncols, 3.4 * nrows + 0.9), dpi=200)
+    axes_flat = np.atleast_1d(axes).ravel()
+
+    for ax_idx, ax in enumerate(axes_flat):
+        if ax_idx >= n_panels:
+            ax.axis("off")
+            continue
+        title, st_mat, caption = panels[ax_idx]
+        ax.set_xlim(0, nv)
+        ax.set_ylim(nv, 0)
+        ax.set_aspect("equal")
+
+        for i in range(nv):
+            for j in range(nv):
+                st = st_mat[i][j]
+                face = STATUS_COLOR_MAP.get(st, "#FFFFFF")
+                hatch = "///" if st == "undecided" else None
+                rect = Rectangle(
+                    (j, i), 1, 1,
+                    facecolor=face,
+                    edgecolor="#D9E2EC",
+                    linewidth=0.9,
+                    hatch=hatch,
+                )
+                ax.add_patch(rect)
+                if st == "undecided":
+                    ax.text(j + 0.5, i + 0.5, "o", ha="center", va="center", fontsize=8, color=COLORS["truth"], fontweight="bold")
+
+        ax.set_xticks(np.arange(nv) + 0.5)
+        ax.set_yticks(np.arange(nv) + 0.5)
+        ax.set_xticklabels(vars_list, fontsize=9)
+        ax.set_yticklabels(vars_list, fontsize=9)
+        ax.xaxis.tick_top()
+        ax.tick_params(length=0)
+        ax.set_title(f"{title}\n{caption}", fontsize=9.5, fontweight="bold", color=COLORS["truth"], pad=10)
+        ax.set_xlabel("Effect (columns) · Rows = cause", fontsize=7.5, color="#4A5568")
+
+    legend_handles = [
+        Patch(facecolor=COLORS["truth"], label="Truth"),
+        Patch(facecolor=COLORS["found"], label="Found (TP)"),
+        Patch(facecolor=COLORS["missed"], label="Missed (FN)"),
+        Patch(facecolor=COLORS["wrong"], label="Wrong (FP)"),
+        Patch(facecolor=COLORS["chain"], label="Chain (indirect)"),
+        Patch(facecolor=COLORS["undecided"], hatch="///", label="Undecided"),
+        Patch(facecolor=COLORS["hidden"], label="Hidden var"),
+    ]
+    fig.suptitle(suptitle + "  (Rows = cause, columns = effect)", fontsize=12.5, fontweight="bold", color=COLORS["truth"], y=0.99)
+    fig.legend(handles=legend_handles, loc="lower center", ncol=7, frameon=False, fontsize=8.5, bbox_to_anchor=(0.5, 0.0))
+    plt.tight_layout(rect=[0, 0.05, 1, 0.94])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, bbox_inches="tight", facecolor="#FFFFFF")
+    plt.close(fig)
+
+
+def save_scores_bar_png(
+    step_df: pd.DataFrame,
+    out_path: Path,
+    title: str,
+) -> None:
+    """Export static PNG bar chart of 20-seed mean F1 strict & lenient with 95% CI."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    base_all = step_df[step_df["method"] == "Baseline: all"]
+    sub = step_df[~step_df["method"].str.startswith("Baseline:")].copy()
+    if sub.empty:
+        return
+
+    methods = sub["method"].tolist()
+    x = np.arange(len(methods))
+    w = 0.36
+
+    fig, ax = plt.subplots(figsize=(max(6.5, 1.15 * len(methods) + 1.5), 4.2), dpi=200)
+    err_s = [
+        (sub["f1_strict_mean"] - sub["f1_strict_ci_low"]).clip(lower=0).to_numpy(),
+        (sub["f1_strict_ci_high"] - sub["f1_strict_mean"]).clip(lower=0).to_numpy(),
+    ]
+    err_l = [
+        (sub["f1_lenient_mean"] - sub["f1_lenient_ci_low"]).clip(lower=0).to_numpy(),
+        (sub["f1_lenient_ci_high"] - sub["f1_lenient_mean"]).clip(lower=0).to_numpy(),
+    ]
+    ax.bar(x - w / 2, sub["f1_strict_mean"], w, yerr=err_s, capsize=3, color=COLORS["truth"], label="F1 strict (chains = FP)")
+    ax.bar(x + w / 2, sub["f1_lenient_mean"], w, yerr=err_l, capsize=3, color=COLORS["found"], label="F1 lenient (chains excluded)")
+
+    if not base_all.empty:
+        ba = float(base_all["f1_strict_mean"].iloc[0])
+        ax.axhline(ba, linestyle="--", color=COLORS["wrong"], linewidth=1.6, label=f"Baseline: all (F1={ba:.2f})")
+    ax.axhline(0.0, linestyle=":", color="#94A3B8", linewidth=1.2, label="Baseline: empty (F1=0.00)")
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(methods, rotation=18, ha="right", fontsize=9)
+    ax.set_ylim(0, 1.12)
+    ax.set_ylabel("F1 score (20-seed mean ± 95% CI)", fontsize=9.5, color=COLORS["truth"])
+    ax.set_title(title, fontsize=11.5, fontweight="bold", color=COLORS["truth"])
+    ax.legend(frameon=False, fontsize=8.5, ncol=2, loc="upper right")
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    plt.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, bbox_inches="tight", facecolor="#FFFFFF")
+    plt.close(fig)
+
+
+def save_cross_step_png(
+    summary_df: pd.DataFrame,
+    out_path: Path,
+    steps: List[str],
+    title: str,
+) -> None:
+    """Export static PNG cross-step F1 strict progression chart."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    df = summary_df[summary_df["step_id"].isin(steps)].copy()
+    methods = [m for m in df["method"].unique() if not str(m).startswith("Baseline:")]
+    palette = [COLORS["found"], COLORS["truth"], COLORS["wrong"], "#2E8B57", "#8B5CF6", "#D946EF", "#0EA5E9", "#64748B"]
+
+    fig, ax = plt.subplots(figsize=(9.0, 4.6), dpi=200)
+    x_map = {s: i for i, s in enumerate(steps)}
+
+    for idx, m in enumerate(methods):
+        sub = df[df["method"] == m].set_index("step_id").reindex(steps).dropna(subset=["f1_strict_mean"])
+        if sub.empty:
+            continue
+        xs = [x_map[s] for s in sub.index]
+        ys = sub["f1_strict_mean"].to_numpy()
+        elo = (sub["f1_strict_mean"] - sub["f1_strict_ci_low"]).clip(lower=0).to_numpy()
+        ehi = (sub["f1_strict_ci_high"] - sub["f1_strict_mean"]).clip(lower=0).to_numpy()
+        ax.errorbar(xs, ys, yerr=[elo, ehi], marker="o", linewidth=2.0, capsize=3, label=m, color=palette[idx % len(palette)])
+
+    sub_all = df[df["method"] == "Baseline: all"].set_index("step_id").reindex(steps).dropna(subset=["f1_strict_mean"])
+    if not sub_all.empty:
+        ax.plot([x_map[s] for s in sub_all.index], sub_all["f1_strict_mean"], "--", color="#94A3B8", linewidth=1.6, label="Baseline: all")
+
+    ax.set_xticks(range(len(steps)))
+    ax.set_xticklabels(steps, fontsize=9.5)
+    ax.set_xlabel("Step preset", fontsize=10, color=COLORS["truth"])
+    ax.set_ylabel("F1 strict (20-seed mean ± 95% CI)", fontsize=10, color=COLORS["truth"])
+    ax.set_ylim(-0.03, 1.08)
+    ax.set_title(title, fontsize=12, fontweight="bold", color=COLORS["truth"])
+    ax.legend(frameon=False, fontsize=8.5, ncol=3, loc="upper right")
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.grid(axis="y", alpha=0.25)
+    plt.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, bbox_inches="tight", facecolor="#FFFFFF")
+    plt.close(fig)

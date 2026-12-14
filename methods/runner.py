@@ -1,0 +1,160 @@
+"""Unified method runner with STOP gate B exception handling and data-type checks."""
+from __future__ import annotations
+
+import time
+from typing import Any, Dict, List, Optional
+
+from config import METHOD_DATA_TYPE, SimSwitches
+from methods import MethodResult, empty_method_result
+from methods.baselines import run_baseline_all, run_baseline_empty
+from methods.event_study import run_event_study
+from methods.static_methods import run_direct_lingam, run_fci, run_ges, run_pc
+from methods.tigramite_methods import (
+    run_lpcmci,
+    run_pcmci_cmiknn,
+    run_pcmci_parcorr_matched,
+    run_pcmci_plus,
+)
+from methods.var_methods import run_granger_var, run_var_lingam
+from simulate import SimResult, simulate
+
+ALL_DISCOVERY_METHODS: List[str] = [
+    "PC",
+    "FCI",
+    "GES",
+    "DirectLiNGAM",
+    "Granger",
+    "VAR-LiNGAM",
+    "PCMCI+",
+    "PCMCI+ (CMIknn)",
+    "LPCMCI",
+    "Event study (actuators only, placebo)",
+    "Event study (placebo)",
+    "Event study (twin, simulator only)",
+    "Baseline: all",
+    "Baseline: empty",
+]
+
+
+def run_method(
+    method_name: str,
+    sim_res: SimResult,
+    *,
+    interv_data: Optional[Dict[str, Any]] = None,
+    use_static_analogue_for_fci_3b: bool = True,
+) -> MethodResult:
+    """Execute one causal discovery method safely (STOP gate B)."""
+    df_obs = sim_res.data_obs
+    variables = list(df_obs.columns)
+    sw = sim_res.switches
+    t0 = time.perf_counter()
+
+    # Check data-type mismatch for i.i.d. methods run on time-series data
+    dtype = METHOD_DATA_TYPE.get(method_name, "any")
+    iid_on_ts_warn = ""
+    if dtype == "i.i.d." and (not sw.static):
+        iid_on_ts_warn = " [Warning: i.i.d. method run on time-series data — ignores time order.]"
+
+    try:
+        if method_name == "Baseline: all":
+            return run_baseline_all(variables)
+        if method_name == "Baseline: empty":
+            return run_baseline_empty(variables)
+        if method_name == "PC":
+            res = run_pc(df_obs)
+            res.notes += iid_on_ts_warn
+            return res
+        if method_name == "FCI":
+            if use_static_analogue_for_fci_3b and (not sw.static) and sw.step_id in ("3b", "3b-strong"):
+                sw_stat = SimSwitches(**{**sw.to_dict(), "static": True})
+                stat_sim = simulate(sw_stat)
+                res = run_fci(stat_sim.data_obs)
+                res.notes += f" [Run on Step {sw.step_id} static analogue with hidden h.]"
+                return res
+            res = run_fci(df_obs)
+            res.notes += iid_on_ts_warn
+            return res
+        if method_name == "GES":
+            res = run_ges(df_obs)
+            res.notes += iid_on_ts_warn
+            return res
+        if method_name == "DirectLiNGAM":
+            res = run_direct_lingam(df_obs, seed=int(sw.seed))
+            res.notes += iid_on_ts_warn
+            return res
+        if method_name == "Granger":
+            if sw.static:
+                return empty_method_result(
+                    method_name, variables, status="not_applicable",
+                    notes="Not run: Granger [time series] requires time-series data.",
+                )
+            return run_granger_var(df_obs)
+        if method_name == "VAR-LiNGAM":
+            if sw.static:
+                return empty_method_result(
+                    method_name, variables, status="not_applicable",
+                    notes="Not run: VAR-LiNGAM [time series] requires time-series data.",
+                )
+            return run_var_lingam(df_obs, seed=int(sw.seed))
+        if method_name == "PCMCI+":
+            if sw.static:
+                return empty_method_result(
+                    method_name, variables, status="not_applicable",
+                    notes="Not run: PCMCI+ [time series] requires time-series data.",
+                )
+            return run_pcmci_plus(df_obs)
+        if method_name == "PCMCI+ (ParCorr, matched)":
+            if sw.static:
+                return empty_method_result(
+                    method_name, variables, status="not_applicable",
+                    notes="Not run: PCMCI+ (ParCorr, matched) [time series] requires time-series data.",
+                )
+            return run_pcmci_parcorr_matched(df_obs)
+        if method_name == "PCMCI+ (CMIknn)":
+            if sw.static:
+                return empty_method_result(
+                    method_name, variables, status="not_applicable",
+                    notes="Not run: PCMCI+ (CMIknn) [time series] requires time-series data.",
+                )
+            return run_pcmci_cmiknn(df_obs)
+        if method_name == "LPCMCI":
+            if sw.static:
+                return empty_method_result(
+                    method_name, variables, status="not_applicable",
+                    notes="Not run: LPCMCI [time series] requires time-series data.",
+                )
+            return run_lpcmci(df_obs)
+        if method_name == "Event study (actuators only, placebo)":
+            if sw.static:
+                return empty_method_result(
+                    method_name, variables, status="not_applicable",
+                    notes="Not run: Event study [time series] requires time-series step interventions.",
+                )
+            return run_event_study(sw, mode="actuators_only", interv_data=interv_data)
+        if method_name == "Event study (placebo)":
+            if sw.static:
+                return empty_method_result(
+                    method_name, variables, status="not_applicable",
+                    notes="Not run: Event study [time series] requires time-series step interventions.",
+                )
+            return run_event_study(sw, mode="placebo", interv_data=interv_data)
+        if method_name == "Event study (twin, simulator only)":
+            if sw.static:
+                return empty_method_result(
+                    method_name, variables, status="not_applicable",
+                    notes="Not run: Event study [time series] requires time-series step interventions.",
+                )
+            return run_event_study(sw, mode="twin", interv_data=interv_data)
+
+        return empty_method_result(
+            method_name, variables, status="failed", notes=f"Unknown method: {method_name}",
+        )
+    except Exception as exc:
+        dt = time.perf_counter() - t0
+        return empty_method_result(
+            method_name,
+            variables,
+            status="failed",
+            notes=f"Not run (error: {type(exc).__name__}: {exc})",
+            runtime_sec=dt,
+        )
