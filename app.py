@@ -105,6 +105,7 @@ from sweep import (
     generate_sweep_values,
 )
 from truth import TrueGraphResult, do_cut_matrix
+from verify import ALL_CHECK_IDS, CheckResult, run_verification_check
 from workspace import (
     Workspace,
     build_compare_scores,
@@ -2544,5 +2545,98 @@ elif active_tab == "Stability":
 
 
 elif active_tab == "Verify":
-    st.subheader("Verification Checks (Part D)")
-    st.info("Verification Checks (RR3) will be added in **Part D** after you review Sweep & Stability (Part C).")
+    st.subheader(f"Verification Checks (RR3) — {ws.name}")
+    st.markdown(
+        '<div class="ugent-banner"><strong>No single check proves a graph is right; together they show where it is fragile.</strong> '
+        "Run checks individually or all at once on any finished method in this workspace.</div>",
+        unsafe_allow_html=True,
+    )
+
+    done_for_verify = ws.done_methods()
+    if not data_is_fresh or ws.sim_result is None or not done_for_verify:
+        st.info("Simulate this workspace and run at least one method in the sidebar first, then return here to verify its graph.")
+    else:
+        sim_res = ws.sim_result
+        has_truth = bool(ws.kind == "toy" or getattr(ws, "has_truth", True))
+        vm_key = _ws_key(active_id, "verify_method")
+        if st.session_state.get(vm_key) not in done_for_verify:
+            st.session_state[vm_key] = done_for_verify[0]
+
+        vc1, vc2 = st.columns([1.8, 1.0])
+        chosen_vm = vc1.selectbox(
+            "Method result to verify",
+            options=done_for_verify,
+            format_func=method_label,
+            key=vm_key,
+        )
+        m_res_v = ws.method_results[chosen_vm]
+        v_cache: Dict[str, CheckResult] = ws.verify_results.setdefault(chosen_vm, {})
+
+        with vc2:
+            st.write("")
+            if st.button("▶ Run all 6 checks", type="primary", width="stretch", key=_ws_key(active_id, f"verify_all_{chosen_vm}")):
+                prog_v = st.progress(0.0, text="Running verification checks...")
+                for idx_c, cid in enumerate(ALL_CHECK_IDS):
+                    prog_v.progress(idx_c / len(ALL_CHECK_IDS), text=f"Running check {idx_c + 1}/6 ({cid})...")
+                    v_cache[cid] = run_verification_check(
+                        cid,
+                        sim_res,
+                        m_res_v,
+                        interv_data=ws.sim_interv_data,
+                        has_truth=has_truth,
+                    )
+                prog_v.progress(1.0, text="Done.")
+                st.rerun()
+
+        check_meta = [
+            ("implied_indep", "1. Implied independences (d-separation)", "Test conditional independences implied by the graph (unrolled lagged DAG when lags exist)."),
+            ("placebo_times", "2. Placebo (fake intervention times)", "For Event study: rerun with random fake step times on calm runs; arrows should disappear."),
+            ("fake_cause", "3. Random fake cause", "Add pure noise (and slow drifting noise for time series) and rerun; any link to it is false."),
+            ("data_subsets", "4. Data subsets (half-split)", "Split data into two halves and measure arrow agreement (Jaccard) and one-half-only arrows."),
+            ("shuffle_null", "5. Shuffle test (null graph)", "Destroy cross-variable links (circular shifts for time series, permutations for i.i.d.) and rerun."),
+            ("against_truth", "6. Against truth (only possible in a simulator)", "Existing F1 / SHD scores against the true graph, alongside trivial baselines."),
+        ]
+
+        badge_styles = {
+            "PASS": ("#DCFCE7", "#166534"),
+            "WARN": ("#FEF3C7", "#92400E"),
+            "FAIL": ("#FEE2E2", "#991B1B"),
+            "NOT_TESTABLE": ("#E2E8F0", "#334155"),
+            "NOT_APPLICABLE": ("#F1F5F9", "#475569"),
+        }
+
+        for cid, ctitle, cdesc in check_meta:
+            with st.container(border=True):
+                h1, h2 = st.columns([3.4, 1.0])
+                h1.markdown(f"**{ctitle}**  \n<span style='color:#5B6B82;font-size:0.88rem;'>{cdesc}</span>", unsafe_allow_html=True)
+                if h2.button("▶ Run check", width="stretch", key=_ws_key(active_id, f"vbtn_{chosen_vm}_{cid}")):
+                    with st.spinner(f"Running {ctitle}..."):
+                        v_cache[cid] = run_verification_check(
+                            cid,
+                            sim_res,
+                            m_res_v,
+                            interv_data=ws.sim_interv_data,
+                            has_truth=has_truth,
+                        )
+                    st.rerun()
+
+                chk = v_cache.get(cid)
+                if chk is not None:
+                    bg, fg = badge_styles.get(chk.status, ("#E2E8F0", "#334155"))
+                    lbl_txt = chk.status.replace("_", " ")
+                    st.markdown(
+                        f'<span style="background:{bg};color:{fg};padding:0.18rem 0.6rem;border-radius:4px;'
+                        f'font-weight:700;font-size:0.85rem;margin-right:8px;">{lbl_txt}</span>'
+                        f'<span style="color:#64748B;font-size:0.86rem;">Runtime: {chk.runtime_sec:.2f} s</span>',
+                        unsafe_allow_html=True,
+                    )
+                    st.markdown(chk.summary)
+                    st.caption(f"Meaning: {chk.meaning}")
+                    for nt in chk.notes:
+                        st.caption(f"Note: {nt}")
+                    if chk.details_df is not None and not chk.details_df.empty:
+                        with st.expander(f"Details ({len(chk.details_df)} rows)", expanded=(chk.status == "FAIL" or cid == "against_truth")):
+                            st.dataframe(chk.details_df, width="stretch", hide_index=True)
+
+        if v_cache:
+            st.caption(f"Stamp: `{format_stamp_one_line(ws.stamp)}`")
