@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import time
 import warnings
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import lingam
 import numpy as np
@@ -19,9 +19,14 @@ from config import METHOD_CONFIG
 from methods import MethodResult
 
 
-def run_granger_var(df_obs: pd.DataFrame) -> MethodResult:
+def run_granger_var(
+    df_obs: pd.DataFrame,
+    cfg_override: Optional[Dict[str, Any]] = None,
+) -> MethodResult:
     """Multivariate VAR Granger causality with BIC lag order and BH-FDR correction."""
-    cfg = METHOD_CONFIG["Granger"]
+    cfg = {**METHOD_CONFIG["Granger"], **(cfg_override or {})}
+    maxlags = max(1, int(cfg["maxlags"]))
+    alpha = float(cfg["alpha"])
     variables = list(df_obs.columns)
     n = len(variables)
     t0 = time.perf_counter()
@@ -29,9 +34,9 @@ def run_granger_var(df_obs: pd.DataFrame) -> MethodResult:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         model = VAR(df_obs)
-        order_res = model.select_order(maxlags=cfg["maxlags"])
+        order_res = model.select_order(maxlags=maxlags)
         lag_order = int(order_res.selected_orders.get(cfg["ic"], 1))
-        lag_order = max(1, min(lag_order, cfg["maxlags"]))
+        lag_order = max(1, min(lag_order, maxlags))
         fitted = model.fit(lag_order)
 
     pairs: List[Tuple[int, int]] = []
@@ -56,7 +61,7 @@ def run_granger_var(df_obs: pd.DataFrame) -> MethodResult:
             raw_pval_mat[i, j] = pv if np.isfinite(pv) else 1.0
 
     reject, qvals, _, _ = multipletests(
-        pvals_list, alpha=cfg["alpha"], method=cfg["correction"]
+        pvals_list, alpha=alpha, method=cfg["correction"]
     )
 
     adj = np.zeros((n, n), dtype=int)
@@ -108,9 +113,14 @@ def run_granger_var(df_obs: pd.DataFrame) -> MethodResult:
     )
 
 
-def run_var_lingam(df_obs: pd.DataFrame, seed: int = 42) -> MethodResult:
+def run_var_lingam(
+    df_obs: pd.DataFrame,
+    seed: int = 42,
+    cfg_override: Optional[Dict[str, Any]] = None,
+) -> MethodResult:
     """VAR-LiNGAM (lagged VAR + instantaneous DirectLiNGAM on residuals)."""
-    cfg = METHOD_CONFIG["VAR-LiNGAM"]
+    cfg = {**METHOD_CONFIG["VAR-LiNGAM"], **(cfg_override or {})}
+    lags = max(1, int(cfg["lags"]))
     variables = list(df_obs.columns)
     n = len(variables)
     X = df_obs.to_numpy(dtype=float)
@@ -118,7 +128,7 @@ def run_var_lingam(df_obs: pd.DataFrame, seed: int = 42) -> MethodResult:
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        model = lingam.VARLiNGAM(lags=cfg["lags"], prune=False, random_state=seed)
+        model = lingam.VARLiNGAM(lags=lags, prune=False, random_state=seed)
         model.fit(X)
 
     mats_ce = [np.asarray(B, dtype=float).T for B in model.adjacency_matrices_]

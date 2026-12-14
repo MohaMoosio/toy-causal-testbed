@@ -76,11 +76,19 @@ def compute_step_responses(
 def _ensure_full_interventions(
     switches: SimSwitches,
     interv_data: Optional[Dict[str, Any]] = None,
+    *,
+    step_size: Optional[float] = None,
+    n_repeats: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Ensure intervention runs exist for all observed variables plus T_ref and u_open."""
-    if interv_data is not None and all(
-        (v in interv_data["by_target"] or (v == "u" and ("u_closed_additive" in interv_data["by_target"] or "u_open" in interv_data["by_target"])))
-        for v in interv_data["observed_vars"]
+    if (
+        interv_data is not None
+        and step_size is None
+        and n_repeats is None
+        and all(
+            (v in interv_data["by_target"] or (v == "u" and ("u_closed_additive" in interv_data["by_target"] or "u_open" in interv_data["by_target"])))
+            for v in interv_data["observed_vars"]
+        )
     ):
         return interv_data
 
@@ -95,7 +103,7 @@ def _ensure_full_interventions(
     for v in obs_vars:
         if v not in ("v_ref", "u") and v not in targets:
             targets.append(v)
-    return simulate_interventions(switches, targets=targets)
+    return simulate_interventions(switches, targets=targets, n_repeats=n_repeats, step_size=step_size)
 
 
 def _target_key_for_var(var: str, switches: SimSwitches, by_target: Dict[str, Any]) -> Optional[str]:
@@ -113,6 +121,7 @@ def run_event_study(
     switches: SimSwitches,
     mode: str = "placebo",  # "placebo" | "twin" | "actuators_only"
     interv_data: Optional[Dict[str, Any]] = None,
+    cfg_override: Optional[Dict[str, Any]] = None,
 ) -> MethodResult:
     """Run Event Study ('actuators_only', 'placebo', or 'twin') and build reachability adjacency.
 
@@ -129,22 +138,24 @@ def run_event_study(
     else:
         name = "Event study (placebo)"
 
-    cfg = METHOD_CONFIG[name]
+    cfg = {**METHOD_CONFIG[name], **(cfg_override or {})}
     bw = int(cfg["before_win"])
     as_ = int(cfg["after_start"])
     ae = int(cfg["after_end"])
     alpha = float(cfg["fdr_alpha"])
+    step_size = cfg.get("step_size")
+    n_repeats = int(cfg["n_repeats"]) if cfg.get("n_repeats") is not None else None
 
     t0 = time.perf_counter()
     if is_act_only:
         # Only step realistic actuators: v_ref, u (closed additive / open), T_ref
-        if interv_data is not None and "v_ref" in interv_data["by_target"]:
+        if interv_data is not None and step_size is None and n_repeats is None and "v_ref" in interv_data["by_target"]:
             data = interv_data
         else:
             targets = ["v_ref", "u_closed_additive", "u_open", "T_ref"] if switches.controller_closed else ["v_ref", "u_open"]
-            data = simulate_interventions(switches, targets=targets)
+            data = simulate_interventions(switches, targets=targets, n_repeats=n_repeats, step_size=step_size)
     else:
-        data = _ensure_full_interventions(switches, interv_data)
+        data = _ensure_full_interventions(switches, interv_data, step_size=step_size, n_repeats=n_repeats)
 
     variables = list(data["observed_vars"])
     n = len(variables)

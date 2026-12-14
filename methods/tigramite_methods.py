@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import time
 import warnings
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -63,8 +63,11 @@ def _parse_tigramite_graph(
     return adj, undec, lag_info
 
 
-def run_pcmci_plus(df_obs: pd.DataFrame) -> MethodResult:
-    cfg = METHOD_CONFIG["PCMCI+"]
+def run_pcmci_plus(
+    df_obs: pd.DataFrame,
+    cfg_override: Optional[Dict[str, Any]] = None,
+) -> MethodResult:
+    cfg = {**METHOD_CONFIG["PCMCI+"], **(cfg_override or {})}
     variables = list(df_obs.columns)
     X = df_obs.to_numpy(dtype=float)
     t0 = time.perf_counter()
@@ -77,8 +80,8 @@ def run_pcmci_plus(df_obs: pd.DataFrame) -> MethodResult:
         warnings.simplefilter("ignore")
         res = pcmci.run_pcmciplus(
             tau_min=0,
-            tau_max=int(cfg["tau_max"]),
-            pc_alpha=float(cfg["pc_alpha"]),
+            tau_max=max(1, int(cfg["tau_max"])),
+            pc_alpha=None if cfg["pc_alpha"] is None else float(cfg["pc_alpha"]),
         )
 
     adj, undec, lag_info = _parse_tigramite_graph(res["graph"], variables)
@@ -104,8 +107,11 @@ def run_pcmci_plus(df_obs: pd.DataFrame) -> MethodResult:
     )
 
 
-def run_lpcmci(df_obs: pd.DataFrame) -> MethodResult:
-    cfg = METHOD_CONFIG["LPCMCI"]
+def run_lpcmci(
+    df_obs: pd.DataFrame,
+    cfg_override: Optional[Dict[str, Any]] = None,
+) -> MethodResult:
+    cfg = {**METHOD_CONFIG["LPCMCI"], **(cfg_override or {})}
     variables = list(df_obs.columns)
     X = df_obs.to_numpy(dtype=float)
     t0 = time.perf_counter()
@@ -118,7 +124,7 @@ def run_lpcmci(df_obs: pd.DataFrame) -> MethodResult:
         warnings.simplefilter("ignore")
         res = lpcmci.run_lpcmci(
             tau_min=0,
-            tau_max=int(cfg["tau_max"]),
+            tau_max=max(1, int(cfg["tau_max"])),
             pc_alpha=float(cfg["pc_alpha"]),
         )
 
@@ -145,9 +151,12 @@ def run_lpcmci(df_obs: pd.DataFrame) -> MethodResult:
     )
 
 
-def run_pcmci_parcorr_matched(df_obs: pd.DataFrame) -> MethodResult:
+def run_pcmci_parcorr_matched(
+    df_obs: pd.DataFrame,
+    cfg_override: Optional[Dict[str, Any]] = None,
+) -> MethodResult:
     """Linear PCMCI+ (ParCorr) capped to the exact same N & tau_max as CMIknn for fair comparison."""
-    cfg = METHOD_CONFIG["PCMCI+ (ParCorr, matched)"]
+    cfg = {**METHOD_CONFIG["PCMCI+ (ParCorr, matched)"], **(cfg_override or {})}
     variables = list(df_obs.columns)
     max_n = int(cfg.get("max_samples", 400))
     X = df_obs.to_numpy(dtype=float)[:max_n]
@@ -161,7 +170,7 @@ def run_pcmci_parcorr_matched(df_obs: pd.DataFrame) -> MethodResult:
         warnings.simplefilter("ignore")
         res = pcmci.run_pcmciplus(
             tau_min=0,
-            tau_max=int(cfg["tau_max"]),
+            tau_max=max(1, int(cfg["tau_max"])),
             pc_alpha=float(cfg["pc_alpha"]),
         )
 
@@ -188,9 +197,12 @@ def run_pcmci_parcorr_matched(df_obs: pd.DataFrame) -> MethodResult:
     )
 
 
-def run_pcmci_cmiknn(df_obs: pd.DataFrame) -> MethodResult:
+def run_pcmci_cmiknn(
+    df_obs: pd.DataFrame,
+    cfg_override: Optional[Dict[str, Any]] = None,
+) -> MethodResult:
     """Nonlinear PCMCI+ using k-NN Conditional Mutual Information (CMIknn)."""
-    cfg = METHOD_CONFIG["PCMCI+ (CMIknn)"]
+    cfg = {**METHOD_CONFIG["PCMCI+ (CMIknn)"], **(cfg_override or {})}
     variables = list(df_obs.columns)
     max_n = int(cfg.get("max_samples", 1000))
     X = df_obs.to_numpy(dtype=float)
@@ -213,7 +225,7 @@ def run_pcmci_cmiknn(df_obs: pd.DataFrame) -> MethodResult:
         warnings.simplefilter("ignore")
         res = pcmci.run_pcmciplus(
             tau_min=0,
-            tau_max=int(cfg["tau_max"]),
+            tau_max=max(1, int(cfg["tau_max"])),
             pc_alpha=float(cfg["pc_alpha"]),
         )
 

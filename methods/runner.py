@@ -42,6 +42,7 @@ def run_method(
     *,
     interv_data: Optional[Dict[str, Any]] = None,
     use_static_analogue_for_fci_3b: bool = True,
+    cfg_override: Optional[Dict[str, Any]] = None,
 ) -> MethodResult:
     """Execute one causal discovery method safely (STOP gate B)."""
     df_obs = sim_res.data_obs
@@ -61,25 +62,25 @@ def run_method(
         if method_name == "Baseline: empty":
             return run_baseline_empty(variables)
         if method_name == "PC":
-            res = run_pc(df_obs)
+            res = run_pc(df_obs, cfg_override=cfg_override)
             res.notes += iid_on_ts_warn
             return res
         if method_name == "FCI":
             if use_static_analogue_for_fci_3b and (not sw.static) and sw.step_id in ("3b", "3b-strong"):
                 sw_stat = SimSwitches(**{**sw.to_dict(), "static": True})
                 stat_sim = simulate(sw_stat)
-                res = run_fci(stat_sim.data_obs)
+                res = run_fci(stat_sim.data_obs, cfg_override=cfg_override)
                 res.notes += f" [Run on Step {sw.step_id} static analogue with hidden h.]"
                 return res
-            res = run_fci(df_obs)
+            res = run_fci(df_obs, cfg_override=cfg_override)
             res.notes += iid_on_ts_warn
             return res
         if method_name == "GES":
-            res = run_ges(df_obs)
+            res = run_ges(df_obs, cfg_override=cfg_override)
             res.notes += iid_on_ts_warn
             return res
         if method_name == "DirectLiNGAM":
-            res = run_direct_lingam(df_obs, seed=int(sw.seed))
+            res = run_direct_lingam(df_obs, seed=int(sw.seed), cfg_override=cfg_override)
             res.notes += iid_on_ts_warn
             return res
         if method_name == "Granger":
@@ -88,63 +89,63 @@ def run_method(
                     method_name, variables, status="not_applicable",
                     notes="Not run: Granger [time series] requires time-series data.",
                 )
-            return run_granger_var(df_obs)
+            return run_granger_var(df_obs, cfg_override=cfg_override)
         if method_name == "VAR-LiNGAM":
             if sw.static:
                 return empty_method_result(
                     method_name, variables, status="not_applicable",
                     notes="Not run: VAR-LiNGAM [time series] requires time-series data.",
                 )
-            return run_var_lingam(df_obs, seed=int(sw.seed))
+            return run_var_lingam(df_obs, seed=int(sw.seed), cfg_override=cfg_override)
         if method_name == "PCMCI+":
             if sw.static:
                 return empty_method_result(
                     method_name, variables, status="not_applicable",
                     notes="Not run: PCMCI+ [time series] requires time-series data.",
                 )
-            return run_pcmci_plus(df_obs)
+            return run_pcmci_plus(df_obs, cfg_override=cfg_override)
         if method_name == "PCMCI+ (ParCorr, matched)":
             if sw.static:
                 return empty_method_result(
                     method_name, variables, status="not_applicable",
                     notes="Not run: PCMCI+ (ParCorr, matched) [time series] requires time-series data.",
                 )
-            return run_pcmci_parcorr_matched(df_obs)
+            return run_pcmci_parcorr_matched(df_obs, cfg_override=cfg_override)
         if method_name == "PCMCI+ (CMIknn)":
             if sw.static:
                 return empty_method_result(
                     method_name, variables, status="not_applicable",
                     notes="Not run: PCMCI+ (CMIknn) [time series] requires time-series data.",
                 )
-            return run_pcmci_cmiknn(df_obs)
+            return run_pcmci_cmiknn(df_obs, cfg_override=cfg_override)
         if method_name == "LPCMCI":
             if sw.static:
                 return empty_method_result(
                     method_name, variables, status="not_applicable",
                     notes="Not run: LPCMCI [time series] requires time-series data.",
                 )
-            return run_lpcmci(df_obs)
+            return run_lpcmci(df_obs, cfg_override=cfg_override)
         if method_name == "Event study (actuators only, placebo)":
             if sw.static:
                 return empty_method_result(
                     method_name, variables, status="not_applicable",
                     notes="Not run: Event study [time series] requires time-series step interventions.",
                 )
-            return run_event_study(sw, mode="actuators_only", interv_data=interv_data)
+            return run_event_study(sw, mode="actuators_only", interv_data=interv_data, cfg_override=cfg_override)
         if method_name == "Event study (placebo)":
             if sw.static:
                 return empty_method_result(
                     method_name, variables, status="not_applicable",
                     notes="Not run: Event study [time series] requires time-series step interventions.",
                 )
-            return run_event_study(sw, mode="placebo", interv_data=interv_data)
+            return run_event_study(sw, mode="placebo", interv_data=interv_data, cfg_override=cfg_override)
         if method_name == "Event study (twin, simulator only)":
             if sw.static:
                 return empty_method_result(
                     method_name, variables, status="not_applicable",
                     notes="Not run: Event study [time series] requires time-series step interventions.",
                 )
-            return run_event_study(sw, mode="twin", interv_data=interv_data)
+            return run_event_study(sw, mode="twin", interv_data=interv_data, cfg_override=cfg_override)
 
         return empty_method_result(
             method_name, variables, status="failed", notes=f"Unknown method: {method_name}",

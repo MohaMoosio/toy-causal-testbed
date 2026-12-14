@@ -1560,6 +1560,288 @@ def plot_compare_variable_timeseries(
 
 
 # ---------------------------------------------------------------------------
+# Parameter Sweep & Arrow Stability Charts (Part C)
+# ---------------------------------------------------------------------------
+def _hex_to_rgba(hex_col: str, alpha: float) -> str:
+    h = hex_col.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return f"rgba({r}, {g}, {b}, {alpha})"
+
+
+def plot_sweep_f1_curve(
+    agg_df: pd.DataFrame,
+    param_label: str,
+    metric: str = "f1_strict",
+    use_log_x: bool = False,
+) -> go.Figure:
+    """Line chart of mean F1 (± 95% band) vs swept setting with dashed baselines (Part C1)."""
+    fig = go.Figure()
+    if agg_df.empty:
+        return fig
+
+    palette = [
+        COLORS["found"],
+        COLORS["truth"],
+        COLORS["wrong"],
+        "#2E8B57",
+        "#8B5CF6",
+        "#0EA5E9",
+        "#D946EF",
+        "#64748B",
+    ]
+    mean_col = f"{metric}_mean"
+    lo_col = f"{metric}_ci_low"
+    hi_col = f"{metric}_ci_high"
+    m_title = "F1 strict" if metric == "f1_strict" else "F1 lenient"
+
+    methods = [m for m in dict.fromkeys(agg_df["method"].tolist()) if not str(m).startswith("Baseline:")]
+    for idx, m in enumerate(methods):
+        sub = agg_df[agg_df["method"] == m].dropna(subset=[mean_col]).sort_values("param_value")
+        if sub.empty:
+            continue
+        xs = sub["param_value"].tolist()
+        ys = sub[mean_col].tolist()
+        lo = sub[lo_col].clip(lower=0.0, upper=1.0).tolist()
+        hi = sub[hi_col].clip(lower=0.0, upper=1.0).tolist()
+        col = palette[idx % len(palette)]
+        lbl = str(sub["method_label"].iloc[0])
+
+        fig.add_trace(
+            go.Scatter(
+                x=xs + xs[::-1],
+                y=hi + lo[::-1],
+                fill="toself",
+                fillcolor=_hex_to_rgba(col, 0.14),
+                line=dict(color="rgba(0,0,0,0)"),
+                hoverinfo="skip",
+                showlegend=False,
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=xs,
+                y=ys,
+                mode="lines+markers",
+                name=lbl,
+                line=dict(color=col, width=2.6),
+                marker=dict(size=7),
+            )
+        )
+
+    # Trivial baselines as dashed reference lines
+    for b_name, dash_style, b_col in (
+        ("Baseline: all", "dash", "#94A3B8"),
+        ("Baseline: empty", "dot", "#CBD5E1"),
+    ):
+        sub_b = agg_df[agg_df["method"] == b_name].dropna(subset=[mean_col]).sort_values("param_value")
+        if not sub_b.empty:
+            fig.add_trace(
+                go.Scatter(
+                    x=sub_b["param_value"].tolist(),
+                    y=sub_b[mean_col].tolist(),
+                    mode="lines",
+                    name=b_name,
+                    line=dict(color=b_col, width=2.0, dash=dash_style),
+                )
+            )
+
+    all_x = agg_df["param_value"].dropna().tolist()
+    x_type = "log" if (use_log_x and all(float(x) > 0 for x in all_x)) else "linear"
+
+    fig.update_layout(
+        title=dict(text=f"{m_title} vs {param_label} (mean ± 95% CI)", font=dict(size=15.5, color=COLORS["truth"])),
+        xaxis=dict(title=param_label, type=x_type),
+        yaxis=dict(title=m_title, range=[-0.04, 1.08]),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=400,
+        margin=dict(l=52, r=20, t=58, b=75),
+        legend=dict(orientation="h", yanchor="top", y=-0.20, xanchor="left", x=0.0),
+    )
+    return fig
+
+
+def plot_sweep_count_curve(
+    agg_df: pd.DataFrame,
+    param_label: str,
+    count_col: str = "wrong",
+    use_log_x: bool = False,
+) -> go.Figure:
+    """Line chart of a chosen arrow count (wrong, missed, chain, undecided) vs setting (Part C1)."""
+    fig = go.Figure()
+    if agg_df.empty:
+        return fig
+
+    palette = [
+        COLORS["found"],
+        COLORS["truth"],
+        COLORS["wrong"],
+        "#2E8B57",
+        "#8B5CF6",
+        "#0EA5E9",
+        "#D946EF",
+        "#64748B",
+    ]
+    label_map = {
+        "wrong": "Wrong arrows (FP)",
+        "missed": "Missed arrows (FN)",
+        "chain": "Chain arrows (indirect)",
+        "undecided": "Undecided marks",
+    }
+    mean_col = f"{count_col}_mean"
+    lo_col = f"{count_col}_ci_low"
+    hi_col = f"{count_col}_ci_high"
+    y_lbl = label_map.get(count_col, count_col)
+
+    methods = [m for m in dict.fromkeys(agg_df["method"].tolist()) if not str(m).startswith("Baseline:")]
+    for idx, m in enumerate(methods):
+        sub = agg_df[agg_df["method"] == m].dropna(subset=[mean_col]).sort_values("param_value")
+        if sub.empty:
+            continue
+        xs = sub["param_value"].tolist()
+        ys = sub[mean_col].tolist()
+        lo = sub[lo_col].clip(lower=0.0).tolist()
+        hi = sub[hi_col].clip(lower=0.0).tolist()
+        col = palette[idx % len(palette)]
+        lbl = str(sub["method_label"].iloc[0])
+
+        fig.add_trace(
+            go.Scatter(
+                x=xs + xs[::-1],
+                y=hi + lo[::-1],
+                fill="toself",
+                fillcolor=_hex_to_rgba(col, 0.14),
+                line=dict(color="rgba(0,0,0,0)"),
+                hoverinfo="skip",
+                showlegend=False,
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=xs,
+                y=ys,
+                mode="lines+markers",
+                name=lbl,
+                line=dict(color=col, width=2.4),
+                marker=dict(size=7),
+            )
+        )
+
+    all_x = agg_df["param_value"].dropna().tolist()
+    x_type = "log" if (use_log_x and all(float(x) > 0 for x in all_x)) else "linear"
+
+    fig.update_layout(
+        title=dict(text=f"{y_lbl} vs {param_label} (mean ± 95% CI)", font=dict(size=15, color=COLORS["truth"])),
+        xaxis=dict(title=param_label, type=x_type),
+        yaxis=dict(title=y_lbl, rangemode="tozero"),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=360,
+        margin=dict(l=52, r=20, t=55, b=75),
+        legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="left", x=0.0),
+    )
+    return fig
+
+
+def plot_stability_heatmap(
+    truth: TrueGraphResult,
+    freq_full: np.ndarray,
+    method_lbl: str,
+    n_runs: int,
+    mode_lbl: str,
+    height: int = 420,
+) -> go.Figure:
+    """0-100% arrow stability heatmap with gold outlines around true direct arrows (Part C2)."""
+    vars_list = truth.variables
+    hidden_set = set(truth.hidden_vars)
+    n = len(vars_list)
+
+    z = np.full((n, n), np.nan, dtype=float)
+    text_mat = [["" for _ in range(n)] for _ in range(n)]
+    hover_mat = [["" for _ in range(n)] for _ in range(n)]
+
+    for i, src in enumerate(vars_list):
+        for j, dst in enumerate(vars_list):
+            if i == j:
+                hover_mat[i][j] = f"<b>{src} → {dst}</b><br>Diagonal (excluded)"
+                continue
+            if src in hidden_set or dst in hidden_set:
+                hover_mat[i][j] = f"<b>{src} → {dst}</b><br>Hidden variable (unobserved)"
+                continue
+
+            val = float(freq_full[i, j]) if np.isfinite(freq_full[i, j]) else 0.0
+            z[i, j] = val
+            is_true = bool(truth.direct_adj[i, j] == 1)
+            is_chain = (not is_true) and bool(truth.ancestral_adj[i, j] == 1)
+            st_txt = "TRUE direct arrow" if is_true else ("Indirect chain" if is_chain else "Wrong (not a cause)")
+            if val > 0.0 or is_true:
+                text_mat[i][j] = f"{val:.0f}%"
+            hover_mat[i][j] = (
+                f"<b>{src} → {dst}</b><br>"
+                f"Drawn in: <b>{val:.1f}%</b> of {n_runs} runs<br>"
+                f"Status: <b>{st_txt}</b>"
+            )
+
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=z,
+            x=vars_list,
+            y=vars_list,
+            zmin=0.0,
+            zmax=100.0,
+            colorscale=[
+                [0.0, "#FFFFFF"],
+                [0.25, "#DCE9FA"],
+                [0.55, "#6BA3E8"],
+                [0.82, COLORS["found"]],
+                [1.0, COLORS["truth"]],
+            ],
+            colorbar=dict(title="% drawn", ticksuffix="%", len=0.82),
+            text=text_mat,
+            texttemplate="%{text}",
+            textfont=dict(size=11.5),
+            hoverinfo="text",
+            hovertext=hover_mat,
+            xgap=2,
+            ygap=2,
+        )
+    )
+
+    # Shade hidden rows/columns and outline EVERY observed true direct arrow in high-contrast gold
+    for i, src in enumerate(vars_list):
+        for j, dst in enumerate(vars_list):
+            if src in hidden_set or dst in hidden_set:
+                fig.add_shape(
+                    type="rect",
+                    x0=j - 0.48, x1=j + 0.48, y0=i - 0.48, y1=i + 0.48,
+                    fillcolor=COLORS["hidden"],
+                    line=dict(width=0),
+                    layer="below",
+                )
+            elif i != j and truth.direct_adj[i, j] == 1:
+                fig.add_shape(
+                    type="rect",
+                    x0=j - 0.47, x1=j + 0.47, y0=i - 0.47, y1=i + 0.47,
+                    fillcolor="rgba(0,0,0,0)",
+                    line=dict(color="#F59E0B", width=3.2),
+                    layer="above",
+                )
+
+    t_wrapped = _wrap_plotly_title(method_lbl, max_line=28)
+    cap = f"{n_runs} {mode_lbl} · Gold outline = true direct arrow · Rows = cause, cols = effect"
+    fig.update_layout(
+        title=dict(text=f"<b>{t_wrapped}</b><br><sup>{cap}</sup>", font=dict(size=13.5, color=COLORS["truth"])),
+        xaxis=dict(side="top", tickfont=dict(size=12)),
+        yaxis=dict(autorange="reversed", tickfont=dict(size=12)),
+        plot_bgcolor="#F1F5F9",
+        paper_bgcolor="#FFFFFF",
+        margin=dict(l=35, r=16, t=(120 if "<br>" in t_wrapped else 100), b=16),
+        height=height,
+    )
+    return fig
+
+
+# ---------------------------------------------------------------------------
 # Static Matplotlib PNG Exporters (for slides in figures/ & app downloads)
 # ---------------------------------------------------------------------------
 def _draw_mpl_status_matrix(

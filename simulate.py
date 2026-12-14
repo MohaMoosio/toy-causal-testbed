@@ -323,8 +323,8 @@ def _simulate_static(
         cols["a"] = (y > DEFAULT_PARAMS["f8_alarm_thresh"]).astype(float)
 
     if switches.speed_sensor_noise:
-        cols["v"] = cols["v"] + _draw_noise(rng, N, DEFAULT_PARAMS["sigma_m"], nt)
-        cols["w"] = cols["w"] + _draw_noise(rng, N, DEFAULT_PARAMS["sigma_m"], nt)
+        cols["v"] = cols["v"] + _draw_noise(rng, N, float(switches.sigma_m), nt)
+        cols["w"] = cols["w"] + _draw_noise(rng, N, float(switches.sigma_m), nt)
 
     df_full = pd.DataFrame({var: cols[var] for var in truth.variables})
     df_obs = df_full[truth.observed_vars].copy()
@@ -428,8 +428,8 @@ def simulate(
     e_y = _draw_noise(rng, total_len, sigma_y, nt)
     e_y2 = _draw_noise(rng, total_len, sigma, nt)
     e_u = _draw_noise(rng, total_len, sigma_u_eff, nt)
-    e_vm = _draw_noise(rng, total_len, DEFAULT_PARAMS["sigma_m"], nt)
-    e_wm = _draw_noise(rng, total_len, DEFAULT_PARAMS["sigma_m"], nt)
+    e_vm = _draw_noise(rng, total_len, float(switches.sigma_m), nt)
+    e_wm = _draw_noise(rng, total_len, float(switches.sigma_m), nt)
 
     # Optional Step 6b 2-state HMM roller wear mode (0=healthy, 1=worn)
     wear_mode = np.zeros(total_len, dtype=int)

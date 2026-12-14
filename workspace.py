@@ -646,9 +646,9 @@ def save_workspaces(
             "bridge_kalman_result": ws.bridge_kalman_result,
             "bridge_hmm_result": ws.bridge_hmm_result,
             "rc_live_result": ws.rc_live_result,
-            "sweep_results": ws.sweep_results,
-            "stability_results": ws.stability_results,
-            "verify_results": ws.verify_results,
+            "sweep_results": {k: v for k, v in ws.sweep_results.items() if k != "_job"},
+            "stability_results": {k: v for k, v in ws.stability_results.items() if k != "_job"},
+            "verify_results": {k: v for k, v in ws.verify_results.items() if k != "_job"},
         }
         with open(ws_dir / "state.pkl", "wb") as f:
             pickle.dump(state_payload, f, protocol=pickle.HIGHEST_PROTOCOL)

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import time
-from typing import List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -50,12 +50,12 @@ def _parse_causallearn_graph(G_mat: np.ndarray) -> Tuple[np.ndarray, np.ndarray]
     return adj, undec
 
 
-def run_pc(df_obs: pd.DataFrame) -> MethodResult:
-    cfg = METHOD_CONFIG["PC"]
+def run_pc(df_obs: pd.DataFrame, cfg_override: Optional[Dict[str, Any]] = None) -> MethodResult:
+    cfg = {**METHOD_CONFIG["PC"], **(cfg_override or {})}
     variables = list(df_obs.columns)
     X = df_obs.to_numpy(dtype=float)
     t0 = time.perf_counter()
-    cg = pc(X, alpha=cfg["alpha"], indep_test=cfg["indep_test"], show_progress=False)
+    cg = pc(X, alpha=float(cfg["alpha"]), indep_test=cfg["indep_test"], show_progress=False)
     adj, undec = _parse_causallearn_graph(cg.G.graph)
     dt = time.perf_counter() - t0
     return MethodResult(
@@ -69,15 +69,15 @@ def run_pc(df_obs: pd.DataFrame) -> MethodResult:
     )
 
 
-def run_fci(df_obs: pd.DataFrame) -> MethodResult:
-    cfg = METHOD_CONFIG["FCI"]
+def run_fci(df_obs: pd.DataFrame, cfg_override: Optional[Dict[str, Any]] = None) -> MethodResult:
+    cfg = {**METHOD_CONFIG["FCI"], **(cfg_override or {})}
     variables = list(df_obs.columns)
     X = df_obs.to_numpy(dtype=float)
     t0 = time.perf_counter()
     G, _edges = fci(
         X,
         independence_test_method=cfg["indep_test"],
-        alpha=cfg["alpha"],
+        alpha=float(cfg["alpha"]),
         verbose=False,
         show_progress=False,
     )
@@ -94,8 +94,8 @@ def run_fci(df_obs: pd.DataFrame) -> MethodResult:
     )
 
 
-def run_ges(df_obs: pd.DataFrame) -> MethodResult:
-    cfg = METHOD_CONFIG["GES"]
+def run_ges(df_obs: pd.DataFrame, cfg_override: Optional[Dict[str, Any]] = None) -> MethodResult:
+    cfg = {**METHOD_CONFIG["GES"], **(cfg_override or {})}
     variables = list(df_obs.columns)
     X = df_obs.to_numpy(dtype=float)
     t0 = time.perf_counter()
@@ -113,8 +113,12 @@ def run_ges(df_obs: pd.DataFrame) -> MethodResult:
     )
 
 
-def run_direct_lingam(df_obs: pd.DataFrame, seed: int = 42) -> MethodResult:
-    cfg = METHOD_CONFIG["DirectLiNGAM"]
+def run_direct_lingam(
+    df_obs: pd.DataFrame,
+    seed: int = 42,
+    cfg_override: Optional[Dict[str, Any]] = None,
+) -> MethodResult:
+    cfg = {**METHOD_CONFIG["DirectLiNGAM"], **(cfg_override or {})}
     variables = list(df_obs.columns)
     X = df_obs.to_numpy(dtype=float)
     t0 = time.perf_counter()
@@ -123,7 +127,7 @@ def run_direct_lingam(df_obs: pd.DataFrame, seed: int = 42) -> MethodResult:
     # lingam convention: B[effect, cause] -> transpose to [cause, effect]
     W = np.asarray(model.adjacency_matrix_, dtype=float).T
     np.fill_diagonal(W, 0.0)
-    adj = (np.abs(W) > cfg["threshold"]).astype(int)
+    adj = (np.abs(W) > float(cfg["threshold"])).astype(int)
     undec = np.zeros_like(adj)
     dt = time.perf_counter() - t0
     return MethodResult(

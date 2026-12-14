@@ -145,6 +145,10 @@ DEFAULT_PARAMS: Dict[str, Any] = {
     "burn_in": 200,
     "stability_steps": 10000,
     "stability_max_abs": 1e4,
+    # Stability & bootstrap (Part C2)
+    "bootstrap_block_len": 25,
+    "sweep_default_seeds": 10,
+    "stability_default_runs": 20,
     # Interventions (Step 5)
     "interv_step_size": 1.0,
     "interv_n_repeats": 30,
@@ -344,6 +348,7 @@ class SimSwitches:
     T_ref: float = DEFAULT_PARAMS["T_ref"]
     sigma: float = DEFAULT_PARAMS["sigma"]
     sigma_u: float = DEFAULT_PARAMS["sigma_u"]
+    sigma_m: float = DEFAULT_PARAMS["sigma_m"]
     noise_type: str = DEFAULT_PARAMS["noise_type"]
     N: int = DEFAULT_PARAMS["N"]
     seed: int = DEFAULT_SEED

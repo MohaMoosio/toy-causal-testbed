@@ -70,7 +70,10 @@ from plots import (
     plot_kalman_step_frame,
     plot_network_view,
     plot_not_run_placeholder,
+    plot_stability_heatmap,
     plot_step_responses,
+    plot_sweep_count_curve,
+    plot_sweep_f1_curve,
     plot_teaching_flowchart,
     plot_teaching_graph_frame,
     plot_timeseries,
@@ -89,6 +92,17 @@ from stamp import (
     dataframe_to_stamped_csv,
     format_compare_stamp_one_line,
     format_stamp_one_line,
+)
+from sweep import (
+    SWEEP_PARAMS,
+    SweepJob,
+    SweepResult,
+    aggregate_sweep_results,
+    compute_break_points,
+    compute_stability_summary,
+    estimate_runtime_sec,
+    evaluate_stability_selection,
+    generate_sweep_values,
 )
 from truth import TrueGraphResult, do_cut_matrix
 from workspace import (
@@ -350,6 +364,7 @@ def _build_switches_from_ws_widgets(ws: Workspace) -> SimSwitches:
         T_ref=float(st.session_state[_ws_key(wid, "sw_T_ref")]),
         sigma=float(st.session_state[_ws_key(wid, "sw_sigma")]),
         sigma_u=float(st.session_state[_ws_key(wid, "sw_sigma_u")]),
+        sigma_m=float(st.session_state.get(_ws_key(wid, "sw_sigma_m"), DEFAULT_PARAMS["sigma_m"])),
         noise_type=str(st.session_state[_ws_key(wid, "sw_noise_type")]),
         N=int(st.session_state[_ws_key(wid, "sw_N")]),
         seed=int(st.session_state[_ws_key(wid, "sw_seed")]),
@@ -668,6 +683,8 @@ with st.sidebar:
         st.caption("Extra switches")
         st.selectbox("Sampling factor k", options=[1, 2, 5, 10], key=_ws_key(active_id, "sw_sampling_factor"))
         st.checkbox("Speed sensor noise on v, w", key=_ws_key(active_id, "sw_speed_sensor_noise"))
+        if st.session_state[_ws_key(active_id, "sw_speed_sensor_noise")]:
+            st.number_input("Speed noise sigma_m", min_value=0.0, max_value=1.0, step=0.05, format="%.3f", key=_ws_key(active_id, "sw_sigma_m"))
         st.checkbox("Nonlinear tension tanh (EXPLORATORY)", key=_ws_key(active_id, "sw_nonlinear_tension"))
 
         st.divider()
@@ -1990,15 +2007,542 @@ elif active_tab == "Compare":
 
 
 elif active_tab == "Sweep":
-    st.subheader("Parameter Sweep (Part C1)")
-    st.info("Parameter Sweep will be added in **Part C** after you review Workspaces (Part A) and Reproducibility Stamps (Part B).")
+    st.subheader(f"Parameter Sweep — {ws.name}")
+    st.caption(
+        "Vary one setting across a range, rerun chosen methods over multiple seeds, and pinpoint where each method breaks. "
+        "Nothing runs until you press Run sweep; results are cached in this workspace."
+    )
+
+    non_base_methods = [m for m in ALL_DISCOVERY_METHODS if not m.startswith("Baseline:")]
+    if current_switches.static:
+        avail_sweep_methods = [m for m in non_base_methods if METHOD_DATA_TYPE.get(m) == "i.i.d."]
+        default_sweep_methods = [m for m in ("PC", "DirectLiNGAM") if m in avail_sweep_methods]
+    else:
+        avail_sweep_methods = non_base_methods
+        default_sweep_methods = [m for m in ("Granger", "PCMCI+") if m in avail_sweep_methods]
+
+    # Sweep configuration panel
+    with st.container(border=True):
+        param_keys = list(SWEEP_PARAMS.keys())
+        p_key = _ws_key(active_id, "sweep_param")
+        st.session_state.setdefault(p_key, "max_lag" if not current_switches.static else "N")
+        chosen_param = st.selectbox(
+            "Setting to vary",
+            options=param_keys,
+            format_func=lambda k: SWEEP_PARAMS[k]["label"],
+            key=p_key,
+            help="Choose one physical, noise, controller, method, or intervention setting to vary.",
+        )
+        spec = SWEEP_PARAMS[chosen_param]
+        st.caption(spec["help"])
+
+        # Reset range widgets cleanly when parameter changes
+        prev_p_key = _ws_key(active_id, "sweep_prev_param")
+        start_k = _ws_key(active_id, "sweep_start")
+        stop_k = _ws_key(active_id, "sweep_stop")
+        pts_k = _ws_key(active_id, "sweep_pts")
+        sp_k = _ws_key(active_id, "sweep_spacing")
+        if st.session_state.get(prev_p_key) != chosen_param:
+            st.session_state[prev_p_key] = chosen_param
+            st.session_state[start_k] = spec["default_start"]
+            st.session_state[stop_k] = spec["default_stop"]
+            st.session_state[pts_k] = spec["default_points"]
+            st.session_state[sp_k] = spec["default_spacing"]
+
+        sc1, sc2, sc3, sc4, sc5 = st.columns([1.0, 1.0, 0.85, 0.95, 0.95])
+        if spec["dtype"] == "int":
+            sw_start = sc1.number_input(
+                "Start",
+                min_value=int(spec["min_val"]),
+                max_value=int(spec["max_val"]),
+                step=1,
+                key=start_k,
+            )
+            sw_stop = sc2.number_input(
+                "Stop",
+                min_value=int(spec["min_val"]),
+                max_value=int(spec["max_val"]),
+                step=1,
+                key=stop_k,
+            )
+        else:
+            step_f = 0.005 if chosen_param == "alpha" else 0.05
+            fmt_f = "%.4f" if chosen_param == "alpha" else "%.3f"
+            sw_start = sc1.number_input(
+                "Start",
+                min_value=float(spec["min_val"]),
+                max_value=float(spec["max_val"]),
+                step=step_f,
+                format=fmt_f,
+                key=start_k,
+            )
+            sw_stop = sc2.number_input(
+                "Stop",
+                min_value=float(spec["min_val"]),
+                max_value=float(spec["max_val"]),
+                step=step_f,
+                format=fmt_f,
+                key=stop_k,
+            )
+        sw_pts = sc3.number_input("Points", min_value=2, max_value=15, step=1, key=pts_k)
+        sw_spacing = sc4.selectbox("Spacing", options=["linear", "log"], key=sp_k)
+        seeds_k = _ws_key(active_id, "sweep_n_seeds")
+        st.session_state.setdefault(seeds_k, DEFAULT_PARAMS["sweep_default_seeds"])
+        sw_n_seeds = sc5.number_input("Seeds", min_value=2, max_value=50, step=1, key=seeds_k)
+
+        grid_vals = generate_sweep_values(chosen_param, sw_start, sw_stop, int(sw_pts), spacing=str(sw_spacing))
+        st.caption(f"Grid ({len(grid_vals)} points): `{', '.join(str(v) for v in grid_vals)}`")
+
+        meth_k = _ws_key(active_id, "sweep_methods")
+        if meth_k not in st.session_state:
+            st.session_state[meth_k] = list(default_sweep_methods)
+        else:
+            st.session_state[meth_k] = [m for m in st.session_state[meth_k] if m in avail_sweep_methods]
+        sweep_methods = st.multiselect(
+            "Methods to sweep (trivial baselines are added automatically)",
+            options=avail_sweep_methods,
+            format_func=method_label,
+            key=meth_k,
+        )
+
+        # Estimate runtime before starting + >2 min confirmation gate
+        obs_rt = {m: r.runtime_sec for m, r in ws.method_results.items() if r.status == "done"}
+        est = estimate_runtime_sec(
+            current_switches,
+            sweep_methods,
+            len(grid_vals),
+            int(sw_n_seeds),
+            observed_runtimes=obs_rt,
+            param_key=chosen_param,
+            values=grid_vals,
+        )
+        st.caption(
+            f"Estimated runtime: **{est['label']}** "
+            f"({len(grid_vals)} values × {int(sw_n_seeds)} seeds × {len(sweep_methods)} method(s))."
+        )
+
+        confirm_ok = True
+        if est["needs_confirm"]:
+            st.warning(
+                f"Estimated runtime is **{est['label']}** (> 2 minutes). "
+                "Consider fewer points/seeds or tick the box below to confirm."
+            )
+            confirm_ok = st.checkbox(
+                "Yes, run this long sweep",
+                value=False,
+                key=_ws_key(active_id, "sweep_confirm_long"),
+            )
+
+        active_job: SweepJob | None = ws.sweep_results.get("_job")
+        job_running = active_job is not None and active_job.is_running()
+
+        b_run, b_cancel = st.columns([1.4, 1.0])
+        if b_run.button(
+            "▶ Run sweep",
+            type="primary",
+            disabled=(job_running or len(sweep_methods) == 0 or not confirm_ok),
+            width="stretch",
+            key=_ws_key(active_id, "sweep_run_btn"),
+        ):
+            seed_list = list(range(int(current_switches.seed), int(current_switches.seed) + int(sw_n_seeds)))
+            job = SweepJob(
+                {
+                    "base_switches": SimSwitches(**current_switches.to_dict()),
+                    "methods": list(sweep_methods),
+                    "param_key": chosen_param,
+                    "values": list(grid_vals),
+                    "seeds": seed_list,
+                    "workspace_name": ws.name,
+                    "resampling": "seeds",
+                    "base_method_overrides": ws.method_overrides,
+                    "include_baselines": True,
+                }
+            )
+            ws.sweep_results["_job"] = job
+            job.start()
+            st.rerun()
+
+        if job_running and active_job is not None:
+            if b_cancel.button("⏹ Cancel", width="stretch", key=_ws_key(active_id, "sweep_cancel_btn")):
+                active_job.cancel()
+                st.rerun()
+
+    # Live progress polling for active background sweep job
+    active_job = ws.sweep_results.get("_job")
+    if active_job is not None:
+        done_n, tot_n, status_txt, elapsed = active_job.progress()
+        if active_job.is_running():
+            st.progress(min(1.0, done_n / max(1, tot_n)), text=f"{status_txt} ({done_n}/{tot_n} · {elapsed:.0f}s)")
+            time.sleep(0.25)
+            st.rerun()
+        else:
+            if active_job.error:
+                st.error(f"Sweep failed: {active_job.error}")
+            elif active_job.result is not None:
+                ws.sweep_results["latest"] = active_job.result
+                ws.sweep_results["use_log_x"] = (str(st.session_state.get(sp_k, "linear")) == "log")
+            ws.sweep_results.pop("_job", None)
+            st.rerun()
+
+    # Display cached Sweep results for this workspace
+    sweep_res: SweepResult | None = ws.sweep_results.get("latest")
+    if sweep_res is None:
+        st.info("Configure a setting and press **▶ Run sweep** above. Example: on Step 4d (or Step 2 + F1 delay=4), vary **Max lag** from 1 to 6 for PCMCI+ and Granger.")
+    else:
+        if sweep_res.cancelled:
+            st.warning(
+                f"Sweep was **cancelled** after {sweep_res.completed_tasks}/{sweep_res.total_tasks} evaluations "
+                f"({sweep_res.runtime_sec:.1f} s). Partial results are shown below."
+            )
+        else:
+            st.success(
+                f"Sweep complete in **{sweep_res.runtime_sec:.1f} s** "
+                f"({len(sweep_res.values)} points × {len(sweep_res.seeds)} seeds)."
+            )
+        st.caption(f"Stamp: `{format_stamp_one_line(sweep_res.stamp)}`")
+
+        agg_df = aggregate_sweep_results(sweep_res)
+        if agg_df.empty:
+            st.warning("No completed runs to display.")
+        else:
+            # Plain-language computed break points
+            bps = compute_break_points(agg_df, sweep_res.param_key or "")
+            if bps:
+                st.markdown("### Where each method breaks (> 0.10 F1 drop from best)")
+                for bp in bps:
+                    st.markdown(f"- {bp['summary']}")
+
+            use_log_x = bool(ws.sweep_results.get("use_log_x", False))
+            f1_metric = st.radio(
+                "F1 metric",
+                options=["f1_strict", "f1_lenient"],
+                format_func=lambda k: "F1 strict (chains = wrong)" if k == "f1_strict" else "F1 lenient (chains excluded)",
+                horizontal=True,
+                key=_ws_key(active_id, "sweep_f1_metric"),
+            )
+            st.plotly_chart(
+                plot_sweep_f1_curve(agg_df, sweep_res.param_label, metric=f1_metric, use_log_x=use_log_x),
+                width="stretch",
+            )
+
+            count_choice = st.radio(
+                "Arrow count chart",
+                options=["wrong", "missed", "chain", "undecided"],
+                format_func=lambda k: {
+                    "wrong": "Wrong (FP)",
+                    "missed": "Missed (FN)",
+                    "chain": "Chain (indirect)",
+                    "undecided": "Undecided",
+                }[k],
+                horizontal=True,
+                key=_ws_key(active_id, "sweep_count_metric"),
+            )
+            st.plotly_chart(
+                plot_sweep_count_curve(agg_df, sweep_res.param_label, count_col=count_choice, use_log_x=use_log_x),
+                width="stretch",
+            )
+
+            st.markdown("### Sweep results table")
+            disp_cols = [
+                "param_value", "method_label", "n_done",
+                "f1_strict_mean", "f1_lenient_mean", "shd_mean",
+                "found_mean", "wrong_mean", "chain_mean", "missed_mean", "undecided_mean", "runtime_sec_mean",
+            ]
+            disp_df = agg_df[disp_cols].rename(
+                columns={
+                    "param_value": sweep_res.param_key or "value",
+                    "method_label": "Method",
+                    "n_done": "Runs",
+                    "f1_strict_mean": "F1 strict",
+                    "f1_lenient_mean": "F1 lenient",
+                    "shd_mean": "SHD",
+                    "found_mean": "Found",
+                    "wrong_mean": "Wrong",
+                    "chain_mean": "Chain",
+                    "missed_mean": "Missed",
+                    "undecided_mean": "Undecided",
+                    "runtime_sec_mean": "Runtime (s)",
+                }
+            )
+            for col in disp_df.columns[3:]:
+                disp_df[col] = disp_df[col].round(3)
+            st.dataframe(disp_df, width="stretch", hide_index=True)
+
+            stamp_line = format_stamp_one_line(sweep_res.stamp)
+            dl1, dl2 = st.columns(2)
+            dl1.download_button(
+                "⬇ Download summary table (CSV, stamped)",
+                data=dataframe_to_stamped_csv(agg_df, stamp_line),
+                file_name=f"sweep_{sweep_res.param_key}_summary.csv",
+                mime="text/csv",
+                width="stretch",
+            )
+            dl2.download_button(
+                "⬇ Download all per-seed rows (CSV, stamped)",
+                data=dataframe_to_stamped_csv(sweep_res.export_df(), stamp_line),
+                file_name=f"sweep_{sweep_res.param_key}_all_runs.csv",
+                mime="text/csv",
+                width="stretch",
+            )
 
 
 elif active_tab == "Stability":
-    st.subheader("Arrow Stability & Bootstrap (Part C2)")
-    st.info("Arrow Stability & Bootstrap will be added in **Part C** after you review Workspaces (Part A) and Reproducibility Stamps (Part B).")
+    st.subheader(f"Arrow Stability & Bootstrap — {ws.name}")
+    st.markdown(
+        '<div class="ugent-banner">An arrow found in <strong>95 %</strong> of runs is solid; '
+        "one found in <strong>40 %</strong> is a coin flip that a single run could show or hide. "
+        "Rerunning across many seeds or bootstrap resamples exposes both true-but-unstable and false-but-stable arrows.</div>",
+        unsafe_allow_html=True,
+    )
+
+    non_base_methods = [m for m in ALL_DISCOVERY_METHODS if not m.startswith("Baseline:")]
+    if current_switches.static:
+        avail_stab_methods = [m for m in non_base_methods if METHOD_DATA_TYPE.get(m) == "i.i.d."]
+        default_stab_methods = [m for m in ("PC", "DirectLiNGAM") if m in avail_stab_methods]
+    else:
+        avail_stab_methods = non_base_methods
+        default_stab_methods = [m for m in ("Granger", "PCMCI+") if m in avail_stab_methods]
+
+    with st.container(border=True):
+        st1, st2, st3 = st.columns([1.4, 0.9, 1.0])
+        mode_k = _ws_key(active_id, "stab_mode")
+        st.session_state.setdefault(mode_k, "seeds")
+        stab_mode = st1.radio(
+            "Resampling mode",
+            options=["seeds", "bootstrap"],
+            format_func=lambda x: (
+                "Many seeds (independent simulations)"
+                if x == "seeds"
+                else ("Plain bootstrap (i.i.d. resamples)" if current_switches.static else "Block bootstrap (resamples of current data)")
+            ),
+            horizontal=True,
+            key=mode_k,
+        )
+        runs_k = _ws_key(active_id, "stab_n_runs")
+        st.session_state.setdefault(runs_k, DEFAULT_PARAMS["stability_default_runs"])
+        stab_n_runs = st2.number_input("Number of runs", min_value=5, max_value=50, step=5, key=runs_k)
+
+        blk_k = _ws_key(active_id, "stab_block_len")
+        st.session_state.setdefault(blk_k, DEFAULT_PARAMS["bootstrap_block_len"])
+        if stab_mode == "bootstrap" and not current_switches.static:
+            stab_block_len = st3.number_input(
+                "Block length (samples)",
+                min_value=5,
+                max_value=200,
+                step=5,
+                key=blk_k,
+                help="Contiguous block size for moving-block time-series bootstrap (default from config.py).",
+            )
+        else:
+            stab_block_len = int(st.session_state[blk_k])
+            st3.caption("Uses current workspace settings." if stab_mode == "seeds" else "Plain row bootstrap (i.i.d.).")
+
+        sm_k = _ws_key(active_id, "stab_methods")
+        if sm_k not in st.session_state:
+            st.session_state[sm_k] = list(default_stab_methods)
+        else:
+            st.session_state[sm_k] = [m for m in st.session_state[sm_k] if m in avail_stab_methods]
+        stab_methods = st.multiselect(
+            "Methods to check stability for",
+            options=avail_stab_methods,
+            format_func=method_label,
+            key=sm_k,
+        )
+
+        if stab_mode == "bootstrap" and not data_is_fresh:
+            st.info("Bootstrap mode resamples this workspace's simulated data — press **Simulate** in the sidebar first (or it will simulate seed " + str(current_switches.seed) + " automatically on Run).")
+
+        obs_rt = {m: r.runtime_sec for m, r in ws.method_results.items() if r.status == "done"}
+        est_s = estimate_runtime_sec(
+            current_switches,
+            stab_methods,
+            1,
+            int(stab_n_runs),
+            observed_runtimes=obs_rt,
+        )
+        st.caption(f"Estimated runtime: **{est_s['label']}** ({int(stab_n_runs)} runs × {len(stab_methods)} method(s)).")
+
+        stab_confirm_ok = True
+        if est_s["needs_confirm"]:
+            st.warning(f"Estimated runtime is **{est_s['label']}** (> 2 minutes). Tick to confirm before running.")
+            stab_confirm_ok = st.checkbox(
+                "Yes, run this long stability check",
+                value=False,
+                key=_ws_key(active_id, "stab_confirm_long"),
+            )
+
+        s_job: SweepJob | None = ws.stability_results.get("_job")
+        s_running = s_job is not None and s_job.is_running()
+
+        sb_run, sb_cancel = st.columns([1.4, 1.0])
+        if sb_run.button(
+            "▶ Run stability check",
+            type="primary",
+            disabled=(s_running or len(stab_methods) == 0 or not stab_confirm_ok),
+            width="stretch",
+            key=_ws_key(active_id, "stab_run_btn"),
+        ):
+            seed_list = list(range(int(current_switches.seed), int(current_switches.seed) + int(stab_n_runs)))
+            base_sim = ws.sim_result if data_is_fresh else None
+            base_iv = ws.sim_interv_data if data_is_fresh else None
+            job = SweepJob(
+                {
+                    "base_switches": SimSwitches(**current_switches.to_dict()),
+                    "methods": list(stab_methods),
+                    "param_key": None,
+                    "values": [None],
+                    "seeds": seed_list,
+                    "workspace_name": ws.name,
+                    "resampling": stab_mode,
+                    "base_sim_result": base_sim,
+                    "base_interv_data": base_iv,
+                    "block_len": int(stab_block_len),
+                    "base_method_overrides": ws.method_overrides,
+                    "include_baselines": True,
+                }
+            )
+            ws.stability_results["_job"] = job
+            job.start()
+            st.rerun()
+
+        if s_running and s_job is not None:
+            if sb_cancel.button("⏹ Cancel", width="stretch", key=_ws_key(active_id, "stab_cancel_btn")):
+                s_job.cancel()
+                st.rerun()
+
+    # Live progress polling for stability job
+    s_job = ws.stability_results.get("_job")
+    if s_job is not None:
+        done_n, tot_n, status_txt, elapsed = s_job.progress()
+        if s_job.is_running():
+            st.progress(min(1.0, done_n / max(1, tot_n)), text=f"{status_txt} ({done_n}/{tot_n} · {elapsed:.0f}s)")
+            time.sleep(0.25)
+            st.rerun()
+        else:
+            if s_job.error:
+                st.error(f"Stability check failed: {s_job.error}")
+            elif s_job.result is not None:
+                ws.stability_results["latest"] = s_job.result
+            ws.stability_results.pop("_job", None)
+            st.rerun()
+
+    stab_res: SweepResult | None = ws.stability_results.get("latest")
+    if stab_res is None:
+        st.info("Choose seeds or bootstrap above and click **▶ Run stability check**.")
+    else:
+        if stab_res.cancelled:
+            st.warning(
+                f"Stability check **cancelled** after {stab_res.completed_tasks}/{stab_res.total_tasks} evaluations "
+                f"({stab_res.runtime_sec:.1f} s). Showing completed runs."
+            )
+        else:
+            mode_txt = (
+                f"{len(stab_res.seeds)} independent seeds"
+                if stab_res.resampling == "seeds"
+                else (
+                    f"{len(stab_res.seeds)} i.i.d. bootstrap resamples"
+                    if current_switches.static
+                    else f"{len(stab_res.seeds)} block-bootstrap resamples (L={stab_res.block_len})"
+                )
+            )
+            st.success(f"Stability check complete in **{stab_res.runtime_sec:.1f} s** ({mode_txt}).")
+        st.caption(f"Stamp: `{format_stamp_one_line(stab_res.stamp)}`")
+
+        stab_summary = compute_stability_summary(stab_res)
+        by_m = stab_summary["by_method"]
+        if not by_m:
+            st.warning("No completed method runs to summarize.")
+        else:
+            mode_short = "seeds" if stab_res.resampling == "seeds" else f"bootstrap (L={stab_res.block_len})"
+            m_list = list(by_m.keys())
+
+            # Stability heatmaps (2 per row, gold outlines around true direct arrows)
+            st.markdown("### 1. Arrow stability heatmaps (0–100 %)")
+            for row_i in range(0, len(m_list), 2):
+                chunk_m = m_list[row_i : row_i + 2]
+                h_cols = st.columns(len(chunk_m))
+                for col_i, m_name in enumerate(chunk_m):
+                    info = by_m[m_name]
+                    with h_cols[col_i]:
+                        st.plotly_chart(
+                            plot_stability_heatmap(
+                                stab_summary["truth"],
+                                info["freq_full"],
+                                info["method_label"],
+                                info["n_runs"],
+                                mode_short,
+                            ),
+                            width="stretch",
+                            key=_ws_key(active_id, f"stab_hm_{m_name}"),
+                        )
+
+            # Detailed arrow list & Stability Selection for one chosen method
+            st.divider()
+            st.markdown("### 2. Sorted arrows & Stability Selection")
+            focus_k = _ws_key(active_id, "stab_focus_method")
+            if st.session_state.get(focus_k) not in m_list:
+                st.session_state[focus_k] = m_list[0]
+            focus_m = st.selectbox(
+                "Inspect method",
+                options=m_list,
+                format_func=method_label,
+                key=focus_k,
+            )
+            f_info = by_m[focus_m]
+
+            col_tbl, col_sel = st.columns([1.05, 1.25])
+            with col_tbl:
+                st.markdown(f"**Arrows sorted by stability — {f_info['method_label']}**")
+                st.dataframe(f_info["arrow_table"], width="stretch", hide_index=True, height=380)
+                if not f_info["arrow_table"].empty:
+                    st.download_button(
+                        "⬇ Download arrow stability CSV (stamped)",
+                        data=dataframe_to_stamped_csv(f_info["arrow_table"], format_stamp_one_line(stab_res.stamp)),
+                        file_name=f"stability_{focus_m.lower().replace(' ', '_')}.csv",
+                        mime="text/csv",
+                        width="stretch",
+                    )
+
+            with col_sel:
+                st.markdown("**Stability selection (keep arrows found in at least X % of runs)**")
+                thresh_pct = st.slider(
+                    "Keep arrows with stability ≥ X %",
+                    min_value=5,
+                    max_value=100,
+                    value=70,
+                    step=5,
+                    key=_ws_key(active_id, f"stab_thresh_{focus_m}"),
+                )
+                sel_adj, sel_sc = evaluate_stability_selection(f_info["freq_obs"], stab_summary["truth"], thresh_pct)
+
+                # Trivial baselines for reference
+                n_obs_s = len(stab_summary["truth"].observed_vars)
+                base_all_adj = np.ones((n_obs_s, n_obs_s), dtype=int)
+                np.fill_diagonal(base_all_adj, 0)
+                sc_all = score_graph(base_all_adj, stab_summary["truth"])
+
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Selected F1 strict", f"{sel_sc.f1_strict:.3f}", delta=f"{sel_sc.f1_strict - f_info['mean_f1_strict']:+.3f} vs mean")
+                m2.metric("Selected F1 lenient", f"{sel_sc.f1_lenient:.3f}")
+                m3.metric("SHD", str(sel_sc.shd))
+                m4.metric("Baseline: all F1", f"{sc_all.f1_strict:.3f}", delta="empty = 0.000", delta_color="off")
+
+                sel_st = build_full_status_matrix(stab_summary["truth"], sel_adj)
+                sel_cap = f"≥ {thresh_pct}% · found {sel_sc.found} · wrong {sel_sc.wrong} · chain {sel_sc.chain} · missed {sel_sc.missed}"
+                st.plotly_chart(
+                    plot_adjacency_matrix(
+                        stab_summary["truth"],
+                        sel_st,
+                        current_switches,
+                        f"{f_info['method_label']} (stability ≥ {thresh_pct}%)",
+                        sel_cap,
+                        height=360,
+                    ),
+                    width="stretch",
+                    key=_ws_key(active_id, f"stab_sel_mat_{focus_m}_{thresh_pct}"),
+                )
 
 
 elif active_tab == "Verify":
     st.subheader("Verification Checks (Part D)")
-    st.info("Verification Checks (RR3) will be added in **Part D**.")
+    st.info("Verification Checks (RR3) will be added in **Part D** after you review Sweep & Stability (Part C).")
