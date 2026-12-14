@@ -77,9 +77,9 @@ def _ensure_full_interventions(
     switches: SimSwitches,
     interv_data: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Ensure intervention runs exist for all observed variables plus T_ref and c_open."""
+    """Ensure intervention runs exist for all observed variables plus T_ref and u_open."""
     if interv_data is not None and all(
-        (v in interv_data["by_target"] or (v == "c" and ("c_closed_additive" in interv_data["by_target"] or "c_open" in interv_data["by_target"])))
+        (v in interv_data["by_target"] or (v == "u" and ("u_closed_additive" in interv_data["by_target"] or "u_open" in interv_data["by_target"])))
         for v in interv_data["observed_vars"]
     ):
         return interv_data
@@ -89,21 +89,21 @@ def _ensure_full_interventions(
     obs_vars = true_graph(switches).observed_vars
     targets: List[str] = []
     if switches.controller_closed:
-        targets.extend(["u", "c_closed_additive", "c_open", "T_ref"])
+        targets.extend(["v_ref", "u_closed_additive", "u_open", "T_ref"])
     else:
-        targets.extend(["u", "c_open"])
+        targets.extend(["v_ref", "u_open"])
     for v in obs_vars:
-        if v not in ("u", "c") and v not in targets:
+        if v not in ("v_ref", "u") and v not in targets:
             targets.append(v)
     return simulate_interventions(switches, targets=targets)
 
 
 def _target_key_for_var(var: str, switches: SimSwitches, by_target: Dict[str, Any]) -> Optional[str]:
-    if var == "c":
-        if switches.controller_closed and "c_closed_additive" in by_target:
-            return "c_closed_additive"
-        if "c_open" in by_target:
-            return "c_open"
+    if var == "u":
+        if switches.controller_closed and "u_closed_additive" in by_target:
+            return "u_closed_additive"
+        if "u_open" in by_target:
+            return "u_open"
     if var in by_target:
         return var
     return None
@@ -116,7 +116,7 @@ def run_event_study(
 ) -> MethodResult:
     """Run Event Study ('actuators_only', 'placebo', or 'twin') and build reachability adjacency.
 
-    - actuators_only: realistic machine experiment stepping ONLY u, c, and T_ref (no internal do(X)).
+    - actuators_only: realistic machine experiment stepping ONLY v_ref, u, and T_ref (no internal do(X)).
     - placebo: full simulator experiment stepping all observed variables vs 50 calm placebos.
     - twin: full simulator counterfactual (stepped minus twin, simulator only).
     """
@@ -137,11 +137,11 @@ def run_event_study(
 
     t0 = time.perf_counter()
     if is_act_only:
-        # Only step realistic actuators: u, c (closed additive / open), T_ref
-        if interv_data is not None and "u" in interv_data["by_target"]:
+        # Only step realistic actuators: v_ref, u (closed additive / open), T_ref
+        if interv_data is not None and "v_ref" in interv_data["by_target"]:
             data = interv_data
         else:
-            targets = ["u", "c_closed_additive", "c_open", "T_ref"] if switches.controller_closed else ["u", "c_open"]
+            targets = ["v_ref", "u_closed_additive", "u_open", "T_ref"] if switches.controller_closed else ["v_ref", "u_open"]
             data = simulate_interventions(switches, targets=targets)
     else:
         data = _ensure_full_interventions(switches, interv_data)
@@ -158,7 +158,7 @@ def run_event_study(
         ]
         placebo_shifts[var] = np.asarray(shifts, dtype=float)
 
-    tested_vars = [v for v in ("u", "c") if v in variables] if is_act_only else list(variables)
+    tested_vars = [v for v in ("v_ref", "u") if v in variables] if is_act_only else list(variables)
     pairs: List[Tuple[int, int]] = []
     pvals: List[float] = []
     effect_sizes = np.zeros((n, n), dtype=float)
@@ -253,7 +253,7 @@ def run_event_study(
     dt = time.perf_counter() - t0
     if is_act_only:
         note = (
-            f"Realistic actuators-only event study (steps u, c, T_ref vs 50 placebos; "
+            f"Realistic actuators-only event study (steps v_ref, u, T_ref vs 50 placebos; "
             f"internal rows v,w,T,y untestable). Tested-row ancestral F1={f1_act_anc:.3f}; "
             f"T_ref moves: {tref_effects}."
         )

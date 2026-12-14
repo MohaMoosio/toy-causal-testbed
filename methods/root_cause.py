@@ -215,7 +215,7 @@ def _build_parent_design(X: np.ndarray, j: int, parents: List[int]) -> Tuple[np.
     """Build OLS design matrix for structural equation of node j given graph parents PA_G(j).
 
     Includes intercept, own lag X_j[t-1], and for each parent i in PA_G(j) both X_i[t] and X_i[t-1]
-    (capturing both lag-0 mechanisms like T->y, y->c and lag-1 mechanisms like u->v, c->w, v,w->T).
+    (capturing both lag-0 mechanisms like T->y, y->u and lag-1 mechanisms like v_ref->v, u->w, v,w->T).
     """
     T = X.shape[0]
     y = X[1:, j]

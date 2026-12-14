@@ -25,29 +25,29 @@ BENCHMARK_SEEDS: List[int] = list(range(42, 62))  # 20 seeds: 42..61
 # ---------------------------------------------------------------------------
 # Variables & Metadata
 # ---------------------------------------------------------------------------
-ALL_VARS: List[str] = ["s", "u", "v", "c", "w", "T", "y", "y2", "a", "h"]
-CORE_VARS: List[str] = ["u", "v", "c", "w", "T", "y"]
+ALL_VARS: List[str] = ["s", "v_ref", "v", "u", "w", "T", "y", "y2", "a", "h"]
+CORE_VARS: List[str] = ["v_ref", "v", "u", "w", "T", "y"]
 
 VAR_INFO: Dict[str, Dict[str, str]] = {
     "s": {
         "label": "Line-speed ref (s)",
         "role": "Master speed reference shared by both drives (F3)",
     },
-    "u": {
-        "label": "Upstream cmd (u)",
+    "v_ref": {
+        "label": "Upstream cmd (v_ref)",
         "role": "Upstream motor speed command (exogenous input)",
     },
     "v": {
         "label": "Upstream speed (v)",
-        "role": "Upstream roller speed following u with lag",
+        "role": "Upstream roller speed following v_ref with lag",
     },
-    "c": {
-        "label": "Controller cmd (c)",
+    "u": {
+        "label": "Controller cmd (u)",
         "role": "Downstream motor command (input if open, PI output if closed)",
     },
     "w": {
         "label": "Downstream speed (w)",
-        "role": "Downstream roller speed following c with lag",
+        "role": "Downstream roller speed following u with lag",
     },
     "T": {
         "label": "Web tension (T)",
@@ -93,9 +93,9 @@ DEFAULT_PARAMS: Dict[str, Any] = {
     # Time-series dynamics
     "a_h": 0.95,
     "a_v": 0.70,
-    "b_uv": 0.50,
+    "b_vref_v": 0.50,
     "a_w": 0.70,
-    "b_cw": 0.50,
+    "b_uw": 0.50,
     "a_T": 0.80,
     "b_T": 0.60,
     "g": 0.50,
@@ -103,12 +103,12 @@ DEFAULT_PARAMS: Dict[str, Any] = {
     "f2_a_v": 0.95,
     "f2_a_w": 0.95,
     "f2_a_T": 0.97,
-    "f2_scale_v": (1.0 - 0.95) / (1.0 - 0.70),  # 1/6 = 0.166667 -> b_uv=0.083333, g_v=0.083333
-    "f2_scale_w": (1.0 - 0.95) / (1.0 - 0.70),  # 1/6 = 0.166667 -> b_cw=0.083333, g_w=0.083333
+    "f2_scale_v": (1.0 - 0.95) / (1.0 - 0.70),  # 1/6 = 0.166667 -> b_vref_v=0.083333, g_v=0.083333
+    "f2_scale_w": (1.0 - 0.95) / (1.0 - 0.70),  # 1/6 = 0.166667 -> b_uw=0.083333, g_w=0.083333
     "f2_scale_T": (1.0 - 0.97) / (1.0 - 0.80),  # 0.15 -> b_T=0.09
     # Static dynamics (Step 1)
-    "static_b_uv": 0.80,
-    "static_b_cw": 0.80,
+    "static_b_vref_v": 0.80,
+    "static_b_uw": 0.80,
     "static_b_T": 0.70,
     # Controller defaults (unified across all closed-loop presets 4..8 after STOP gate A)
     # Note: With F1 (d=4) + F2 (a_T=0.97, a_w=0.95), the mathematical infimum of max|eig|
@@ -120,7 +120,7 @@ DEFAULT_PARAMS: Dict[str, Any] = {
     "Ki": 0.015,
     # Noise
     "sigma": 0.10,
-    "sigma_c": 0.02,           # closed-loop actuator noise e_c (breaks exact PI singularity)
+    "sigma_u": 0.02,           # closed-loop actuator noise e_u (breaks exact PI singularity)
     "noise_type": "gaussian",  # "gaussian", "uniform", "laplace"
     "sigma_m": 0.10,           # speed sensor noise when enabled
     "sigma_y_det": 0.001,      # F6 near-deterministic sensor
@@ -132,11 +132,11 @@ DEFAULT_PARAMS: Dict[str, Any] = {
     "s_hold_max": 300,
     # Dependency feature parameters
     "delay_d": 4,              # F1 transport delay (1..8)
-    "f3_c_gain": 0.50,         # F3 master speed gain into c
+    "f3_u_gain": 0.50,         # F3 master speed gain into u
     "f4_kf": None,             # F4 feedforward gain; None -> computed from equations
-    "f5_weak_gain": 0.05,      # F5 weak frame coupling u[t-1] -> w[t]
+    "f5_weak_gain": 0.05,      # F5 weak frame coupling v_ref[t-1] -> w[t]
     "f8_alarm_thresh": 1.0,    # F8 alarm threshold on y[t]
-    "f8_alarm_step": -0.5,     # F8 PLC step added to c[t] when a[t] == 1
+    "f8_alarm_step": -0.5,     # F8 PLC step added to u[t] when a[t] == 1
     "f9_mult_coeff": 0.50,     # F9 multiplicative modulation by h
     "f10_ramp_target": 2.0,    # F10 ramp from 0 to 2 starting halfway through
     # Length & burn-in
@@ -310,7 +310,7 @@ class SimSwitches:
     hide_h: bool = True
     hide_v: bool = False
     hide_w: bool = False
-    hide_c: bool = False
+    hide_u: bool = False
     hide_T: bool = False
     hide_s: bool = False
     interventions_on: bool = False
@@ -342,7 +342,7 @@ class SimSwitches:
     a_h: float = DEFAULT_PARAMS["a_h"]
     T_ref: float = DEFAULT_PARAMS["T_ref"]
     sigma: float = DEFAULT_PARAMS["sigma"]
-    sigma_c: float = DEFAULT_PARAMS["sigma_c"]
+    sigma_u: float = DEFAULT_PARAMS["sigma_u"]
     noise_type: str = DEFAULT_PARAMS["noise_type"]
     N: int = DEFAULT_PARAMS["N"]
     seed: int = DEFAULT_SEED
@@ -363,12 +363,12 @@ class SimSwitches:
 FEATURE_TOOLTIPS: Dict[str, str] = {
     "F1_transport_delay": "F1 Transport delay: web takes d steps (default 4) to travel between rollers; trips up small tau_max and static methods.",
     "F2_strong_self_dep": "F2 Strong self-dependence: slow dynamics (0.95/0.97) create persistent trends that fool static methods.",
-    "F3_common_driver": "F3 Observed common driver (s): master speed reference drives both u and c; hiding s creates a false u-c link.",
-    "F4_cancelling_ff": "F4 Cancelling feedforward: c adds kf*v[t-1] so w tracks v and net effect v->T is near zero (faithfulness violation).",
-    "F5_weak_link": "F5 Weak link: small mechanical coupling +0.05*u[t-1] into w; tests sample-size limits.",
+    "F3_common_driver": "F3 Observed common driver (s): master speed reference drives both v_ref and u; hiding s creates a false v_ref-u link.",
+    "F4_cancelling_ff": "F4 Cancelling feedforward: u adds kf*v[t-1] so w tracks v and net effect v->T is near zero (faithfulness violation).",
+    "F5_weak_link": "F5 Weak link: small mechanical coupling +0.05*v_ref[t-1] into w; tests sample-size limits.",
     "F6_near_det_sensor": "F6 Near-deterministic sensor: sigma_y = 0.001 makes y nearly a copy of T, hurting conditional independence tests.",
     "F7_second_sensor": "F7 Second sensor (y2): lagged proxy y2[t] = T[t-1] + noise; methods may route arrows through the wrong sensor.",
-    "F8_alarm_logic": "F8 On/off PLC alarm (a): binary alarm when y > 1.0 triggers -0.5 step in c; breaks Gaussian/linear assumptions.",
+    "F8_alarm_logic": "F8 On/off PLC alarm (a): binary alarm when y > 1.0 triggers -0.5 step in u; breaks Gaussian/linear assumptions.",
     "F9_mult_nonlin": "F9 Multiplicative nonlinearity: tension term scales with (1 + 0.5*h); breaks linear methods.",
     "F10_nonstationary": "F10 Non-stationarity: speed ramps from 0 to 2 halfway through the run (start-up); breaks stationarity.",
 }
@@ -390,7 +390,7 @@ STEP_METADATA: Dict[str, Dict[str, Any]] = {
     },
     "2": {
         "name": "Add time",
-        "adds": "Discrete-time lag-1 dynamics with random-step inputs u and c, open loop, all six variables observed.",
+        "adds": "Discrete-time lag-1 dynamics with random-step inputs v_ref and u, open loop, all six variables observed.",
         "watch_for": "Time order resolves arrow directions: Granger (VAR) and PCMCI+ recover the causal chain cleanly, and VAR coefficients act as a weighted adjacency matrix.",
         "switches": dict(step_id="2"),
         "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "Baseline: all", "Baseline: empty"],
@@ -405,7 +405,7 @@ STEP_METADATA: Dict[str, Dict[str, Any]] = {
     "3a": {
         "name": "Hidden mediator",
         "adds": "Upstream roller speed v is unmeasured (hidden from the methods).",
-        "watch_for": "Methods draw a shortcut u -> T. This is a chain arrow (real indirect effect via v), shown in yellow — not an invented cause.",
+        "watch_for": "Methods draw a shortcut v_ref -> T. This is a chain arrow (real indirect effect via v), shown in yellow — not an invented cause.",
         "switches": dict(step_id="3a", hide_v=True),
         "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "Baseline: all", "Baseline: empty"],
     },
@@ -425,28 +425,28 @@ STEP_METADATA: Dict[str, Dict[str, Any]] = {
     },
     "4": {
         "name": "Close the controller loop",
-        "adds": "Incremental PI controller feeds y back to c (plus actuator noise sigma_c=0.02), creating the cycle T -> y -> c -> w -> T.",
-        "watch_for": "Feedback links the loop variables, so methods add chain arrows around the loop (yellow). The controller also hides tension shifts while moving c strongly, and PCMCI+ drops the true v -> T arrow in most runs (see the report, Step 4 investigation).",
+        "adds": "Incremental PI controller feeds y back to u (plus actuator noise sigma_u=0.02), creating the cycle T -> y -> u -> w -> T.",
+        "watch_for": "Feedback links the loop variables, so methods add chain arrows around the loop (yellow). The controller also hides tension shifts while moving u strongly, and PCMCI+ drops the true v -> T arrow in most runs (see the report, Step 4 investigation).",
         "switches": dict(step_id="4", controller_closed=True),
         "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "LPCMCI", "Baseline: all", "Baseline: empty"],
     },
     "4b": {
         "name": "Feedforward cancels (F4)",
-        "adds": "Closed loop plus speed feedforward c += 0.6*v[t-1] so w tracks v and cancels v's total effect on T.",
-        "watch_for": "Cancellation hides the pairwise / total effect of v on T, while multivariate methods that condition on the cancelling path (w, c) still detect the direct v -> T arrow.",
+        "adds": "Closed loop plus speed feedforward u += 0.6*v[t-1] so w tracks v and cancels v's total effect on T.",
+        "watch_for": "Cancellation hides the pairwise / total effect of v on T, while multivariate methods that condition on the cancelling path (w, u) still detect the direct v -> T arrow.",
         "switches": dict(step_id="4b", controller_closed=True, F4_cancelling_ff=True),
         "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "Baseline: all", "Baseline: empty"],
     },
     "4b-hidden": {
-        "name": "Feedforward cancels (w, c hidden)",
-        "adds": "Step 4b with the cancelling path (w and c) unrecorded, leaving only u, v, T, y observed.",
+        "name": "Feedforward cancels (w, u hidden)",
+        "adds": "Step 4b with the cancelling path (w and u) unrecorded, leaving only v_ref, v, T, y observed.",
         "watch_for": "The total effect of v on T is near zero, yet time-series methods still find v -> T: the direct effect arrives after 1 step and the cancelling path after 3 or more, so the timing separates them. Only a method without time order would lose it.",
-        "switches": dict(step_id="4b-hidden", controller_closed=True, F4_cancelling_ff=True, hide_w=True, hide_c=True),
+        "switches": dict(step_id="4b-hidden", controller_closed=True, F4_cancelling_ff=True, hide_w=True, hide_u=True),
         "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "Baseline: all", "Baseline: empty"],
     },
     "4c": {
         "name": "Alarms and logic (F8)",
-        "adds": "Closed loop plus binary PLC alarm a (1 when y > 1.0) that steps c by -0.5.",
+        "adds": "Closed loop plus binary PLC alarm a (1 when y > 1.0) that steps u by -0.5.",
         "watch_for": "Mixed continuous + binary threshold logic (as in causRCA) breaks linear Gaussian assumptions in VAR/Granger and ParCorr.",
         "switches": dict(step_id="4c", controller_closed=True, F8_alarm_logic=True),
         "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "Baseline: all", "Baseline: empty"],
@@ -479,8 +479,8 @@ STEP_METADATA: Dict[str, Dict[str, Any]] = {
     },
     "5": {
         "name": "Intervene",
-        "adds": "Closed loop plus active step interventions on u, c (open & closed additive), and T_ref, with twin and placebo runs.",
-        "watch_for": "Compares realistic actuators-only event study (u, c, T_ref) against full simulator do-interventions: active steps recover reachability cleanly but cannot separate direct arrows from chains.",
+        "adds": "Closed loop plus active step interventions on v_ref, u (open & closed additive), and T_ref, with twin and placebo runs.",
+        "watch_for": "Compares realistic actuators-only event study (v_ref, u, T_ref) against full simulator do-interventions: active steps recover reachability cleanly but cannot separate direct arrows from chains.",
         "switches": dict(step_id="5", controller_closed=True, interventions_on=True),
         "default_methods": [
             "Event study (actuators only, placebo)",
@@ -538,8 +538,8 @@ F2_SCALED_INPUT_GAINS: Dict[str, float] = {
     "scale_v": (1.0 - 0.95) / (1.0 - 0.70),  # 0.166667
     "scale_w": (1.0 - 0.95) / (1.0 - 0.70),  # 0.166667
     "scale_T": (1.0 - 0.97) / (1.0 - 0.80),  # 0.150000
-    "b_uv_f2": 0.50 * (1.0 - 0.95) / (1.0 - 0.70),
-    "b_cw_f2": 0.50 * (1.0 - 0.95) / (1.0 - 0.70),
+    "b_vref_v_f2": 0.50 * (1.0 - 0.95) / (1.0 - 0.70),
+    "b_uw_f2": 0.50 * (1.0 - 0.95) / (1.0 - 0.70),
     "b_T_f2": 0.60 * (1.0 - 0.97) / (1.0 - 0.80),
     "g_v_f2": 0.50 * (1.0 - 0.95) / (1.0 - 0.70),
     "g_w_f2": 0.50 * (1.0 - 0.95) / (1.0 - 0.70),

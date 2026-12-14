@@ -27,9 +27,9 @@ from truth import TrueGraphResult, explain_cell
 # Fixed production-line coordinates (left to right)
 NODE_POS: Dict[str, Tuple[float, float]] = {
     "s": (-1.35, 0.55),
-    "u": (0.0, 1.05),
+    "v_ref": (0.0, 1.05),
     "v": (1.45, 1.05),
-    "c": (0.0, 0.05),
+    "u": (0.0, 0.05),
     "w": (1.45, 0.05),
     "T": (2.95, 0.55),
     "y": (4.35, 0.55),
@@ -37,6 +37,13 @@ NODE_POS: Dict[str, Tuple[float, float]] = {
     "a": (4.35, -0.30),
     "h": (1.45, 1.90),
 }
+
+
+def _node_label(var: str) -> str:
+    """Compact bold HTML label so v_ref fits cleanly inside graph node circles."""
+    if var == "v_ref":
+        return "<b>v<sub>ref</sub></b>"
+    return f"<b>{var}</b>"
 
 STATUS_CODES: Dict[str, int] = {
     "empty": 0,
@@ -92,13 +99,13 @@ def _control_point(src: str, dst: str, p0: Tuple[float, float], p2: Tuple[float,
     mx = 0.5 * (p0[0] + p2[0])
     my = 0.5 * (p0[1] + p2[1])
     # Special curved feedback and cross-line arcs so arrows never overlap nodes
-    if src == "y" and dst == "c":
+    if src == "y" and dst == "u":
         return (2.2, -0.55)
-    if src == "a" and dst == "c":
+    if src == "a" and dst == "u":
         return (2.2, -1.35)
-    if src == "v" and dst == "c":
+    if src == "v" and dst == "u":
         return (0.45, 0.65)
-    if src == "u" and dst == "w":
+    if src == "v_ref" and dst == "w":
         return (0.95, 0.72)
     if src == "h" and dst == "w":
         return (2.15, 1.00)
@@ -124,7 +131,7 @@ def plot_true_graph_diagram(truth: TrueGraphResult, switches: SimSwitches) -> go
         p1 = _control_point(src, dst, p0, p2)
         xs, ys = _quadratic_bezier(p0, p1, p2, n_pts=25)
         is_hid = (src in hidden_set) or (dst in hidden_set)
-        is_fb = (src == "y" and dst == "c") or (src == "a" and dst == "c")
+        is_fb = (src == "y" and dst == "u") or (src == "a" and dst == "u")
         color = "#9AA8BC" if is_hid else (COLORS["found"] if is_fb else COLORS["truth"])
         dash = "dash" if is_hid else "solid"
 
@@ -163,7 +170,7 @@ def plot_true_graph_diagram(truth: TrueGraphResult, switches: SimSwitches) -> go
             lag_txt = ""
         if lag_txt:
             # Place the label a third of the way along the edge and push it sideways, so labels of
-            # crossing edges (u->w, v->c) and of the two feedback curves do not sit on top of each other.
+            # crossing edges (v_ref->w, v->u) and of the two feedback curves do not sit on top of each other.
             k = 8 if is_fb else 10
             tx, ty = xs[k + 1] - xs[k - 1], ys[k + 1] - ys[k - 1]
             norm = max(float(np.hypot(tx, ty)), 1e-9)
@@ -197,7 +204,7 @@ def plot_true_graph_diagram(truth: TrueGraphResult, switches: SimSwitches) -> go
                         width=2.5,
                     ),
                 ),
-                text=[f"<b>{var}</b>"],
+                text=[_node_label(var)],
                 textposition="middle center",
                 textfont=dict(
                     size=13,
@@ -539,7 +546,7 @@ def plot_network_view(
                     color=COLORS["hidden"] if is_hid else "#FFFFFF",
                     line=dict(color="#8A99AE" if is_hid else COLORS["truth"], width=2),
                 ),
-                text=[f"<b>{var}</b>"],
+                text=[_node_label(var)],
                 textposition="middle center",
                 textfont=dict(size=12, color="#6B7A90" if is_hid else COLORS["truth"]),
                 hoverinfo="text",
@@ -797,7 +804,7 @@ def plot_dbn_unrolled(truth: TrueGraphResult, switches: SimSwitches) -> go.Figur
                         color=COLORS["hidden"] if is_hid else "#FFFFFF",
                         line=dict(color="#8A99AE" if is_hid else COLORS["truth"], width=2),
                     ),
-                    text=[f"<b>{var}</b>"],
+                    text=[_node_label(var)],
                     textposition="middle center",
                     textfont=dict(size=12, color="#6B7A90" if is_hid else COLORS["truth"]),
                     showlegend=False,
@@ -1131,7 +1138,7 @@ def plot_teaching_graph_frame(
                     color=COLORS["chain"] if in_z else "#FFFFFF",
                     line=dict(color=COLORS["truth"], width=2.8 if in_z else 2.2),
                 ),
-                text=[f"<b>{var}</b>"],
+                text=[_node_label(var)],
                 textposition="middle center",
                 textfont=dict(size=13, color=COLORS["truth"]),
                 hoverinfo="text",
@@ -1304,7 +1311,7 @@ def save_adjacency_grid_png(
     vars_list = truth.variables
     nv = len(vars_list)
 
-    fig, axes = plt.subplots(nrows, ncols, figsize=(3.4 * ncols, 3.4 * nrows + 0.9), dpi=200)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(3.4 * ncols, 3.95 * nrows + 1.1), dpi=200)
     axes_flat = np.atleast_1d(axes).ravel()
 
     for ax_idx, ax in enumerate(axes_flat):
@@ -1334,8 +1341,11 @@ def save_adjacency_grid_png(
 
         ax.set_xticks(np.arange(nv) + 0.5)
         ax.set_yticks(np.arange(nv) + 0.5)
-        ax.set_xticklabels(vars_list, fontsize=9)
-        ax.set_yticklabels(vars_list, fontsize=9)
+        if nv >= 8:
+            ax.set_xticklabels(vars_list, fontsize=8, rotation=35, ha="left")
+        else:
+            ax.set_xticklabels(vars_list, fontsize=8.5)
+        ax.set_yticklabels(vars_list, fontsize=8.5)
         ax.xaxis.tick_top()
         ax.tick_params(length=0)
         ax.set_title(f"{title}\n{caption}", fontsize=9.5, fontweight="bold", color=COLORS["truth"], pad=10)
@@ -1352,7 +1362,7 @@ def save_adjacency_grid_png(
     ]
     fig.suptitle(suptitle + "  (Rows = cause, columns = effect)", fontsize=12.5, fontweight="bold", color=COLORS["truth"], y=0.99)
     fig.legend(handles=legend_handles, loc="lower center", ncol=7, frameon=False, fontsize=8.5, bbox_to_anchor=(0.5, 0.0))
-    plt.tight_layout(rect=[0, 0.05, 1, 0.94])
+    plt.tight_layout(rect=[0, 0.05, 1, 0.94], h_pad=3.2)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, bbox_inches="tight", facecolor="#FFFFFF")
     plt.close(fig)

@@ -47,7 +47,7 @@ def _step_interpretations(step_id: str, step_df: pd.DataFrame, meta: Dict[str, A
         lg_l = by_m.get("DirectLiNGAM (Laplace)", {}).get("f1_strict_mean", np.nan)
         bullets.append(
             f"`[Interpretation]` PC `[i.i.d.]` (F1 strict {pc_f1:.3f}) and GES `[i.i.d.]` recover the exact Markov equivalence class: "
-            "they orient the collider `v → T ← w` and propagate `T → y`, while leaving `u — v` and `c — w` undirected."
+            "they orient the collider `v → T ← w` and propagate `T → y`, while leaving `v_ref — v` and `u — w` undirected."
         )
         bullets.append(
             f"`[Interpretation]` DirectLiNGAM `[i.i.d.]` fails under Gaussian noise (F1 strict {lg_g:.3f}) because Gaussian linear models "
@@ -61,7 +61,7 @@ def _step_interpretations(step_id: str, step_df: pd.DataFrame, meta: Dict[str, A
         pc = by_m.get("PCMCI+", {}).get("f1_strict_mean", np.nan)
         bullets.append(
             f"`[Interpretation]` Discrete time breaks Markov equivalence: PCMCI+ `[time series]` reaches F1 strict {pc:.3f} by testing "
-            "both lagged (`u→v`, `c→w`, `v→T`, `w→T`) and contemporaneous (`T→y`) links."
+            "both lagged (`v_ref→v`, `u→w`, `v→T`, `w→T`) and contemporaneous (`T→y`) links."
         )
         bullets.append(
             f"`[Interpretation]` Multivariate Granger `[time series]` (F1 strict {gr:.3f}) recovers lag-1 edges cleanly via VAR(p) "
@@ -83,11 +83,11 @@ def _step_interpretations(step_id: str, step_df: pd.DataFrame, meta: Dict[str, A
         pc_s = by_m.get("PCMCI+", {}).get("f1_strict_mean", np.nan)
         pc_l = by_m.get("PCMCI+", {}).get("f1_lenient_mean", np.nan)
         bullets.append(
-            f"`[Interpretation]` Hiding mediator `v` creates an observable pathway `u → T`: methods draw the shortcut `u → T`, "
+            f"`[Interpretation]` Hiding mediator `v` creates an observable pathway `v_ref → T`: methods draw the shortcut `v_ref → T`, "
             f"splitting strict F1 (Granger {gr_s:.3f}, PCMCI+ {pc_s:.3f}) from lenient F1 (Granger {gr_l:.3f}, PCMCI+ {pc_l:.3f})."
         )
         bullets.append(
-            "`[Interpretation]` Because `u → T` is a real indirect causal chain through hidden `v`, lenient scoring treats it as non-spurious."
+            "`[Interpretation]` Because `v_ref → T` is a real indirect causal chain through hidden `v`, lenient scoring treats it as non-spurious."
         )
     elif step_id == "3b":
         gr_w = by_m.get("Granger", {}).get("wrong_mean", np.nan)
@@ -118,25 +118,25 @@ def _step_interpretations(step_id: str, step_df: pd.DataFrame, meta: Dict[str, A
     elif step_id == "4":
         v4 = meta["step4_variance"]
         bullets.append(
-            "`[Interpretation]` Closing the PI loop creates the cycle `T → y → c → w → T`: all loop nodes become mutually reachable, "
+            "`[Interpretation]` Closing the PI loop creates the cycle `T → y → u → w → T`: all loop nodes become mutually reachable, "
             "so Granger and VAR-LiNGAM draw indirect chain arrows around the loop (high lenient F1, lower strict F1). Adding small actuator "
-            f"noise `e_c` (`sigma_c = {meta['params']['sigma_c']}`) makes the VAR residual covariance full-rank so statsmodels VAR and VAR-LiNGAM run natively."
+            f"noise `e_u` (`sigma_u = {meta['params']['sigma_u']}`) makes the VAR residual covariance full-rank so statsmodels VAR and VAR-LiNGAM run natively."
         )
         bullets.append(
             f"`[Interpretation]` Controller hiding: closing the loop cuts Var(T) from {v4['open_var_T'][0]:.3f} to {v4['closed_var_T'][0]:.3f} "
-            f"({100*(1 - np.sqrt(v4['closed_var_T'][0]/v4['open_var_T'][0])):.1f}% std reduction), transferring disturbance energy into `c` (Var(c) = {v4['closed_var_c'][0]:.3f})."
+            f"({100*(1 - np.sqrt(v4['closed_var_T'][0]/v4['open_var_T'][0])):.1f}% std reduction), transferring disturbance energy into `u` (Var(u) = {v4['closed_var_u'][0]:.3f})."
         )
     elif step_id == "4b":
         d4b = meta["step4b_analysis"]["4b"]
         d2 = meta["step4b_analysis"]["2"]
         f4 = meta["f4_cancellation"]["4b"]
         bullets.append(
-            f"`[Interpretation]` **Total effect vs direct effect:** Feedforward `c += 0.6*v[t-1]` cancels the *total* steady-state effect "
+            f"`[Interpretation]` **Total effect vs direct effect:** Feedforward `u += 0.6*v[t-1]` cancels the *total* steady-state effect "
             f"of `v` on `T` (peak {f4['f4_peak_vs_open_pct']:.2f}% of open-loop, steady-state {f4['f4_ss_vs_open_pct']:.4f}%), collapsing the pairwise lagged correlation "
             f"`corr(v[t-1], T[t])` from `{d2['corr_v_lag1_T'][0]:+.3f}` (Step 2) to `{d4b['corr_v_lag1_T'][0]:+.3f}` (Step 4b)."
         )
         bullets.append(
-            f"`[Interpretation]` Because `w` and `c` are observed in Step `4b`, a **multivariate** method that conditions jointly on `w[t-1]` "
+            f"`[Interpretation]` Because `w` and `u` are observed in Step `4b`, a **multivariate** method that conditions jointly on `w[t-1]` "
             f"still recovers the **direct** lag-1 arrow `v → T`: Granger detects `v → T` in {100*d4b['granger_vT_found'][0]:.0f}% of seeds with "
             f"`B1 = {d4b['granger_vT_B1'][0]:+.3f}` (true `-0.600`), though its Wald F-statistic drops from `{d2['granger_vT_Fstat'][0]:.0f}` (Step 2) "
             f"to `{d4b['granger_vT_Fstat'][0]:.0f}` (Step 4b) due to collinearity between `v` and `w`."
@@ -149,21 +149,21 @@ def _step_interpretations(step_id: str, step_df: pd.DataFrame, meta: Dict[str, A
         d4bh = meta["step4b_analysis"]["4b-hidden"]
         d2 = meta["step4b_analysis"]["2"]
         bullets.append(
-            f"`[Interpretation]` Hiding the cancelling path `(w, c)` leaves only `{', '.join(true_graph(get_preset_switches('4b-hidden')).observed_vars)}` observed, "
+            f"`[Interpretation]` Hiding the cancelling path `(w, u)` leaves only `{', '.join(true_graph(get_preset_switches('4b-hidden')).observed_vars)}` observed, "
             "so no method can condition on `w`."
         )
         bullets.append(
-            f"`[Interpretation]` Even with `w` and `c` hidden, the direct arrow `v → T` acts at **lag 1** while the cancelling feedforward path `v → c → w → T` arrives "
+            f"`[Interpretation]` Even with `w` and `u` hidden, the direct arrow `v → T` acts at **lag 1** while the cancelling feedforward path `v → u → w → T` arrives "
             f"at **lag 3+** (2 steps slower through actuator + roller inertia): pairwise lagged correlation stays near zero (`{d4bh['corr_v_lag1_T'][0]:+.3f}`), "
             f"while multi-lag VAR Granger still detects the lag-1 impulse (`B1 = {d4bh['granger_vT_B1'][0]:+.3f}`, F = `{d4bh['granger_vT_Fstat'][0]:.0f}` vs `{d2['granger_vT_Fstat'][0]:.0f}` in Step 2) "
             f"and PCMCI+ detects `v → T` in {100*d4bh['pcmci_vT_found'][0]:.0f}% of seeds (lag-1 ParCorr `{d4bh['pcmci_vT_val_lag1'][0]:+.3f}`)."
         )
     elif step_id == "4c":
         bullets.append(
-            "`[Interpretation]` The binary PLC alarm `a = 1[y > 1.0]` with step `-0.5` into `c` violates linear-Gaussian assumptions in VAR Granger and ParCorr."
+            "`[Interpretation]` The binary PLC alarm `a = 1[y > 1.0]` with step `-0.5` into `u` violates linear-Gaussian assumptions in VAR Granger and ParCorr."
         )
         bullets.append(
-            "`[Interpretation]` Threshold nonlinearities degrade Granger (`0.706 → 0.590`) and VAR-LiNGAM (`0.681 → 0.574`) by adding spurious arrows around `(y, a, c)`, while PCMCI+ stays robust (`0.820`)."
+            "`[Interpretation]` Threshold nonlinearities degrade Granger (`0.706 → 0.590`) and VAR-LiNGAM (`0.681 → 0.574`) by adding spurious arrows around `(y, a, u)`, while PCMCI+ stays robust (`0.820`)."
         )
     elif step_id == "4d":
         gr = by_m.get("Granger", {}).get("f1_strict_mean", np.nan)
@@ -200,7 +200,7 @@ def _step_interpretations(step_id: str, step_df: pd.DataFrame, meta: Dict[str, A
         et_anc = by_m.get("Event study (twin, simulator only)", {}).get("ancestral_f1_mean", np.nan)
         ea_anc = by_m.get("Event study (actuators only, placebo)", {}).get("ancestral_f1_mean", np.nan)
         bullets.append(
-            f"`[Interpretation]` **Realistic actuators-only event study (`u, c, T_ref`):** On the tested actuator rows `{{u, c}}` alone, it achieves "
+            f"`[Interpretation]` **Realistic actuators-only event study (`v_ref, u, T_ref`):** On the tested actuator rows `{{v_ref, u}}` alone, it achieves "
             f"ancestral F1 = **{act_f1:.3f}** (nearly exact reachability for controllable inputs); its full-matrix ancestral F1 ({ea_anc:.3f}) is lower solely "
             "because internal rows `(v, w, T, y)` cannot be stepped on a real machine."
         )
@@ -259,12 +259,12 @@ def write_report(app_check_notes: List[str] | None = None) -> Path:
         "`[Result]` With original gains (`Kp = 0.40, Ki = 0.10`) and unscaled F2, presets `4d` and `8` were unstable "
         "(`max |λ| = 1.18854`, 10,000-step simulation overflowed). Following Option 3, F2 scales every input gain "
         "by `(1 - a_new) / (1 - a_old)` (`scale_v = scale_w = 1/6 = 0.1667`, `scale_T = 0.15`) so open-loop DC gain matches Step 2 exactly. "
-        f"Closed-loop controller output includes realistic actuator noise `e_c` with **`sigma_c = {meta['params']['sigma_c']}`**."
+        f"Closed-loop controller output includes realistic actuator noise `e_u` with **`sigma_u = {meta['params']['sigma_u']}`**."
     )
     lines.append("")
     g_f2 = F2_SCALED_INPUT_GAINS
     lines.append(
-        f"- Scaled F2 input gains: `b_uv = {g_f2['b_uv_f2']:.4f}`, `b_cw = {g_f2['b_cw_f2']:.4f}`, "
+        f"- Scaled F2 input gains: `b_vref_v = {g_f2['b_vref_v_f2']:.4f}`, `b_uw = {g_f2['b_uw_f2']:.4f}`, "
         f"`b_T = {g_f2['b_T_f2']:.4f}`, `g_v = g_w = {g_f2['g_v_f2']:.4f}`, `f5_weak_gain = {g_f2['f5_weak_gain_f2']:.5f}`."
     )
     lines.append(
@@ -305,7 +305,7 @@ def write_report(app_check_notes: List[str] | None = None) -> Path:
     failed_rows = summary_df[summary_df["n_failed"] > 0]
     if failed_rows.empty:
         lines.append(
-            "`[Result]` All scheduled methods completed with 0 failures across all 20 seeds. With actuator noise `e_c` (`sigma_c = 0.02`), "
+            "`[Result]` All scheduled methods completed with 0 failures across all 20 seeds. With actuator noise `e_u` (`sigma_u = 0.02`), "
             "`Granger` (`statsmodels.VAR`) and `VAR-LiNGAM` (`lingam.VARLiNGAM`) run natively with **no OLS fallback or jitter workarounds**."
         )
     else:
@@ -345,7 +345,7 @@ def write_report(app_check_notes: List[str] | None = None) -> Path:
     lines.append("")
     lines.append(
         "`[Result]` Across 20 seeds, feedforward cancels the **pairwise / total** effect of `v` on `T`, "
-        "whereas conditioning on `(w, c)` (or exploiting the 2-step lag separation in VAR) still exposes the **direct** lag-1 mechanism `v → T`:"
+        "whereas conditioning on `(w, u)` (or exploiting the 2-step lag separation in VAR) still exposes the **direct** lag-1 mechanism `v → T`:"
     )
     lines.append("")
     lines.append("| Step | Pairwise `corr(v[t-1], T[t])` | Granger `v→T` rate | Granger `B1[v→T]` | Granger Wald `F` | VAR-LiNGAM `v→T` rate | VAR-LiNGAM `B1` | PCMCI+ `v→T` rate | PCMCI+ lag-1 ParCorr |")
@@ -430,7 +430,7 @@ def write_report(app_check_notes: List[str] | None = None) -> Path:
             act_ci = meta["step5_extra"]["actuators_only_tested_rows_anc_f1"]
             tref_cnt = meta["step5_extra"]["T_ref_detection_counts_out_of_n"]
             lines.append(
-                f"- `[Result]` **Actuators-only tested-row `{{u, c}}` ancestral F1:** {_fmt_ci(*act_ci)} · "
+                f"- `[Result]` **Actuators-only tested-row `{{v_ref, u}}` ancestral F1:** {_fmt_ci(*act_ci)} · "
                 f"**`T_ref` significant downstream detections (out of {len(seeds)} seeds):** `{tref_cnt}`."
             )
         for b in _step_interpretations(step_id, sub, meta):
@@ -469,8 +469,8 @@ def write_report(app_check_notes: List[str] | None = None) -> Path:
     lines.append("")
     lines.append("| Injected Fault | Exact Physical Root | Earliest Observable Child(ren) | Observable when `h` is hidden? |")
     lines.append("|---|---|---|---|")
-    lines.append("| `roller_wear` (`b_uv` drops) | `v` | `{v}` | Yes |")
-    lines.append("| `downstream_slip` (`b_cw` drops) | `w` | `{w}` | Yes |")
+    lines.append("| `roller_wear` (`b_vref_v` drops) | `v` | `{v}` | Yes |")
+    lines.append("| `downstream_slip` (`b_uw` drops) | `w` | `{w}` | Yes |")
     lines.append("| `sensor_bias` (`y += +bias`) | `y` | `{y}` | Yes |")
     lines.append("| `disturbance_burst` (`h` jumps) | `h` (hidden) | `{v, w}` | **No** (max strict exact-root ceiling = **75.0 %**) |")
     lines.append("")
@@ -485,7 +485,7 @@ def write_report(app_check_notes: List[str] | None = None) -> Path:
     lines.append("| Feature Set | Overall Top-1 | Overall Top-3 | Small Top-1 | Medium Top-1 | Large Top-1 | False-Alarm Rate | Sensor-Bias Recall |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
     labels_fp = {
-        "fingerprint_no_T": "Observed without `T` (`u,v,c,w,y`)",
+        "fingerprint_no_T": "Observed without `T` (`v_ref,v,u,w,y`)",
         "fingerprint_kalman_T": "Kalman-augmented (`+ T_kalman, y - T_kalman`)",
         "fingerprint_full_obs": "Full observed fair (`+ true T, y - T`)",
     }

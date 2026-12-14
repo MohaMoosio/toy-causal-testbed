@@ -236,7 +236,7 @@ def _build_switches_from_state() -> SimSwitches:
         hide_h=bool(st.session_state["sw_hide_h"]),
         hide_v=bool(st.session_state["sw_hide_v"]),
         hide_w=bool(st.session_state["sw_hide_w"]),
-        hide_c=bool(st.session_state["sw_hide_c"]),
+        hide_u=bool(st.session_state["sw_hide_u"]),
         hide_T=bool(st.session_state["sw_hide_T"]),
         hide_s=bool(st.session_state["sw_hide_s"]),
         interventions_on=bool(st.session_state["sw_interventions_on"]),
@@ -262,21 +262,26 @@ def _build_switches_from_state() -> SimSwitches:
         a_h=float(st.session_state["sw_a_h"]),
         T_ref=float(st.session_state["sw_T_ref"]),
         sigma=float(st.session_state["sw_sigma"]),
-        sigma_c=float(st.session_state["sw_sigma_c"]),
+        sigma_u=float(st.session_state["sw_sigma_u"]),
         noise_type=str(st.session_state["sw_noise_type"]),
         N=int(st.session_state["sw_N"]),
         seed=int(st.session_state["sw_seed"]),
     )
 
 
-def _render_equations_latex(sw: SimSwitches, tg: TrueGraphResult) -> str:
+def _render_equations_latex(
+    sw: SimSwitches,
+    tg: TrueGraphResult,
+    align: str = "Left",
+) -> str:
     """Build LaTeX block for current step's equations with hidden variables greyed out."""
     hid = set(tg.hidden_vars)
 
     def sym(name: str) -> str:
+        tex = r"v_{\mathrm{ref}}" if name == "v_ref" else (r"y_2" if name == "y2" else name)
         if name in hid:
-            return r"\color{#9AA8BC}{" + name + "}"
-        return name
+            return r"\color{#9AA8BC}{" + tex + "}"
+        return tex
 
     lines: List[str] = []
     if sw.static:
@@ -285,15 +290,15 @@ def _render_equations_latex(sw: SimSwitches, tg: TrueGraphResult) -> str:
         if sw.F3_common_driver:
             lines.append(rf"{sym('s')} = e_s")
         lines.append(
-            rf"{sym('u')} = {sym('s')} + e_u" if sw.F3_common_driver else rf"{sym('u')} = e_u"
+            rf"{sym('v_ref')} = {sym('s')} + e_{{v_{{\mathrm{{ref}}}}}}" if sw.F3_common_driver else rf"{sym('v_ref')} = e_{{v_{{\mathrm{{ref}}}}}}"
         )
         lines.append(
-            rf"{sym('c')} = 0.5\,{sym('s')} + e_c" if sw.F3_common_driver else rf"{sym('c')} = e_c"
+            rf"{sym('u')} = 0.5\,{sym('s')} + e_u" if sw.F3_common_driver else rf"{sym('u')} = e_u"
         )
         h_term = rf" + {sw.g:.2f}\,{sym('h')}" if sw.disturbance_on else ""
-        lines.append(rf"{sym('v')} = 0.8\,{sym('u')}{h_term} + e_v")
-        f5 = rf" + 0.05\,{sym('u')}" if sw.F5_weak_link else ""
-        lines.append(rf"{sym('w')} = 0.8\,{sym('c')}{h_term}{f5} + e_w")
+        lines.append(rf"{sym('v')} = 0.8\,{sym('v_ref')}{h_term} + e_v")
+        f5 = rf" + 0.05\,{sym('v_ref')}" if sw.F5_weak_link else ""
+        lines.append(rf"{sym('w')} = 0.8\,{sym('u')}{h_term}{f5} + e_w")
         diff_expr = (
             rf"0.7\,\tanh(2({sym('w')}-{sym('v')}))/2"
             if sw.nonlinear_tension
@@ -310,15 +315,15 @@ def _render_equations_latex(sw: SimSwitches, tg: TrueGraphResult) -> str:
         if sw.F3_common_driver:
             ramp_txt = r" + \mathrm{ramp}(t)" if sw.F10_nonstationary else ""
             lines.append(rf"{sym('s')}[t] = s_{{\mathrm{{steps}}}}[t]{ramp_txt}")
-            lines.append(rf"{sym('u')}[t] = {sym('s')}[t] + \mathrm{{trim}}[t]")
+            lines.append(rf"{sym('v_ref')}[t] = {sym('s')}[t] + \mathrm{{trim}}[t]")
         elif sw.F10_nonstationary:
-            lines.append(rf"{sym('u')}[t] = u_{{\mathrm{{steps}}}}[t] + \mathrm{{ramp}}(t)")
+            lines.append(rf"{sym('v_ref')}[t] = v_{{\mathrm{{ref,steps}}}}[t] + \mathrm{{ramp}}(t)")
 
         hv = rf" + {dyn['g_v']:.3f}\,{sym('h')}[t-1]" if sw.disturbance_on else ""
         hw = rf" + {dyn['g_w']:.3f}\,{sym('h')}[t-1]" if sw.disturbance_on else ""
-        f5 = rf" + {dyn['f5_gain']:.4f}\,{sym('u')}[t-1]" if sw.F5_weak_link else ""
-        lines.append(rf"{sym('v')}[t] = {dyn['a_v']:.2f}\,{sym('v')}[t-1] + {dyn['b_uv']:.3f}\,{sym('u')}[t-1]{hv} + e_v")
-        lines.append(rf"{sym('w')}[t] = {dyn['a_w']:.2f}\,{sym('w')}[t-1] + {dyn['b_cw']:.3f}\,{sym('c')}[t-1]{hw}{f5} + e_w")
+        f5 = rf" + {dyn['f5_gain']:.4f}\,{sym('v_ref')}[t-1]" if sw.F5_weak_link else ""
+        lines.append(rf"{sym('v')}[t] = {dyn['a_v']:.2f}\,{sym('v')}[t-1] + {dyn['b_vref_v']:.3f}\,{sym('v_ref')}[t-1]{hv} + e_v")
+        lines.append(rf"{sym('w')}[t] = {dyn['a_w']:.2f}\,{sym('w')}[t-1] + {dyn['b_uw']:.3f}\,{sym('u')}[t-1]{hw}{f5} + e_w")
 
         diff_expr = (
             rf"{dyn['b_T']:.3f}\,\tanh\!\big(2({sym('w')}[{lag_txt}] - {sym('v')}[{lag_txt}])\big)/2"
@@ -332,14 +337,14 @@ def _render_equations_latex(sw: SimSwitches, tg: TrueGraphResult) -> str:
         sig_y = DEFAULT_PARAMS["sigma_y_det"] if sw.F6_near_det_sensor else sw.sigma
         lines.append(rf"{sym('y')}[t] = {sym('T')}[t] + e_y \quad (\sigma_y = {sig_y:g})")
         if sw.F7_second_sensor:
-            lines.append(rf"{sym('y_2')}[t] = {sym('T')}[t-1] + e_{{y_2}}")
+            lines.append(rf"{sym('y2')}[t] = {sym('T')}[t-1] + e_{{y_2}}")
         if sw.F8_alarm_logic:
             lines.append(rf"{sym('a')}[t] = \mathbf{{1}}[{sym('y')}[t] > 1.0]")
 
         if sw.controller_closed:
             lines.append(rf"\mathrm{{err}}[t] = {sw.T_ref:.1f} - {sym('y')}[t]")
             lines.append(
-                rf"c_{{\mathrm{{PI}}}}[t] = c_{{\mathrm{{PI}}}}[t-1] + {sw.Kp:.2f}\,(\mathrm{{err}}[t]-\mathrm{{err}}[t-1]) + {sw.Ki:.3f}\,\mathrm{{err}}[t]"
+                rf"u_{{\mathrm{{PI}}}}[t] = u_{{\mathrm{{PI}}}}[t-1] + {sw.Kp:.2f}\,(\mathrm{{err}}[t]-\mathrm{{err}}[t-1]) + {sw.Ki:.3f}\,\mathrm{{err}}[t]"
             )
             extras = ""
             if sw.F3_common_driver:
@@ -349,11 +354,17 @@ def _render_equations_latex(sw: SimSwitches, tg: TrueGraphResult) -> str:
                 extras += rf" + {kf:.2f}\,{sym('v')}[t-1]"
             if sw.F8_alarm_logic:
                 extras += rf" - 0.5\,{sym('a')}[t]"
-            lines.append(rf"{sym('c')}[t] = c_{{\mathrm{{PI}}}}[t]{extras} + e_c \quad (\sigma_c = {sw.sigma_c:g})")
+            lines.append(rf"{sym('u')}[t] = u_{{\mathrm{{PI}}}}[t]{extras} + e_u \quad (\sigma_u = {sw.sigma_u:g})")
         else:
             s_add = rf" + 0.5\,{sym('s')}[t]" if sw.F3_common_driver else ""
-            lines.append(rf"{sym('c')}[t] = c_{{\mathrm{{steps}}}}[t]{s_add} \quad (\text{{open loop}})")
+            lines.append(rf"{sym('u')}[t] = u_{{\mathrm{{steps}}}}[t]{s_add} \quad (\text{{open loop}})")
 
+    if align == "Left":
+        body = r" \\ ".join("& " + ln for ln in lines)
+        return r"\begin{aligned}" + body + r"\end{aligned}"
+    if align == "Middle":
+        return r"\begin{gathered}" + r" \\ ".join(lines) + r"\end{gathered}"
+    # Right-aligned
     return r"\begin{aligned}" + r" \\ ".join(lines) + r"\end{aligned}"
 
 
@@ -404,7 +415,7 @@ with st.sidebar:
         st.checkbox("Hide h (unobserved)", key="sw_hide_h")
         st.checkbox("Hide v (hidden mediator)", key="sw_hide_v")
         st.checkbox("Hide w (downstream speed)", key="sw_hide_w")
-        st.checkbox("Hide c (controller output)", key="sw_hide_c")
+        st.checkbox("Hide u (controller output)", key="sw_hide_u")
         st.checkbox("Hide T (latent state)", key="sw_hide_T")
         st.checkbox("Interventions on (Step 5)", key="sw_interventions_on")
         st.checkbox("Faults on (Step 7)", key="sw_faults_on")
@@ -424,9 +435,9 @@ with st.sidebar:
         st.checkbox("F2: Strong self-dependence", key="sw_F2_strong_self_dep", help=FEATURE_TOOLTIPS["F2_strong_self_dep"])
         st.checkbox("F3: Observed common driver (s)", key="sw_F3_common_driver", help=FEATURE_TOOLTIPS["F3_common_driver"])
         if st.session_state["sw_F3_common_driver"]:
-            st.checkbox("Hide s (creates false u–c link)", key="sw_hide_s")
+            st.checkbox("Hide s (creates false v_ref–u link)", key="sw_hide_s")
         st.checkbox("F4: Cancelling feedforward", key="sw_F4_cancelling_ff", help=FEATURE_TOOLTIPS["F4_cancelling_ff"])
-        st.checkbox("F5: Weak frame link (u→w)", key="sw_F5_weak_link", help=FEATURE_TOOLTIPS["F5_weak_link"])
+        st.checkbox("F5: Weak frame link (v_ref→w)", key="sw_F5_weak_link", help=FEATURE_TOOLTIPS["F5_weak_link"])
         st.checkbox("F6: Near-deterministic sensor", key="sw_F6_near_det_sensor", help=FEATURE_TOOLTIPS["F6_near_det_sensor"])
         st.checkbox("F7: Second sensor (proxy y2)", key="sw_F7_second_sensor", help=FEATURE_TOOLTIPS["F7_second_sensor"])
         st.checkbox("F8: On/off PLC alarm (a)", key="sw_F8_alarm_logic", help=FEATURE_TOOLTIPS["F8_alarm_logic"])
@@ -443,7 +454,7 @@ with st.sidebar:
         c4.number_input("a_h (h persistence)", min_value=0.1, max_value=0.99, step=0.05, format="%.2f", key="sw_a_h")
         c3b, c4b = st.columns(2)
         c3b.number_input("Noise sigma", min_value=0.0, max_value=1.0, step=0.02, format="%.3f", key="sw_sigma")
-        c4b.number_input("Actuator sigma_c", min_value=0.0, max_value=0.5, step=0.01, format="%.3f", key="sw_sigma_c")
+        c4b.number_input("Actuator sigma_u", min_value=0.0, max_value=0.5, step=0.01, format="%.3f", key="sw_sigma_u")
         st.selectbox("Noise distribution", options=["gaussian", "uniform", "laplace"], key="sw_noise_type")
         c5, c6 = st.columns(2)
         c5.number_input("N samples", min_value=200, max_value=20000, step=500, key="sw_N")
@@ -484,7 +495,45 @@ with st.sidebar:
         st.rerun()
 
     # Stage 2 controls: Select & run methods (NONE ticked by default!)
+    def _on_select_all_iid() -> None:
+        val = bool(st.session_state.get("sel_all_iid", False))
+        for m in ALL_DISCOVERY_METHODS:
+            if METHOD_DATA_TYPE.get(m) == "i.i.d.":
+                st.session_state[f"chk_{m}"] = val
+        if val:
+            st.session_state["sel_remove_all"] = False
+
+    def _on_select_all_ts() -> None:
+        val = bool(st.session_state.get("sel_all_ts", False))
+        for m in ALL_DISCOVERY_METHODS:
+            if METHOD_DATA_TYPE.get(m) == "time series":
+                st.session_state[f"chk_{m}"] = val
+        if val:
+            st.session_state["sel_remove_all"] = False
+
+    def _on_remove_all() -> None:
+        if st.session_state.get("sel_remove_all", False):
+            for m in ALL_DISCOVERY_METHODS:
+                st.session_state[f"chk_{m}"] = False
+            st.session_state["sel_all_iid"] = False
+            st.session_state["sel_all_ts"] = False
+            st.session_state["sel_remove_all"] = False
+
+    if current_switches.static and st.session_state.get("sel_all_ts", False):
+        st.session_state["sel_all_ts"] = False
+
     st.markdown("### 2. Run methods")
+    with st.container(border=True):
+        st.checkbox("Select all i.i.d.", key="sel_all_iid", on_change=_on_select_all_iid)
+        st.checkbox(
+            "Select all time series",
+            key="sel_all_ts",
+            disabled=current_switches.static,
+            on_change=_on_select_all_ts,
+            help="Disabled on static i.i.d. steps.",
+        )
+        st.checkbox("Remove all", key="sel_remove_all", on_change=_on_remove_all)
+
     done_map: Dict[str, Any] = (
         st.session_state["method_cache"].get(current_sig, {}) if data_is_fresh else {}
     )
@@ -632,8 +681,24 @@ with tab_sys:
             f"Direct arrows: **{len(current_truth.direct_edges)}**"
         )
 
-    st.subheader("Equations of the current step (hidden variables greyed)")
-    st.latex(_render_equations_latex(current_switches, current_truth))
+    eq_hdr, eq_ctl = st.columns([2.2, 1.0])
+    with eq_hdr:
+        st.subheader("Equations of the current step (hidden variables greyed)")
+    with eq_ctl:
+        eq_align = st.radio(
+            "Equation alignment",
+            options=["Left", "Middle", "Right"],
+            index=0,
+            horizontal=True,
+            key="eq_align",
+            label_visibility="collapsed",
+        )
+    css_align = {"Left": "left", "Middle": "center", "Right": "right"}[eq_align]
+    st.markdown(
+        f"<style>.stLatex .katex-display {{ text-align: {css_align} !important; }}</style>",
+        unsafe_allow_html=True,
+    )
+    st.latex(_render_equations_latex(current_switches, current_truth, align=eq_align))
 
 # ===========================================================================
 # TAB 2: DATA
@@ -658,8 +723,8 @@ with tab_data:
             sim_open_ref = simulate(sw_open_ref)
             var_T_open = float(sim_open_ref.data_full["T"].var())
             var_T_cl = float(sim_res.data_full["T"].var())
-            var_c_open = float(sim_open_ref.data_full["c"].var())
-            var_c_cl = float(sim_res.data_full["c"].var())
+            var_u_open = float(sim_open_ref.data_full["u"].var())
+            var_u_cl = float(sim_res.data_full["u"].var())
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("Var(T) open loop", f"{var_T_open:.3f}")
             m2.metric(
@@ -668,10 +733,10 @@ with tab_data:
                 delta=f"{100*(var_T_cl/max(var_T_open,1e-9)-1):.1f}%",
                 delta_color="inverse",
             )
-            m3.metric("Var(c) open loop", f"{var_c_open:.3f}")
-            m4.metric("Var(c) closed loop", f"{var_c_cl:.3f}")
+            m3.metric("Var(u) open loop", f"{var_u_open:.3f}")
+            m4.metric("Var(u) closed loop", f"{var_u_cl:.3f}")
             st.caption(
-                "Closing the PI loop suppresses web tension variation Var(T) while shifting disturbance energy into controller output c."
+                "Closing the PI loop suppresses web tension variation Var(T) while shifting disturbance energy into controller output u."
             )
 
         if st.session_state.get("sim_step_responses") is not None:
@@ -1167,7 +1232,7 @@ with tab_bridge:
         "Setting a variable by intervention `do(X = x)` replaces its physical equation, which zeros column `X` of the adjacency matrix. "
         "**An intervention cuts all arrows into X**, severing any upstream confounding or feedback into `X` while preserving its downstream effects."
     )
-    do_var = st.selectbox("Pick a variable X for do(X)", options=current_truth.variables, index=current_truth.variables.index("c") if "c" in current_truth.variables else 0)
+    do_var = st.selectbox("Pick a variable X for do(X)", options=current_truth.variables, index=current_truth.variables.index("u") if "u" in current_truth.variables else 0)
     do_idx = current_truth.idx(do_var)
     adj_before = current_truth.direct_adj.astype(float)
     adj_after = do_cut_matrix(current_truth.direct_adj, do_idx).astype(float)
@@ -1189,7 +1254,7 @@ with tab_bridge:
         r_do = simulate(sw_demo, do_interventions={do_var: (150, 1.0)})
         fig_do = go.Figure()
         t_ax = np.arange(300)
-        for v_plot in ["v", "w", "T", "c"]:
+        for v_plot in ["v", "w", "T", "u"]:
             if v_plot in r_base.data_full.columns:
                 diff = r_do.data_full[v_plot].to_numpy() - r_base.data_full[v_plot].to_numpy()
                 fig_do.add_trace(go.Scatter(x=t_ax, y=diff, mode="lines", name=f"Δ {v_plot}"))
@@ -1208,8 +1273,8 @@ with tab_bridge:
     # --- Panel C: Unrolled DBN ---
     st.markdown("### Panel C — Unrolled Dynamic Bayesian Network (Two Time Slices)")
     st.write(
-        "Unrolling a time-series system across slices `t − 1 → t` turns any cyclic feedback summary graph (`T → y → c → w → T`) into an acyclic Dynamic Bayesian Network. "
-        "Lag-0 mechanisms (`T → y`, `y → c`) act vertically within slice `t`, while lag-1/lag-d dynamics cross cleanly from `t − 1` to `t`."
+        "Unrolling a time-series system across slices `t − 1 → t` turns any cyclic feedback summary graph (`T → y → u → w → T`) into an acyclic Dynamic Bayesian Network. "
+        "Lag-0 mechanisms (`T → y`, `y → u`) act vertically within slice `t`, while lag-1/lag-d dynamics cross cleanly from `t − 1` to `t`."
     )
     st.plotly_chart(plot_dbn_unrolled(current_truth, current_switches), width="stretch")
 
@@ -1287,8 +1352,8 @@ with tab_rc:
         """
         | Injected Fault | Exact Physical Root | Earliest Observable Child(ren) | Observable when `h` is hidden? |
         |---|---|---|---|
-        | `roller_wear` (`b_uv` drops) | `v` | `{v}` | Yes |
-        | `downstream_slip` (`b_cw` drops) | `w` | `{w}` | Yes |
+        | `roller_wear` (`b_vref_v` drops) | `v` | `{v}` | Yes |
+        | `downstream_slip` (`b_uw` drops) | `w` | `{w}` | Yes |
         | `sensor_bias` (`y += +bias`) | `y` | `{y}` | Yes |
         | `disturbance_burst` (`h` jumps) | `h` (hidden) | `{v, w}` | **No** (max strict exact-root ceiling = **75.0 %**) |
         """
@@ -1316,7 +1381,7 @@ with tab_rc:
         st.markdown(f"#### Single-seed Step 7 results (seed {current_switches.seed})")
         fp_rows = []
         for k, lbl in [
-            ("fingerprint_no_T", "Observed without T (u,v,c,w,y)"),
+            ("fingerprint_no_T", "Observed without T (v_ref,v,u,w,y)"),
             ("fingerprint_kalman_T", "Kalman-augmented (+ T_kalman, y - T_kalman)"),
             ("fingerprint_full_obs", "Full observed fair (+ true T, y - T)"),
         ]:
@@ -1373,7 +1438,7 @@ with tab_rc:
             st.success(f"**Saved 20-seed Step 7 results** (generated {meta20['generated_at']})")
             fp20_rows = []
             for k, lbl in [
-                ("fingerprint_no_T", "Observed without T (u,v,c,w,y)"),
+                ("fingerprint_no_T", "Observed without T (v_ref,v,u,w,y)"),
                 ("fingerprint_kalman_T", "Kalman-augmented (+ T_kalman, y - T_kalman)"),
                 ("fingerprint_full_obs", "Full observed fair (+ true T, y - T)"),
             ]:

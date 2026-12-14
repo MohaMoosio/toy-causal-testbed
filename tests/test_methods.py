@@ -24,7 +24,7 @@ def test_step1_pc_orients_collider_and_lingam_needs_nongaussian():
     assert pc_res.status == "done"
     assert sc_pc.found >= 3
     assert sc_pc.wrong == 0
-    assert sc_pc.undecided >= 2  # u--v and c--w undirected in CPDAG
+    assert sc_pc.undecided >= 2  # v_ref--v and u--w undirected in CPDAG
 
     sim_ng = simulate(get_preset_switches("1", noise_type="laplace"))
     lg_res = run_method("DirectLiNGAM", sim_ng)

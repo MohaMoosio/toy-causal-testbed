@@ -1,7 +1,7 @@
 """VAR-based time-series causal discovery: Multivariate Granger and VAR-LiNGAM.
 
 Uses statsmodels VAR and lingam.VARLiNGAM directly (no OLS or jitter workarounds,
-since closed-loop actuator noise e_c with sigma_c = 0.02 guarantees full-rank Sigma_u).
+since closed-loop actuator noise e_u with sigma_u = 0.02 guarantees full-rank Sigma_u).
 """
 from __future__ import annotations
 

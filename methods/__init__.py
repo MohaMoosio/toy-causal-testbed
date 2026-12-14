@@ -99,9 +99,9 @@ METHOD_CARDS: Dict[str, Dict[str, str]] = {
         "weakness": "Substantially slower on dense/feedback graphs; conservative orientation yields more undecided marks.",
     },
     "Event study (actuators only, placebo)": {
-        "how": "Realistic machine experiment stepping only controllable actuators/setpoints (u, c, T_ref) vs 50 calm placebo runs (BH-FDR).",
+        "how": "Realistic machine experiment stepping only controllable actuators/setpoints (v_ref, u, T_ref) vs 50 calm placebo runs (BH-FDR).",
         "assumes": "Controlled actuator steps are unconfounded and responses exceed baseline spread within the window.",
-        "outputs": "Partial reachability graph covering only actuator rows (u, c) plus T_ref response list; internal arrows (v, w, T, y) remain untestable.",
+        "outputs": "Partial reachability graph covering only actuator rows (v_ref, u) plus T_ref response list; internal arrows (v, w, T, y) remain untestable.",
         "weakness": "Cannot test internal physical arrows without intervening on internal states, and cannot separate direct arrows from chains.",
     },
     "Event study (placebo)": {
@@ -151,7 +151,7 @@ def diagnose_broken_assumption(method_name: str, switches: Any) -> str:
         if switches.disturbance_on and switches.hide_h:
             reasons.append("hidden disturbance h creates spurious predictive links between v and w")
         if switches.controller_closed:
-            reasons.append("instantaneous sensor/controller feedback (y -> c at lag 0) leaks into VAR residuals")
+            reasons.append("instantaneous sensor/controller feedback (y -> u at lag 0) leaks into VAR residuals")
         if switches.F8_alarm_logic:
             reasons.append("binary threshold alarm a breaks linear-Gaussian VAR assumptions")
         if switches.F10_nonstationary:

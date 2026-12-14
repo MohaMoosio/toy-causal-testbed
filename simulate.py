@@ -102,8 +102,8 @@ def get_effective_dynamics(switches: SimSwitches) -> Dict[str, float]:
         "a_v": a_v,
         "a_w": a_w,
         "a_T": a_T,
-        "b_uv": DEFAULT_PARAMS["b_uv"] * scale_v,
-        "b_cw": DEFAULT_PARAMS["b_cw"] * scale_w,
+        "b_vref_v": DEFAULT_PARAMS["b_vref_v"] * scale_v,
+        "b_uw": DEFAULT_PARAMS["b_uw"] * scale_w,
         "b_T": DEFAULT_PARAMS["b_T"] * scale_T,
         "g_v": float(switches.g) * scale_v,
         "g_w": float(switches.g) * scale_w,
@@ -117,26 +117,26 @@ def get_effective_dynamics(switches: SimSwitches) -> Dict[str, float]:
 def compute_f4_kf(switches: SimSwitches) -> float:
     """Compute feedforward gain kf from the equations so w matches v in steady state.
 
-    From w[t] = a_w * w[t-1] + b_cw * c[t-1], the steady-state DC gain from c to w is
-    b_cw / (1 - a_w). Setting kf = (1 - a_w) / b_cw gives steady-state w = v.
+    From w[t] = a_w * w[t-1] + b_uw * u[t-1], the steady-state DC gain from u to w is
+    b_uw / (1 - a_w). Setting kf = (1 - a_w) / b_uw gives steady-state w = v.
     """
     if switches.f4_kf is not None:
         return float(switches.f4_kf)
     dyn = get_effective_dynamics(switches)
-    return float((1.0 - dyn["a_w"]) / dyn["b_cw"])
+    return float((1.0 - dyn["a_w"]) / dyn["b_uw"])
 
 
 def closed_loop_state_matrix(switches: SimSwitches) -> Tuple[np.ndarray, List[str]]:
     """Build exact linearised state-transition matrix for the closed-loop system.
 
     States (for delay d >= 1):
-        [v[t], ..., v[t-d+1], w[t], ..., w[t-d+1], T[t], c_pi[t]] (+ h[t] if disturbance_on)
+        [v[t], ..., v[t-d+1], w[t], ..., w[t-d+1], T[t], u_pi[t]] (+ h[t] if disturbance_on)
     """
     dyn = get_effective_dynamics(switches)
     a_v = dyn["a_v"]
     a_w = dyn["a_w"]
     a_T = dyn["a_T"]
-    b_cw = dyn["b_cw"]
+    b_uw = dyn["b_uw"]
     b_T = dyn["b_T"]
     a_h = dyn["a_h"]
     g_v = dyn["g_v"]
@@ -151,7 +151,7 @@ def closed_loop_state_matrix(switches: SimSwitches) -> Tuple[np.ndarray, List[st
         names.append(f"v[t-{k}]" if k > 0 else "v[t]")
     for k in range(d):
         names.append(f"w[t-{k}]" if k > 0 else "w[t]")
-    names.extend(["T[t]", "c_pi[t]"])
+    names.extend(["T[t]", "u_pi[t]"])
     if switches.disturbance_on:
         names.append("h[t]")
 
@@ -163,7 +163,7 @@ def closed_loop_state_matrix(switches: SimSwitches) -> Tuple[np.ndarray, List[st
     idx_w0 = d
     idx_wd = 2 * d - 1      # w[t-(d-1)] in x[t-1] corresponds to w[t-d]
     idx_T = 2 * d
-    idx_cpi = 2 * d + 1
+    idx_upi = 2 * d + 1
     idx_h = 2 * d + 2 if switches.disturbance_on else None
 
     # v[t] = a_v * v[t-1] + g_v * h[t-1]
@@ -173,12 +173,12 @@ def closed_loop_state_matrix(switches: SimSwitches) -> Tuple[np.ndarray, List[st
     for k in range(1, d):
         A[idx_v0 + k, idx_v0 + k - 1] = 1.0
 
-    # w[t] = a_w * w[t-1] + b_cw * c[t-1] + g_w * h[t-1]
+    # w[t] = a_w * w[t-1] + b_uw * u[t-1] + g_w * h[t-1]
     A[idx_w0, idx_w0] = a_w
     if switches.controller_closed:
-        A[idx_w0, idx_cpi] = b_cw
+        A[idx_w0, idx_upi] = b_uw
         if kf != 0.0 and d >= 2:
-            A[idx_w0, idx_v0 + 1] = b_cw * kf
+            A[idx_w0, idx_v0 + 1] = b_uw * kf
     if idx_h is not None:
         A[idx_w0, idx_h] = g_w
     for k in range(1, d):
@@ -189,12 +189,12 @@ def closed_loop_state_matrix(switches: SimSwitches) -> Tuple[np.ndarray, List[st
     A[idx_T, idx_wd] = b_T
     A[idx_T, idx_vd] = -b_T
 
-    # c_pi[t] = c_pi[t-1] - (Kp + Ki) * T[t] + Kp * T[t-1]
+    # u_pi[t] = u_pi[t-1] - (Kp + Ki) * T[t] + Kp * T[t-1]
     if switches.controller_closed:
-        A[idx_cpi, idx_cpi] = 1.0
-        A[idx_cpi, idx_T] = Kp - (Kp + Ki) * a_T
-        A[idx_cpi, idx_wd] = -(Kp + Ki) * b_T
-        A[idx_cpi, idx_vd] = +(Kp + Ki) * b_T
+        A[idx_upi, idx_upi] = 1.0
+        A[idx_upi, idx_T] = Kp - (Kp + Ki) * a_T
+        A[idx_upi, idx_wd] = -(Kp + Ki) * b_T
+        A[idx_upi, idx_vd] = +(Kp + Ki) * b_T
 
     if idx_h is not None:
         A[idx_h, idx_h] = a_h
@@ -223,7 +223,7 @@ def check_stability(
     A, state_names = closed_loop_state_matrix(switches)
     eigs = np.linalg.eigvals(A)
     eig_abs = np.abs(eigs)
-    # Exclude the unused c_pi eigenvalue (0.0) when open loop
+    # Exclude the unused u_pi eigenvalue (0.0) when open loop
     max_eig = float(np.max(eig_abs)) if len(eig_abs) > 0 else 0.0
     eig_stable = bool(max_eig < 1.0 - 1e-9)
 
@@ -278,22 +278,22 @@ def _simulate_static(
     else:
         s = np.zeros(N, dtype=float)
 
-    u = (s + _draw_noise(rng, N, sigma, nt)) if switches.F3_common_driver else _draw_noise(rng, N, 1.0, nt)
+    v_ref = (s + _draw_noise(rng, N, sigma, nt)) if switches.F3_common_driver else _draw_noise(rng, N, 1.0, nt)
+    if "v_ref" in do_map:
+        v_ref = np.asarray(do_map["v_ref"], dtype=float)
+
+    u = (DEFAULT_PARAMS["f3_u_gain"] * s + _draw_noise(rng, N, 1.0, nt)) if switches.F3_common_driver else _draw_noise(rng, N, 1.0, nt)
     if "u" in do_map:
         u = np.asarray(do_map["u"], dtype=float)
 
-    c = (DEFAULT_PARAMS["f3_c_gain"] * s + _draw_noise(rng, N, 1.0, nt)) if switches.F3_common_driver else _draw_noise(rng, N, 1.0, nt)
-    if "c" in do_map:
-        c = np.asarray(do_map["c"], dtype=float)
-
-    v = DEFAULT_PARAMS["static_b_uv"] * u + (switches.g * h if switches.disturbance_on else 0.0) + _draw_noise(rng, N, sigma, nt)
+    v = DEFAULT_PARAMS["static_b_vref_v"] * v_ref + (switches.g * h if switches.disturbance_on else 0.0) + _draw_noise(rng, N, sigma, nt)
     if "v" in do_map:
         v = np.asarray(do_map["v"], dtype=float)
 
     w = (
-        DEFAULT_PARAMS["static_b_cw"] * c
+        DEFAULT_PARAMS["static_b_uw"] * u
         + (switches.g * h if switches.disturbance_on else 0.0)
-        + (DEFAULT_PARAMS["f5_weak_gain"] * u if switches.F5_weak_link else 0.0)
+        + (DEFAULT_PARAMS["f5_weak_gain"] * v_ref if switches.F5_weak_link else 0.0)
         + _draw_noise(rng, N, sigma, nt)
     )
     if "w" in do_map:
@@ -316,7 +316,7 @@ def _simulate_static(
     if "y" in do_map:
         y = np.asarray(do_map["y"], dtype=float)
 
-    cols.update({"u": u, "v": v, "c": c, "w": w, "T": T, "y": y})
+    cols.update({"v_ref": v_ref, "v": v, "u": u, "w": w, "T": T, "y": y})
     if switches.F7_second_sensor:
         cols["y2"] = T + _draw_noise(rng, N, sigma, nt)
     if switches.F8_alarm_logic:
@@ -358,7 +358,7 @@ def simulate(
         for t >= burn_in + start_idx (true do(X), cutting all incoming arrows).
     additive_steps:
         Mapping target -> (start_idx_after_burnin, delta). Adds +delta to target
-        ("u", "c", "T_ref") for t >= burn_in + start_idx without cutting feedback.
+        ("v_ref", "u", "T_ref") for t >= burn_in + start_idx without cutting feedback.
     fault:
         Optional dict {"type": str, "onset": int, "value": float} for Step 7 faults.
     """
@@ -387,8 +387,8 @@ def simulate(
     a_v = dyn["a_v"]
     a_w = dyn["a_w"]
     a_T = dyn["a_T"]
-    b_uv = dyn["b_uv"]
-    b_cw = dyn["b_cw"]
+    b_vref_v = dyn["b_vref_v"]
+    b_uw = dyn["b_uw"]
     b_T = dyn["b_T"]
     g_v = dyn["g_v"]
     g_w = dyn["g_w"]
@@ -400,11 +400,11 @@ def simulate(
 
     # Pre-draw all random sequences in a fixed order so twin runs share exact noise
     in_sigma = min(DEFAULT_PARAMS["input_noise_sigma"], sigma) if sigma < DEFAULT_PARAMS["input_noise_sigma"] else DEFAULT_PARAMS["input_noise_sigma"]
-    u_raw = _random_steps(
+    v_ref_raw = _random_steps(
         rng, total_len, DEFAULT_PARAMS["step_hold_min"], DEFAULT_PARAMS["step_hold_max"],
         noise_sigma=in_sigma, noise_type=nt, scale=1.0,
     )
-    c_raw = _random_steps(
+    u_raw = _random_steps(
         rng, total_len, DEFAULT_PARAMS["step_hold_min"], DEFAULT_PARAMS["step_hold_max"],
         noise_sigma=in_sigma, noise_type=nt, scale=1.0,
     )
@@ -412,14 +412,14 @@ def simulate(
         rng, total_len, DEFAULT_PARAMS["s_hold_min"], DEFAULT_PARAMS["s_hold_max"],
         noise_sigma=in_sigma * 0.5, noise_type=nt, scale=0.8,
     )
-    u_trim = _random_steps(
+    v_ref_trim = _random_steps(
         rng, total_len, DEFAULT_PARAMS["step_hold_min"], DEFAULT_PARAMS["step_hold_max"],
         noise_sigma=in_sigma, noise_type=nt, scale=0.4,
     )
 
-    sigma_c = float(switches.sigma_c)
+    sigma_u = float(switches.sigma_u)
     # In exact zero/near-zero noise unit tests (sigma < 1e-4), scale actuator noise with sigma
-    sigma_c_eff = min(sigma_c, sigma) if sigma < 1e-4 else sigma_c
+    sigma_u_eff = min(sigma_u, sigma) if sigma < 1e-4 else sigma_u
 
     e_h = _draw_noise(rng, total_len, sigma, nt)
     e_v = _draw_noise(rng, total_len, sigma, nt)
@@ -427,7 +427,7 @@ def simulate(
     e_T = _draw_noise(rng, total_len, sigma, nt)
     e_y = _draw_noise(rng, total_len, sigma_y, nt)
     e_y2 = _draw_noise(rng, total_len, sigma, nt)
-    e_c = _draw_noise(rng, total_len, sigma_c_eff, nt)
+    e_u = _draw_noise(rng, total_len, sigma_u_eff, nt)
     e_vm = _draw_noise(rng, total_len, DEFAULT_PARAMS["sigma_m"], nt)
     e_wm = _draw_noise(rng, total_len, DEFAULT_PARAMS["sigma_m"], nt)
 
@@ -470,16 +470,16 @@ def simulate(
                     arr[start_fine : start_fine + n_copy] = v_arr[:n_copy]
             do_arrays[var] = (start_fine, arr)
 
+    add_v_ref = np.zeros(total_len, dtype=float)
     add_u = np.zeros(total_len, dtype=float)
-    add_c = np.zeros(total_len, dtype=float)
     add_Tref = np.zeros(total_len, dtype=float)
     if additive_steps:
         for target, (start_idx, delta) in additive_steps.items():
             sf = b_in + int(start_idx) * k_sub
-            if target == "u":
+            if target == "v_ref":
+                add_v_ref[sf:] += float(delta)
+            elif target == "u":
                 add_u[sf:] += float(delta)
-            elif target == "c":
-                add_c[sf:] += float(delta)
             elif target == "T_ref":
                 add_Tref[sf:] += float(delta)
             else:
@@ -491,10 +491,10 @@ def simulate(
 
     # Allocate state trajectories
     s = np.zeros(total_len, dtype=float)
-    u = np.zeros(total_len, dtype=float)
+    v_ref = np.zeros(total_len, dtype=float)
     v = np.zeros(total_len, dtype=float)
-    c = np.zeros(total_len, dtype=float)
-    c_pi = np.zeros(total_len, dtype=float)
+    u = np.zeros(total_len, dtype=float)
+    u_pi = np.zeros(total_len, dtype=float)
     w = np.zeros(total_len, dtype=float)
     T = np.zeros(total_len, dtype=float)
     y = np.zeros(total_len, dtype=float)
@@ -503,7 +503,7 @@ def simulate(
     h = np.zeros(total_len, dtype=float)
     err = np.zeros(total_len, dtype=float)
 
-    f3_gain = DEFAULT_PARAMS["f3_c_gain"]
+    f3_gain = DEFAULT_PARAMS["f3_u_gain"]
     f5_gain = dyn["f5_gain"]
     f8_thresh = DEFAULT_PARAMS["f8_alarm_thresh"]
     f8_step = DEFAULT_PARAMS["f8_alarm_step"]
@@ -527,23 +527,23 @@ def simulate(
         if "s" in do_arrays and t >= do_arrays["s"][0]:
             s[t] = do_arrays["s"][1][t]
 
-        # 3. Upstream motor command u
+        # 3. Upstream motor command v_ref
         if switches.F3_common_driver:
-            u[t] = s[t] + u_trim[t] + add_u[t]
+            v_ref[t] = s[t] + v_ref_trim[t] + add_v_ref[t]
         else:
-            u[t] = u_raw[t] + (ramp[t] if switches.F10_nonstationary else 0.0) + add_u[t]
-        if "u" in do_arrays and t >= do_arrays["u"][0]:
-            u[t] = do_arrays["u"][1][t]
+            v_ref[t] = v_ref_raw[t] + (ramp[t] if switches.F10_nonstationary else 0.0) + add_v_ref[t]
+        if "v_ref" in do_arrays and t >= do_arrays["v_ref"][0]:
+            v_ref[t] = do_arrays["v_ref"][1][t]
 
         # 4. Upstream roller speed v
-        b_uv_t = b_uv
+        b_vref_v_t = b_vref_v
         if switches.hmm_wear_on and wear_mode[t] == 1:
-            b_uv_t = b_uv * worn_factor
+            b_vref_v_t = b_vref_v * worn_factor
         if fault_type == "roller_wear" and t >= fault_onset_fine:
-            b_uv_t = fault_val * dyn["scale_v"]
+            b_vref_v_t = fault_val * dyn["scale_v"]
         v[t] = (
             a_v * v[t - 1]
-            + b_uv_t * u[t - 1]
+            + b_vref_v_t * v_ref[t - 1]
             + (g_v * h[t - 1] if switches.disturbance_on else 0.0)
             + e_v[t]
         )
@@ -551,14 +551,14 @@ def simulate(
             v[t] = do_arrays["v"][1][t]
 
         # 5. Downstream roller speed w
-        b_cw_t = b_cw
+        b_uw_t = b_uw
         if fault_type == "downstream_slip" and t >= fault_onset_fine:
-            b_cw_t = fault_val * dyn["scale_w"]
+            b_uw_t = fault_val * dyn["scale_w"]
         w[t] = (
             a_w * w[t - 1]
-            + b_cw_t * c[t - 1]
+            + b_uw_t * u[t - 1]
             + (g_w * h[t - 1] if switches.disturbance_on else 0.0)
-            + (f5_gain * u[t - 1] if switches.F5_weak_link else 0.0)
+            + (f5_gain * v_ref[t - 1] if switches.F5_weak_link else 0.0)
             + e_w[t]
         )
         if "w" in do_arrays and t >= do_arrays["w"][0]:
@@ -590,27 +590,27 @@ def simulate(
         if switches.F8_alarm_logic:
             a[t] = 1.0 if y[t] > f8_thresh else 0.0
 
-        # 10. Controller command c
+        # 10. Controller command u
         if switches.controller_closed:
             T_ref_t = T_ref_base + add_Tref[t]
             err[t] = T_ref_t - y[t]
-            c_pi[t] = c_pi[t - 1] + Kp * (err[t] - err[t - 1]) + Ki * err[t]
-            c[t] = (
-                c_pi[t]
+            u_pi[t] = u_pi[t - 1] + Kp * (err[t] - err[t - 1]) + Ki * err[t]
+            u[t] = (
+                u_pi[t]
                 + (f3_gain * s[t] if switches.F3_common_driver else 0.0)
                 + (kf * v[t - 1] if switches.F4_cancelling_ff else 0.0)
                 + (f8_step * a[t] if switches.F8_alarm_logic else 0.0)
-                + add_c[t]
-                + e_c[t]
+                + add_u[t]
+                + e_u[t]
             )
         else:
-            c[t] = (
-                c_raw[t]
+            u[t] = (
+                u_raw[t]
                 + (f3_gain * s[t] if switches.F3_common_driver else 0.0)
-                + add_c[t]
+                + add_u[t]
             )
-        if "c" in do_arrays and t >= do_arrays["c"][0]:
-            c[t] = do_arrays["c"][1][t]
+        if "u" in do_arrays and t >= do_arrays["u"][0]:
+            u[t] = do_arrays["u"][1][t]
 
     # Apply speed sensor measurement noise to observed readings only
     v_rec = v + e_vm if switches.speed_sensor_noise else v
@@ -620,9 +620,9 @@ def simulate(
     sl = slice(b_in, total_len, k_sub)
     all_cols = {
         "s": s[sl],
-        "u": u[sl],
+        "v_ref": v_ref[sl],
         "v": v_rec[sl],
-        "c": c[sl],
+        "u": u[sl],
         "w": w_rec[sl],
         "T": T[sl],
         "y": y[sl],
@@ -671,8 +671,8 @@ def verify_f4_cancellation(switches: SimSwitches) -> Dict[str, float]:
     }
     # Open loop, no F4: step do(v = 1.0) at t=100 vs do(v = 0.0)
     sw_open = SimSwitches(**{**base_kw, "controller_closed": False, "F4_cancelling_ff": False})
-    r_open_0 = simulate(sw_open, burn_in=50, do_interventions={"v": (0, 0.0), "c": (0, 0.0)})
-    r_open_1 = simulate(sw_open, burn_in=50, do_interventions={"v": (100, 1.0), "c": (0, 0.0)})
+    r_open_0 = simulate(sw_open, burn_in=50, do_interventions={"v": (0, 0.0), "u": (0, 0.0)})
+    r_open_1 = simulate(sw_open, burn_in=50, do_interventions={"v": (100, 1.0), "u": (0, 0.0)})
     diff_open = r_open_1.data_full["T"].to_numpy() - r_open_0.data_full["T"].to_numpy()
 
     # Closed loop with F4
@@ -728,9 +728,9 @@ def simulate_interventions(
     """Generate Step 5 intervention datasets (stepped, twin, and placebo runs).
 
     Supported targets:
-    - "u": step on upstream motor command
-    - "c_open": step on c with loop open (or do-cut c)
-    - "c_closed_additive": setpoint-style additive step on top of PI controller output c
+    - "v_ref": step on upstream motor command
+    - "u_open": step on u with loop open (or do-cut u)
+    - "u_closed_additive": setpoint-style additive step on top of PI controller output u
     - "T_ref": setpoint step on T_ref (closed loop)
     - Any observed variable name via do(X) when requested
     """
@@ -743,9 +743,9 @@ def simulate_interventions(
 
     if targets is None:
         if switches.controller_closed:
-            targets = ["u", "c_closed_additive", "c_open", "T_ref"]
+            targets = ["v_ref", "u_closed_additive", "u_open", "T_ref"]
         else:
-            targets = ["u", "c_open"]
+            targets = ["v_ref", "u_open"]
 
     rng = np.random.default_rng(switches.seed + 10000)
 
@@ -765,15 +765,15 @@ def simulate_interventions(
         for i in range(n_rep):
             run_seed = int(rng.integers(1, 2**31 - 1))
             step_t = int(rng.integers(t_min, t_max + 1))
-            if tgt == "c_open":
+            if tgt == "u_open":
                 sw_i = SimSwitches(**{**switches.to_dict(), "controller_closed": False, "N": L, "seed": run_seed})
                 twin = simulate(sw_i)
-                stepped = simulate(sw_i, additive_steps={"c": (step_t, delta)})
-            elif tgt == "c_closed_additive":
+                stepped = simulate(sw_i, additive_steps={"u": (step_t, delta)})
+            elif tgt == "u_closed_additive":
                 sw_i = SimSwitches(**{**switches.to_dict(), "N": L, "seed": run_seed})
                 twin = simulate(sw_i)
-                stepped = simulate(sw_i, additive_steps={"c": (step_t, delta)})
-            elif tgt in ("u", "T_ref"):
+                stepped = simulate(sw_i, additive_steps={"u": (step_t, delta)})
+            elif tgt in ("v_ref", "T_ref"):
                 sw_i = SimSwitches(**{**switches.to_dict(), "N": L, "seed": run_seed})
                 twin = simulate(sw_i)
                 stepped = simulate(sw_i, additive_steps={tgt: (step_t, delta)})

@@ -163,6 +163,84 @@ BENCHMARK_PLAN: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {
 }
 
 
+def _run_step4_pcmci_investigation(seeds: List[int]) -> Dict[str, Any]:
+    """Reproduce Step 4 PCMCI+ v->T investigation (Seed 43 conditioning + 20-seed ablation)."""
+    import warnings
+    from tigramite import data_processing as pp
+    from tigramite.independence_tests.parcorr import ParCorr
+    from tigramite.pcmci import PCMCI
+    from methods.tigramite_methods import _parse_tigramite_graph
+
+    sim43 = simulate(get_preset_switches("4", seed=43))
+    vars43 = list(sim43.data_obs.columns)
+    X43 = sim43.data_obs.to_numpy(dtype=float)
+    df43 = pp.DataFrame(X43, var_names=vars43)
+    ci = ParCorr(significance="analytic")
+    ci.set_dataframe(df43)
+    vi, wi, Ti = vars43.index("v"), vars43.index("w"), vars43.index("T")
+
+    cond_specs = [
+        ("Z = empty (marginal)", []),
+        ("Z = {T[t-1]} (PC1 depth-1)", [(Ti, -1)]),
+        ("Z = {w[t-1]}", [(wi, -1)]),
+        ("Z = {T[t-1], w[t-1]} (full true parents)", [(Ti, -1), (wi, -1)]),
+    ]
+    seed43_tests: Dict[str, Dict[str, float]] = {}
+    for lbl, Z in cond_specs:
+        val, pval = ci.run_test(X=[(vi, -1)], Y=[(Ti, 0)], Z=Z)
+        seed43_tests[lbl] = {"val": float(val), "pval": float(pval)}
+
+    configs = [
+        ("Default PCMCI+ (tau_min=0, tau_max=3, pc_alpha=0.01)", "plus", 0, 3, 0.01),
+        ("PCMCI+ with tau_max=5 (tau_min=0, pc_alpha=0.01)", "plus", 0, 5, 0.01),
+        ("PCMCI+ with pc_alpha=None (auto, tau_min=0, tau_max=3)", "plus", 0, 3, None),
+        ("PCMCI+ without contemp phase (tau_min=1, tau_max=3)", "plus", 1, 3, 0.01),
+        ("Classic PCMCI run_pcmci (tau_min=1, tau_max=3)", "classic", 1, 3, 0.01),
+    ]
+    ablation_rows: List[Dict[str, Any]] = []
+    for cfg_label, mode, tmin, tmax, pcalpha in configs:
+        hits, vals, pvals, f1s = [], [], [], []
+        for sd in seeds:
+            sim_s = simulate(get_preset_switches("4", seed=sd))
+            vs = list(sim_s.data_obs.columns)
+            df_s = pp.DataFrame(sim_s.data_obs.to_numpy(dtype=float), var_names=vs)
+            pcmci = PCMCI(dataframe=df_s, cond_ind_test=ParCorr(significance="analytic"), verbosity=0)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                if mode == "plus":
+                    res = pcmci.run_pcmciplus(tau_min=tmin, tau_max=tmax, pc_alpha=pcalpha)
+                    adj, undec, _ = _parse_tigramite_graph(res["graph"], vs)
+                else:
+                    res = pcmci.run_pcmci(tau_min=tmin, tau_max=tmax, pc_alpha=pcalpha)
+                    p_mat = np.asarray(res["p_matrix"], dtype=float)
+                    adj = np.zeros((len(vs), len(vs)), dtype=int)
+                    for i in range(len(vs)):
+                        for j in range(len(vs)):
+                            if i != j and np.any(p_mat[i, j, 1:] < 0.01):
+                                adj[i, j] = 1
+                    undec = np.zeros_like(adj)
+            sc = score_graph(adj, sim_s.truth, undec)
+            v_idx, T_idx = vs.index("v"), vs.index("T")
+            hits.append(float(adj[v_idx, T_idx]))
+            vals.append(float(res["val_matrix"][v_idx, T_idx, 1]))
+            pvals.append(float(res["p_matrix"][v_idx, T_idx, 1]))
+            f1s.append(float(sc.f1_strict))
+        ablation_rows.append(
+            {
+                "config": cfg_label,
+                "v_to_T_rate": float(np.mean(hits)),
+                "val_mean": float(np.mean(vals)),
+                "pval_median": float(np.median(pvals)),
+                "f1_strict_mean": float(np.mean(f1s)),
+            }
+        )
+
+    return {
+        "seed43_conditioning_tests": seed43_tests,
+        "ablation_20seeds": ablation_rows,
+    }
+
+
 def run_benchmark(seeds: List[int]) -> None:
     t_start = time.perf_counter()
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -183,14 +261,14 @@ def run_benchmark(seeds: List[int]) -> None:
     f4_8 = verify_f4_cancellation(get_preset_switches("8"))
 
     # Open vs Closed variance comparison (Step 4)
-    var_open_T, var_open_c, var_cl_T, var_cl_c = [], [], [], []
+    var_open_T, var_open_u, var_cl_T, var_cl_u = [], [], [], []
     for sd in seeds:
         df_o = simulate(get_preset_switches("2", seed=sd)).data_full
         df_c = simulate(get_preset_switches("4", seed=sd)).data_full
         var_open_T.append(float(df_o["T"].var()))
-        var_open_c.append(float(df_o["c"].var()))
+        var_open_u.append(float(df_o["u"].var()))
         var_cl_T.append(float(df_c["T"].var()))
-        var_cl_c.append(float(df_c["c"].var()))
+        var_cl_u.append(float(df_c["u"].var()))
 
     # 2. Main causal discovery benchmark across steps & seeds
     print("[2/5] Running causal discovery methods across steps and seeds...", flush=True)
@@ -493,6 +571,8 @@ def run_benchmark(seeds: List[int]) -> None:
         "T_ref_detection_counts_out_of_n": step5_tref_counts,
     }
 
+    step4_pcmci_inv = _run_step4_pcmci_investigation(seeds)
+
     metadata = {
         "generated_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "seeds": seeds,
@@ -502,7 +582,7 @@ def run_benchmark(seeds: List[int]) -> None:
             "Ki": DEFAULT_PARAMS["Ki"],
             "g": DEFAULT_PARAMS["g"],
             "sigma": DEFAULT_PARAMS["sigma"],
-            "sigma_c": DEFAULT_PARAMS["sigma_c"],
+            "sigma_u": DEFAULT_PARAMS["sigma_u"],
             "N": DEFAULT_PARAMS["N"],
             "f2_scaled_gains": F2_SCALED_INPUT_GAINS,
         },
@@ -511,14 +591,15 @@ def run_benchmark(seeds: List[int]) -> None:
         "step4_variance": {
             "open_var_T": mean_ci95(var_open_T),
             "closed_var_T": mean_ci95(var_cl_T),
-            "open_var_c": mean_ci95(var_open_c),
-            "closed_var_c": mean_ci95(var_cl_c),
+            "open_var_u": mean_ci95(var_open_u),
+            "closed_var_u": mean_ci95(var_cl_u),
         },
         "step4b_analysis": step4b_summary,
         "step4e_nonlin": step4e_summary,
         "step5_extra": step5_extra,
         "step6": step6_summary,
         "step7": step7_summary,
+        "step4_pcmci_investigation": step4_pcmci_inv,
     }
     with open(RESULTS_DIR / "metadata.json", "w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2)

@@ -72,7 +72,7 @@ def _add_edge(
 def true_graph(switches: SimSwitches) -> TrueGraphResult:
     """Compute direct, lagged, and ancestral causal graphs from switches."""
     # 1. Active variables in canonical order
-    active_set: Set[str] = {"u", "v", "c", "w", "T", "y"}
+    active_set: Set[str] = {"v_ref", "v", "u", "w", "T", "y"}
     if switches.F3_common_driver:
         active_set.add("s")
     if switches.F7_second_sensor:
@@ -92,8 +92,8 @@ def true_graph(switches: SimSwitches) -> TrueGraphResult:
         hidden_set.add("v")
     if switches.hide_w:
         hidden_set.add("w")
-    if switches.hide_c:
-        hidden_set.add("c")
+    if switches.hide_u:
+        hidden_set.add("u")
     if switches.hide_T:
         hidden_set.add("T")
     if switches.F3_common_driver and switches.hide_s:
@@ -107,8 +107,8 @@ def true_graph(switches: SimSwitches) -> TrueGraphResult:
     notes: List[str] = []
 
     if switches.static:
-        _add_edge(lagged_sets, "u", "v", 0)
-        _add_edge(lagged_sets, "c", "w", 0)
+        _add_edge(lagged_sets, "v_ref", "v", 0)
+        _add_edge(lagged_sets, "u", "w", 0)
         _add_edge(lagged_sets, "v", "T", 0)
         _add_edge(lagged_sets, "w", "T", 0)
         _add_edge(lagged_sets, "T", "y", 0)
@@ -117,10 +117,10 @@ def true_graph(switches: SimSwitches) -> TrueGraphResult:
             _add_edge(lagged_sets, "h", "v", 0)
             _add_edge(lagged_sets, "h", "w", 0)
         if switches.F3_common_driver:
+            _add_edge(lagged_sets, "s", "v_ref", 0)
             _add_edge(lagged_sets, "s", "u", 0)
-            _add_edge(lagged_sets, "s", "c", 0)
         if switches.F5_weak_link:
-            _add_edge(lagged_sets, "u", "w", 0)
+            _add_edge(lagged_sets, "v_ref", "w", 0)
         if switches.F7_second_sensor:
             _add_edge(lagged_sets, "T", "y2", 0)
         if switches.F8_alarm_logic:
@@ -131,8 +131,8 @@ def true_graph(switches: SimSwitches) -> TrueGraphResult:
         d = int(switches.delay_d) if switches.F1_transport_delay else 1
 
         # Core plant arrows
-        _add_edge(lagged_sets, "u", "v", 1)
-        _add_edge(lagged_sets, "c", "w", 1)
+        _add_edge(lagged_sets, "v_ref", "v", 1)
+        _add_edge(lagged_sets, "u", "w", 1)
         _add_edge(lagged_sets, "v", "T", d)
         _add_edge(lagged_sets, "w", "T", d)
         _add_edge(lagged_sets, "T", "y", 0)
@@ -148,22 +148,22 @@ def true_graph(switches: SimSwitches) -> TrueGraphResult:
             _add_edge(lagged_sets, "h", "w", 1)
 
         if switches.controller_closed:
-            _add_edge(lagged_sets, "c", "c", 1)
-            _add_edge(lagged_sets, "y", "c", 0)
-            _add_edge(lagged_sets, "y", "c", 1)
+            _add_edge(lagged_sets, "u", "u", 1)
+            _add_edge(lagged_sets, "y", "u", 0)
+            _add_edge(lagged_sets, "y", "u", 1)
 
         if switches.F3_common_driver:
+            _add_edge(lagged_sets, "s", "v_ref", 0)
             _add_edge(lagged_sets, "s", "u", 0)
-            _add_edge(lagged_sets, "s", "c", 0)
 
         if switches.F4_cancelling_ff and switches.controller_closed:
-            _add_edge(lagged_sets, "v", "c", 1)
+            _add_edge(lagged_sets, "v", "u", 1)
             notes.append(
                 "F4 cancels the total effect of v on T; multivariate time-series methods can still see the direct lag-1 arrow."
             )
 
         if switches.F5_weak_link:
-            _add_edge(lagged_sets, "u", "w", 1)
+            _add_edge(lagged_sets, "v_ref", "w", 1)
 
         if switches.F6_near_det_sensor:
             notes.append(
@@ -177,7 +177,7 @@ def true_graph(switches: SimSwitches) -> TrueGraphResult:
         if switches.F8_alarm_logic:
             _add_edge(lagged_sets, "y", "a", 0)
             if switches.controller_closed:
-                _add_edge(lagged_sets, "a", "c", 0)
+                _add_edge(lagged_sets, "a", "u", 0)
 
         if switches.F9_mult_nonlin and switches.disturbance_on:
             _add_edge(lagged_sets, "h", "T", 1)
@@ -251,7 +251,7 @@ def explain_cell(
             return "F4 cancels the total effect of v on T; low-order/marginal screening can prune v -> T even though the direct lag-1 arrow exists."
         if switches.F1_transport_delay and lags and max(lags) > 3:
             return f"Missed: true transport delay d={max(lags)} exceeds small max-lag settings."
-        if src == "u" and dst == "w" and switches.F5_weak_link:
+        if src == "v_ref" and dst == "w" and switches.F5_weak_link:
             return "Missed weak frame-coupling arrow (gain 0.05)."
         if switches.sampling_factor > 1:
             return f"Missed: subsampling (k={switches.sampling_factor}) turns lag-1 physics into same-time links."
@@ -264,7 +264,7 @@ def explain_cell(
         if path and any(n in truth.hidden_vars for n in path[1:-1]):
             hid = [n for n in path[1:-1] if n in truth.hidden_vars]
             return f"Shortcut chain via hidden {','.join(hid)} ({via})."
-        if switches.controller_closed and set(path or []) & {"c", "y"}:
+        if switches.controller_closed and set(path or []) & {"u", "y"}:
             return f"Indirect chain through feedback loop ({via})."
         return f"Real indirect chain ({via})."
 
@@ -278,7 +278,7 @@ def explain_cell(
     if status == "wrong":
         if switches.disturbance_on and switches.hide_h and {src, dst} == {"v", "w"}:
             return "False shortcut caused by hidden common cause h pushing both v and w."
-        if switches.F3_common_driver and switches.hide_s and {src, dst} == {"u", "c"}:
+        if switches.F3_common_driver and switches.hide_s and {src, dst} == {"v_ref", "u"}:
             return "False link caused by hidden common speed reference s."
         if switches.controller_closed:
             return "Spurious arrow induced by closed-loop feedback coupling."

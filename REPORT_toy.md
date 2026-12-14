@@ -1,6 +1,6 @@
 # Toy Causal Test Bed — Benchmark & Theory Report
 
-Generated programmatically on **2026-12-11 17:43:23** over **20 seeds (42–61)** (total runtime 1235.8 s). Every number below is computed directly from code outputs in `results/`.
+Generated programmatically on **2026-12-14 14:35:45** over **20 seeds (42–61)** (total runtime 1534.0 s). Every number below is computed directly from code outputs in `results/`.
 
 Statement labels: `[Result]` (direct empirical measurement), `[Interpretation]` (theoretical explanation), `[Hypothesis]` (expected mechanism), `EXPLORATORY` (optional extension).
 
@@ -8,9 +8,9 @@ Statement labels: `[Result]` (direct empirical measurement), `[Interpretation]` 
 
 ### STOP Gate A — Closed-Loop Stability, Option 3 F2 Scaling & Actuator Noise
 
-`[Result]` With original gains (`Kp = 0.40, Ki = 0.10`) and unscaled F2, presets `4d` and `8` were unstable (`max |λ| = 1.18854`, 10,000-step simulation overflowed). Following Option 3, F2 scales every input gain by `(1 - a_new) / (1 - a_old)` (`scale_v = scale_w = 1/6 = 0.1667`, `scale_T = 0.15`) so open-loop DC gain matches Step 2 exactly. Closed-loop controller output includes realistic actuator noise `e_c` with **`sigma_c = 0.02`**.
+`[Result]` With original gains (`Kp = 0.40, Ki = 0.10`) and unscaled F2, presets `4d` and `8` were unstable (`max |λ| = 1.18854`, 10,000-step simulation overflowed). Following Option 3, F2 scales every input gain by `(1 - a_new) / (1 - a_old)` (`scale_v = scale_w = 1/6 = 0.1667`, `scale_T = 0.15`) so open-loop DC gain matches Step 2 exactly. Closed-loop controller output includes realistic actuator noise `e_u` with **`sigma_u = 0.02`**.
 
-- Scaled F2 input gains: `b_uv = 0.0833`, `b_cw = 0.0833`, `b_T = 0.0900`, `g_v = g_w = 0.0833`, `f5_weak_gain = 0.00833`.
+- Scaled F2 input gains: `b_vref_v = 0.0833`, `b_uw = 0.0833`, `b_T = 0.0900`, `g_v = g_w = 0.0833`, `f5_weak_gain = 0.00833`.
 - Unified PI gains for all closed-loop presets (`4..8`): **`Kp = 0.40`, `Ki = 0.015`**. Note: with `F2` (`a_T = 0.97, a_w = 0.95`) and `F1` (`d = 4`), the global mathematical infimum of `max |λ|` over all PI gains is `0.9740` (so `max |λ| ≤ 0.95` is mathematically unreachable when open-loop `a_T = 0.97`). `Kp = 0.40, Ki = 0.015` achieves `max |λ| = 0.9739` (`4–7`) and `0.9849` (`4d, 8`), 10,000-step `max |x| ≤ 1.65×` Step 4, and **76–85 %** `std(T)` reduction vs open loop.
 
 | Preset | Closed loop | `max |λ|` | 10,000-step `max |x|` | Stable? |
@@ -41,7 +41,7 @@ Statement labels: `[Result]` (direct empirical measurement), `[Interpretation]` 
 
 ### STOP Gate B — Method Execution & Runtime Budget
 
-`[Result]` All scheduled methods completed with 0 failures across all 20 seeds. With actuator noise `e_c` (`sigma_c = 0.02`), `Granger` (`statsmodels.VAR`) and `VAR-LiNGAM` (`lingam.VARLiNGAM`) run natively with **no OLS fallback or jitter workarounds**.
+`[Result]` All scheduled methods completed with 0 failures across all 20 seeds. With actuator noise `e_u` (`sigma_u = 0.02`), `Granger` (`statsmodels.VAR`) and `VAR-LiNGAM` (`lingam.VARLiNGAM`) run natively with **no OLS fallback or jitter workarounds**.
 - `[Result]` **Nonlinear `PCMCI+ (CMIknn)` runtime (STOP gate B):** At default settings (`N = 5000, tau_max = 3`), k-NN shuffle testing exceeds the 5-minute per-run STOP gate B limit (even `N = 1000, tau_max = 2, sig_samples = 100` exceeded 180 s for one run). Therefore `PCMCI+ (CMIknn)` is configured in `config.py` with `max_samples = 400, tau_max = 1, sig_samples = 30, pc_alpha = 0.05` (~20–30 s/seed) and run across all 20 seeds on Step `4e-nonlin`.
 
 ## 2. Master Summary Table (Method × Step, F1 Strict — 20-Seed Mean)
@@ -69,7 +69,7 @@ Statement labels: `[Result]` (direct empirical measurement), `[Interpretation]` 
 
 ## 3. Step `4b` vs `4b-hidden` — Direct vs Total Effect Cancellation Diagnostics
 
-`[Result]` Across 20 seeds, feedforward cancels the **pairwise / total** effect of `v` on `T`, whereas conditioning on `(w, c)` (or exploiting the 2-step lag separation in VAR) still exposes the **direct** lag-1 mechanism `v → T`:
+`[Result]` Across 20 seeds, feedforward cancels the **pairwise / total** effect of `v` on `T`, whereas conditioning on `(w, u)` (or exploiting the 2-step lag separation in VAR) still exposes the **direct** lag-1 mechanism `v → T`:
 
 | Step | Pairwise `corr(v[t-1], T[t])` | Granger `v→T` rate | Granger `B1[v→T]` | Granger Wald `F` | VAR-LiNGAM `v→T` rate | VAR-LiNGAM `B1` | PCMCI+ `v→T` rate | PCMCI+ lag-1 ParCorr |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -104,49 +104,49 @@ Statement labels: `[Result]` (direct empirical measurement), `[Interpretation]` 
 
 ### Step `1` — Static chain and collider
 
-- **True direct graph (5 arrows):** `T→y` (lag [0]), `c→w` (lag [0]), `u→v` (lag [0]), `v→T` (lag [0]), `w→T` (lag [0])
-- **Observed variables:** `u, v, c, w, T, y` · **Hidden variables:** none
+- **True direct graph (5 arrows):** `T→y` (lag [0]), `u→w` (lag [0]), `v→T` (lag [0]), `v_ref→v` (lag [0]), `w→T` (lag [0])
+- **Observed variables:** `v_ref, v, u, w, T, y` · **Hidden variables:** none
 
 | Method | F / W / C / M / U | F1 strict (95% CI) | F1 lenient (95% CI) | SHD | Runtime (s) |
 |---|---:|---:|---:|---:|---:|
 | PC [i.i.d.] | 3.0 / 0.0 / 0.0 / 2.0 / 4.0 | 0.750 ± 0.000 | 0.750 ± 0.000 | 2.00 | 0.00 |
-| FCI [i.i.d.] | 1.0 / 0.0 / 0.0 / 4.0 / 8.0 | 0.333 ± 0.000 | 0.333 ± 0.000 | 4.00 | 0.01 |
+| FCI [i.i.d.] | 1.0 / 0.0 / 0.0 / 4.0 / 8.0 | 0.333 ± 0.000 | 0.333 ± 0.000 | 4.00 | 0.00 |
 | GES [i.i.d.] | 3.0 / 0.0 / 0.0 / 2.0 / 4.0 | 0.750 ± 0.000 | 0.750 ± 0.000 | 2.00 | 0.01 |
 | DirectLiNGAM (Gaussian) [i.i.d.] | 2.5 / 4.8 / 0.7 / 2.5 / 0.0 | 0.385 ± 0.070 | 0.411 ± 0.080 | 5.55 | 0.05 |
 | DirectLiNGAM (Laplace) [i.i.d.] | 5.0 / 0.0 / 0.0 / 0.0 / 0.0 | 1.000 ± 0.000 | 1.000 ± 0.000 | 0.00 | 0.05 |
 | Baseline: all | 5.0 / 19.0 / 6.0 / 0.0 / 0.0 | 0.286 ± 0.000 | 0.345 ± 0.000 | 25.00 | 0.00 |
 | Baseline: empty | 0.0 / 0.0 / 0.0 / 5.0 / 0.0 | 0.000 ± 0.000 | 0.000 ± 0.000 | 5.00 | 0.00 |
 
-- `[Interpretation]` PC `[i.i.d.]` (F1 strict 0.750) and GES `[i.i.d.]` recover the exact Markov equivalence class: they orient the collider `v → T ← w` and propagate `T → y`, while leaving `u — v` and `c — w` undirected.
+- `[Interpretation]` PC `[i.i.d.]` (F1 strict 0.750) and GES `[i.i.d.]` recover the exact Markov equivalence class: they orient the collider `v → T ← w` and propagate `T → y`, while leaving `v_ref — v` and `u — w` undirected.
 - `[Interpretation]` DirectLiNGAM `[i.i.d.]` fails under Gaussian noise (F1 strict 0.385) because Gaussian linear models are directionally unidentifiable, but reaches F1 strict 1.000 under Laplace non-Gaussian noise.
 - `[Interpretation]` FCI `[i.i.d.]` leaves uncertain PAG circle marks because it does not assume causal sufficiency.
 
 ### Step `2` — Add time
 
-- **True direct graph (5 arrows):** `T→y` (lag [0]), `c→w` (lag [1]), `u→v` (lag [1]), `v→T` (lag [1]), `w→T` (lag [1])
-- **Observed variables:** `u, v, c, w, T, y` · **Hidden variables:** none
+- **True direct graph (5 arrows):** `T→y` (lag [0]), `u→w` (lag [1]), `v→T` (lag [1]), `v_ref→v` (lag [1]), `w→T` (lag [1])
+- **Observed variables:** `v_ref, v, u, w, T, y` · **Hidden variables:** none
 
 | Method | F / W / C / M / U | F1 strict (95% CI) | F1 lenient (95% CI) | SHD | Runtime (s) |
 |---|---:|---:|---:|---:|---:|
 | Granger [time series] | 5.0 / 2.0 / 2.0 / 0.0 / 0.0 | 0.716 ± 0.015 | 0.836 ± 0.020 | 4.00 | 0.05 |
 | VAR-LiNGAM [time series] | 5.0 / 0.8 / 0.8 / 0.0 / 0.0 | 0.881 ± 0.060 | 0.932 ± 0.034 | 1.60 | 0.06 |
-| PCMCI+ [time series] | 5.0 / 0.1 / 0.0 / 0.0 / 0.2 | 0.995 ± 0.010 | 0.995 ± 0.010 | 0.05 | 0.51 |
+| PCMCI+ [time series] | 5.0 / 0.1 / 0.0 / 0.0 / 0.2 | 0.995 ± 0.010 | 0.995 ± 0.010 | 0.05 | 0.47 |
 | Baseline: all | 5.0 / 19.0 / 6.0 / 0.0 / 0.0 | 0.286 ± 0.000 | 0.345 ± 0.000 | 25.00 | 0.00 |
 | Baseline: empty | 0.0 / 0.0 / 0.0 / 5.0 / 0.0 | 0.000 ± 0.000 | 0.000 ± 0.000 | 5.00 | 0.00 |
 
-- `[Interpretation]` Discrete time breaks Markov equivalence: PCMCI+ `[time series]` reaches F1 strict 0.995 by testing both lagged (`u→v`, `c→w`, `v→T`, `w→T`) and contemporaneous (`T→y`) links.
+- `[Interpretation]` Discrete time breaks Markov equivalence: PCMCI+ `[time series]` reaches F1 strict 0.995 by testing both lagged (`v_ref→v`, `u→w`, `v→T`, `w→T`) and contemporaneous (`T→y`) links.
 - `[Interpretation]` Multivariate Granger `[time series]` (F1 strict 0.716) recovers lag-1 edges cleanly via VAR(p) but relies only on lags >= 1, leaking the instantaneous `T → y` sensor relationship into lagged correlations.
 
 ### Step `2b` — Slow logger
 
-- **True direct graph (5 arrows):** `T→y` (lag [0]), `c→w` (lag [1]), `u→v` (lag [1]), `v→T` (lag [1]), `w→T` (lag [1])
-- **Observed variables:** `u, v, c, w, T, y` · **Hidden variables:** none
+- **True direct graph (5 arrows):** `T→y` (lag [0]), `u→w` (lag [1]), `v→T` (lag [1]), `v_ref→v` (lag [1]), `w→T` (lag [1])
+- **Observed variables:** `v_ref, v, u, w, T, y` · **Hidden variables:** none
 
 | Method | F / W / C / M / U | F1 strict (95% CI) | F1 lenient (95% CI) | SHD | Runtime (s) |
 |---|---:|---:|---:|---:|---:|
 | Granger [time series] | 5.0 / 1.2 / 6.0 / 0.0 / 0.0 | 0.587 ± 0.025 | 0.911 ± 0.056 | 7.20 | 0.05 |
 | VAR-LiNGAM [time series] | 5.0 / 3.1 / 2.2 / 0.0 / 0.0 | 0.666 ± 0.043 | 0.778 ± 0.052 | 5.30 | 0.06 |
-| PCMCI+ [time series] | 5.0 / 0.0 / 2.0 / 0.0 / 0.5 | 0.833 ± 0.000 | 1.000 ± 0.000 | 2.00 | 0.92 |
+| PCMCI+ [time series] | 5.0 / 0.0 / 2.0 / 0.0 / 0.5 | 0.833 ± 0.000 | 1.000 ± 0.000 | 2.00 | 0.93 |
 | Baseline: all | 5.0 / 19.0 / 6.0 / 0.0 / 0.0 | 0.286 ± 0.000 | 0.345 ± 0.000 | 25.00 | 0.00 |
 | Baseline: empty | 0.0 / 0.0 / 0.0 / 5.0 / 0.0 | 0.000 ± 0.000 | 0.000 ± 0.000 | 5.00 | 0.00 |
 
@@ -155,31 +155,31 @@ Statement labels: `[Result]` (direct empirical measurement), `[Interpretation]` 
 
 ### Step `3a` — Hidden mediator
 
-- **True direct graph (5 arrows):** `T→y` (lag [0]), `c→w` (lag [1]), `u→v` (lag [1]), `v→T` (lag [1]), `w→T` (lag [1])
-- **Observed variables:** `u, c, w, T, y` · **Hidden variables:** `v`
+- **True direct graph (5 arrows):** `T→y` (lag [0]), `u→w` (lag [1]), `v→T` (lag [1]), `v_ref→v` (lag [1]), `w→T` (lag [1])
+- **Observed variables:** `v_ref, u, w, T, y` · **Hidden variables:** `v`
 
 | Method | F / W / C / M / U | F1 strict (95% CI) | F1 lenient (95% CI) | SHD | Runtime (s) |
 |---|---:|---:|---:|---:|---:|
-| Granger [time series] | 3.0 / 0.1 / 3.0 / 0.0 / 0.0 | 0.661 ± 0.013 | 0.988 ± 0.026 | 3.10 | 0.05 |
+| Granger [time series] | 3.0 / 0.1 / 3.0 / 0.0 / 0.0 | 0.661 ± 0.013 | 0.988 ± 0.026 | 3.10 | 0.04 |
 | VAR-LiNGAM [time series] | 3.0 / 1.2 / 2.2 / 0.0 / 0.0 | 0.658 ± 0.060 | 0.847 ± 0.050 | 3.45 | 0.04 |
-| PCMCI+ [time series] | 2.9 / 0.1 / 1.6 / 0.1 / 0.3 | 0.771 ± 0.045 | 0.966 ± 0.041 | 1.70 | 0.48 |
+| PCMCI+ [time series] | 2.9 / 0.1 / 1.6 / 0.1 / 0.3 | 0.771 ± 0.045 | 0.966 ± 0.041 | 1.70 | 0.43 |
 | Baseline: all | 3.0 / 12.0 / 5.0 / 0.0 / 0.0 | 0.261 ± 0.000 | 0.333 ± 0.000 | 17.00 | 0.00 |
 | Baseline: empty | 0.0 / 0.0 / 0.0 / 3.0 / 0.0 | 0.000 ± 0.000 | 0.000 ± 0.000 | 3.00 | 0.00 |
 
-- `[Interpretation]` Hiding mediator `v` creates an observable pathway `u → T`: methods draw the shortcut `u → T`, splitting strict F1 (Granger 0.661, PCMCI+ 0.771) from lenient F1 (Granger 0.988, PCMCI+ 0.966).
-- `[Interpretation]` Because `u → T` is a real indirect causal chain through hidden `v`, lenient scoring treats it as non-spurious.
+- `[Interpretation]` Hiding mediator `v` creates an observable pathway `v_ref → T`: methods draw the shortcut `v_ref → T`, splitting strict F1 (Granger 0.661, PCMCI+ 0.771) from lenient F1 (Granger 0.988, PCMCI+ 0.966).
+- `[Interpretation]` Because `v_ref → T` is a real indirect causal chain through hidden `v`, lenient scoring treats it as non-spurious.
 
 ### Step `3b` — Hidden common cause
 
-- **True direct graph (7 arrows):** `T→y` (lag [0]), `c→w` (lag [1]), `h→v` (lag [1]), `h→w` (lag [1]), `u→v` (lag [1]), `v→T` (lag [1]), `w→T` (lag [1])
-- **Observed variables:** `u, v, c, w, T, y` · **Hidden variables:** `h`
+- **True direct graph (7 arrows):** `T→y` (lag [0]), `h→v` (lag [1]), `h→w` (lag [1]), `u→w` (lag [1]), `v→T` (lag [1]), `v_ref→v` (lag [1]), `w→T` (lag [1])
+- **Observed variables:** `v_ref, v, u, w, T, y` · **Hidden variables:** `h`
 
 | Method | F / W / C / M / U | F1 strict (95% CI) | F1 lenient (95% CI) | SHD | Runtime (s) |
 |---|---:|---:|---:|---:|---:|
 | Granger [time series] | 5.0 / 4.1 / 2.0 / 0.0 / 0.0 | 0.621 ± 0.005 | 0.710 ± 0.007 | 6.10 | 0.05 |
 | VAR-LiNGAM [time series] | 5.0 / 5.1 / 0.7 / 0.0 / 0.0 | 0.640 ± 0.031 | 0.665 ± 0.021 | 5.80 | 0.06 |
-| PCMCI+ [time series] | 4.9 / 0.1 / 0.3 / 0.1 / 2.1 | 0.961 ± 0.052 | 0.983 ± 0.035 | 0.45 | 0.67 |
-| LPCMCI [time series] | 3.1 / 0.5 / 0.3 / 1.9 / 2.4 | 0.705 ± 0.062 | 0.727 ± 0.064 | 2.60 | 2.91 |
+| PCMCI+ [time series] | 4.9 / 0.1 / 0.3 / 0.1 / 2.1 | 0.961 ± 0.052 | 0.983 ± 0.035 | 0.45 | 0.62 |
+| LPCMCI [time series] | 3.1 / 0.5 / 0.3 / 1.9 / 2.4 | 0.705 ± 0.062 | 0.727 ± 0.064 | 2.60 | 2.75 |
 | FCI [i.i.d.] | 1.0 / 0.0 / 0.0 / 4.0 / 10.0 | 0.333 ± 0.000 | 0.333 ± 0.000 | 4.00 | 0.01 |
 | Baseline: all | 5.0 / 19.0 / 6.0 / 0.0 / 0.0 | 0.286 ± 0.000 | 0.345 ± 0.000 | 25.00 | 0.00 |
 | Baseline: empty | 0.0 / 0.0 / 0.0 / 5.0 / 0.0 | 0.000 ± 0.000 | 0.000 ± 0.000 | 5.00 | 0.00 |
@@ -189,15 +189,15 @@ Statement labels: `[Result]` (direct empirical measurement), `[Interpretation]` 
 
 ### Step `3b-strong` — Hidden common cause (strong/fast h)
 
-- **True direct graph (7 arrows):** `T→y` (lag [0]), `c→w` (lag [1]), `h→v` (lag [1]), `h→w` (lag [1]), `u→v` (lag [1]), `v→T` (lag [1]), `w→T` (lag [1])
-- **Observed variables:** `u, v, c, w, T, y` · **Hidden variables:** `h`
+- **True direct graph (7 arrows):** `T→y` (lag [0]), `h→v` (lag [1]), `h→w` (lag [1]), `u→w` (lag [1]), `v→T` (lag [1]), `v_ref→v` (lag [1]), `w→T` (lag [1])
+- **Observed variables:** `v_ref, v, u, w, T, y` · **Hidden variables:** `h`
 
 | Method | F / W / C / M / U | F1 strict (95% CI) | F1 lenient (95% CI) | SHD | Runtime (s) |
 |---|---:|---:|---:|---:|---:|
 | Granger [time series] | 5.0 / 4.2 / 2.0 / 0.0 / 0.0 | 0.619 ± 0.006 | 0.707 ± 0.008 | 6.15 | 0.05 |
 | VAR-LiNGAM [time series] | 5.0 / 5.4 / 0.7 / 0.0 / 0.0 | 0.630 ± 0.035 | 0.654 ± 0.026 | 6.10 | 0.06 |
-| PCMCI+ [time series] | 5.0 / 0.2 / 0.1 / 0.0 / 2.0 | 0.975 ± 0.027 | 0.982 ± 0.017 | 0.30 | 0.67 |
-| LPCMCI [time series] | 3.0 / 0.3 / 0.1 / 1.9 / 2.2 | 0.717 ± 0.031 | 0.728 ± 0.026 | 2.45 | 5.07 |
+| PCMCI+ [time series] | 5.0 / 0.2 / 0.1 / 0.0 / 2.0 | 0.975 ± 0.027 | 0.982 ± 0.017 | 0.30 | 0.62 |
+| LPCMCI [time series] | 3.0 / 0.3 / 0.1 / 1.9 / 2.2 | 0.717 ± 0.031 | 0.728 ± 0.026 | 2.45 | 4.77 |
 | FCI [i.i.d.] | 1.0 / 0.0 / 0.0 / 4.0 / 10.0 | 0.333 ± 0.000 | 0.333 ± 0.000 | 4.00 | 0.01 |
 | Baseline: all | 5.0 / 19.0 / 6.0 / 0.0 / 0.0 | 0.286 ± 0.000 | 0.345 ± 0.000 | 25.00 | 0.00 |
 | Baseline: empty | 0.0 / 0.0 / 0.0 / 5.0 / 0.0 | 0.000 ± 0.000 | 0.000 ± 0.000 | 5.00 | 0.00 |
@@ -207,82 +207,82 @@ Statement labels: `[Result]` (direct empirical measurement), `[Interpretation]` 
 
 ### Step `4` — Close the controller loop
 
-- **True direct graph (6 arrows):** `T→y` (lag [0]), `c→w` (lag [1]), `u→v` (lag [1]), `v→T` (lag [1]), `w→T` (lag [1]), `y→c` (lag [0, 1])
-- **Observed variables:** `u, v, c, w, T, y` · **Hidden variables:** none
+- **True direct graph (6 arrows):** `T→y` (lag [0]), `u→w` (lag [1]), `v→T` (lag [1]), `v_ref→v` (lag [1]), `w→T` (lag [1]), `y→u` (lag [0, 1])
+- **Observed variables:** `v_ref, v, u, w, T, y` · **Hidden variables:** none
 
 | Method | F / W / C / M / U | F1 strict (95% CI) | F1 lenient (95% CI) | SHD | Runtime (s) |
 |---|---:|---:|---:|---:|---:|
 | Granger [time series] | 6.0 / 0.0 / 5.0 / 0.0 / 0.0 | 0.706 ± 0.000 | 1.000 ± 0.000 | 5.00 | 0.06 |
 | VAR-LiNGAM [time series] | 6.0 / 1.6 / 4.3 / 0.0 / 0.0 | 0.681 ± 0.038 | 0.891 ± 0.033 | 5.85 | 0.06 |
-| PCMCI+ [time series] | 5.0 / 0.0 / 1.4 / 0.9 / 0.2 | 0.813 ± 0.026 | 0.913 ± 0.018 | 2.35 | 0.70 |
-| LPCMCI [time series] | 5.5 / 0.0 / 0.8 / 0.6 / 1.1 | 0.894 ± 0.051 | 0.947 ± 0.035 | 1.30 | 3.40 |
+| PCMCI+ [time series] | 5.0 / 0.0 / 1.4 / 0.9 / 0.2 | 0.813 ± 0.026 | 0.913 ± 0.018 | 2.35 | 0.73 |
+| LPCMCI [time series] | 5.5 / 0.0 / 0.8 / 0.6 / 1.1 | 0.894 ± 0.051 | 0.947 ± 0.035 | 1.30 | 3.46 |
 | Baseline: all | 6.0 / 9.0 / 15.0 / 0.0 / 0.0 | 0.333 ± 0.000 | 0.571 ± 0.000 | 24.00 | 0.00 |
 | Baseline: empty | 0.0 / 0.0 / 0.0 / 6.0 / 0.0 | 0.000 ± 0.000 | 0.000 ± 0.000 | 6.00 | 0.00 |
 
-- `[Interpretation]` Closing the PI loop creates the cycle `T → y → c → w → T`: all loop nodes become mutually reachable, so Granger and VAR-LiNGAM draw indirect chain arrows around the loop (high lenient F1, lower strict F1). Adding small actuator noise `e_c` (`sigma_c = 0.02`) makes the VAR residual covariance full-rank so statsmodels VAR and VAR-LiNGAM run natively.
-- `[Interpretation]` Controller hiding: closing the loop cuts Var(T) from 45.261 to 1.109 (84.3% std reduction), transferring disturbance energy into `c` (Var(c) = 0.789).
+- `[Interpretation]` Closing the PI loop creates the cycle `T → y → u → w → T`: all loop nodes become mutually reachable, so Granger and VAR-LiNGAM draw indirect chain arrows around the loop (high lenient F1, lower strict F1). Adding small actuator noise `e_u` (`sigma_u = 0.02`) makes the VAR residual covariance full-rank so statsmodels VAR and VAR-LiNGAM run natively.
+- `[Interpretation]` Controller hiding: closing the loop cuts Var(T) from 45.261 to 1.109 (84.3% std reduction), transferring disturbance energy into `u` (Var(u) = 0.789).
 
 ### Step `4b` — Feedforward cancels (F4)
 
-- **True direct graph (7 arrows):** `T→y` (lag [0]), `c→w` (lag [1]), `u→v` (lag [1]), `v→T` (lag [1]), `v→c` (lag [1]), `w→T` (lag [1]), `y→c` (lag [0, 1])
-- **Observed variables:** `u, v, c, w, T, y` · **Hidden variables:** none
+- **True direct graph (7 arrows):** `T→y` (lag [0]), `u→w` (lag [1]), `v→T` (lag [1]), `v→u` (lag [1]), `v_ref→v` (lag [1]), `w→T` (lag [1]), `y→u` (lag [0, 1])
+- **Observed variables:** `v_ref, v, u, w, T, y` · **Hidden variables:** none
 - **Note:** F4 cancels the total effect of v on T; multivariate time-series methods can still see the direct lag-1 arrow.
 
 | Method | F / W / C / M / U | F1 strict (95% CI) | F1 lenient (95% CI) | SHD | Runtime (s) |
 |---|---:|---:|---:|---:|---:|
-| Granger [time series] | 7.0 / 0.1 / 4.0 / 0.0 / 0.0 | 0.772 ± 0.007 | 0.990 ± 0.011 | 4.15 | 0.06 |
-| VAR-LiNGAM [time series] | 7.0 / 1.6 / 4.3 / 0.0 / 0.0 | 0.707 ± 0.028 | 0.897 ± 0.024 | 5.95 | 0.06 |
-| PCMCI+ [time series] | 6.2 / 0.0 / 1.9 / 0.8 / 0.1 | 0.830 ± 0.040 | 0.942 ± 0.021 | 2.60 | 0.65 |
+| Granger [time series] | 7.0 / 0.1 / 4.0 / 0.0 / 0.0 | 0.772 ± 0.007 | 0.990 ± 0.011 | 4.15 | 0.07 |
+| VAR-LiNGAM [time series] | 7.0 / 1.6 / 4.3 / 0.0 / 0.0 | 0.707 ± 0.028 | 0.897 ± 0.024 | 5.95 | 0.07 |
+| PCMCI+ [time series] | 6.2 / 0.0 / 1.9 / 0.8 / 0.1 | 0.830 ± 0.040 | 0.942 ± 0.021 | 2.60 | 0.72 |
 | Baseline: all | 7.0 / 9.0 / 14.0 / 0.0 / 0.0 | 0.378 ± 0.000 | 0.609 ± 0.000 | 23.00 | 0.00 |
 | Baseline: empty | 0.0 / 0.0 / 0.0 / 7.0 / 0.0 | 0.000 ± 0.000 | 0.000 ± 0.000 | 7.00 | 0.00 |
 
-- `[Interpretation]` **Total effect vs direct effect:** Feedforward `c += 0.6*v[t-1]` cancels the *total* steady-state effect of `v` on `T` (peak 8.62% of open-loop, steady-state 0.0003%), collapsing the pairwise lagged correlation `corr(v[t-1], T[t])` from `-0.683` (Step 2) to `+0.029` (Step 4b).
-- `[Interpretation]` Because `w` and `c` are observed in Step `4b`, a **multivariate** method that conditions jointly on `w[t-1]` still recovers the **direct** lag-1 arrow `v → T`: Granger detects `v → T` in 100% of seeds with `B1 = -0.603` (true `-0.600`), though its Wald F-statistic drops from `11048` (Step 2) to `491` (Step 4b) due to collinearity between `v` and `w`.
+- `[Interpretation]` **Total effect vs direct effect:** Feedforward `u += 0.6*v[t-1]` cancels the *total* steady-state effect of `v` on `T` (peak 8.62% of open-loop, steady-state 0.0003%), collapsing the pairwise lagged correlation `corr(v[t-1], T[t])` from `-0.683` (Step 2) to `+0.029` (Step 4b).
+- `[Interpretation]` Because `w` and `u` are observed in Step `4b`, a **multivariate** method that conditions jointly on `w[t-1]` still recovers the **direct** lag-1 arrow `v → T`: Granger detects `v → T` in 100% of seeds with `B1 = -0.603` (true `-0.600`), though its Wald F-statistic drops from `11048` (Step 2) to `491` (Step 4b) due to collinearity between `v` and `w`.
 - `[Interpretation]` PCMCI+ detects `v → T` in 30% of seeds (mean lag-1 ParCorr `+0.007`): just as in plain Step 4 (see Section 3b below), its greedy Phase-1 (`PC1`) low-order screening prunes `v[t-1]` before conditioning jointly on `w[t-1]`.
 
-### Step `4b-hidden` — Feedforward cancels (w, c hidden)
+### Step `4b-hidden` — Feedforward cancels (w, u hidden)
 
-- **True direct graph (7 arrows):** `T→y` (lag [0]), `c→w` (lag [1]), `u→v` (lag [1]), `v→T` (lag [1]), `v→c` (lag [1]), `w→T` (lag [1]), `y→c` (lag [0, 1])
-- **Observed variables:** `u, v, T, y` · **Hidden variables:** `c`, `w`
+- **True direct graph (7 arrows):** `T→y` (lag [0]), `u→w` (lag [1]), `v→T` (lag [1]), `v→u` (lag [1]), `v_ref→v` (lag [1]), `w→T` (lag [1]), `y→u` (lag [0, 1])
+- **Observed variables:** `v_ref, v, T, y` · **Hidden variables:** `u`, `w`
 - **Note:** F4 cancels the total effect of v on T; multivariate time-series methods can still see the direct lag-1 arrow.
 
 | Method | F / W / C / M / U | F1 strict (95% CI) | F1 lenient (95% CI) | SHD | Runtime (s) |
 |---|---:|---:|---:|---:|---:|
 | Granger [time series] | 3.0 / 0.1 / 2.0 / 0.0 / 0.0 | 0.746 ± 0.009 | 0.993 ± 0.015 | 2.05 | 0.04 |
 | VAR-LiNGAM [time series] | 3.0 / 0.3 / 1.7 / 0.0 / 0.0 | 0.760 ± 0.041 | 0.961 ± 0.039 | 2.00 | 0.03 |
-| PCMCI+ [time series] | 3.0 / 0.0 / 0.7 / 0.0 / 0.0 | 0.900 ± 0.031 | 1.000 ± 0.000 | 0.70 | 0.21 |
+| PCMCI+ [time series] | 3.0 / 0.0 / 0.7 / 0.0 / 0.0 | 0.900 ± 0.031 | 1.000 ± 0.000 | 0.70 | 0.24 |
 | Baseline: all | 3.0 / 5.0 / 4.0 / 0.0 / 0.0 | 0.400 ± 0.000 | 0.545 ± 0.000 | 9.00 | 0.00 |
 | Baseline: empty | 0.0 / 0.0 / 0.0 / 3.0 / 0.0 | 0.000 ± 0.000 | 0.000 ± 0.000 | 3.00 | 0.00 |
 
-- `[Interpretation]` Hiding the cancelling path `(w, c)` leaves only `u, v, T, y` observed, so no method can condition on `w`.
-- `[Interpretation]` Even with `w` and `c` hidden, the direct arrow `v → T` acts at **lag 1** while the cancelling feedforward path `v → c → w → T` arrives at **lag 3+** (2 steps slower through actuator + roller inertia): pairwise lagged correlation stays near zero (`+0.029`), while multi-lag VAR Granger still detects the lag-1 impulse (`B1 = -0.601`, F = `843` vs `11048` in Step 2) and PCMCI+ detects `v → T` in 100% of seeds (lag-1 ParCorr `-0.031`).
+- `[Interpretation]` Hiding the cancelling path `(w, u)` leaves only `v_ref, v, T, y` observed, so no method can condition on `w`.
+- `[Interpretation]` Even with `w` and `u` hidden, the direct arrow `v → T` acts at **lag 1** while the cancelling feedforward path `v → u → w → T` arrives at **lag 3+** (2 steps slower through actuator + roller inertia): pairwise lagged correlation stays near zero (`+0.029`), while multi-lag VAR Granger still detects the lag-1 impulse (`B1 = -0.601`, F = `843` vs `11048` in Step 2) and PCMCI+ detects `v → T` in 100% of seeds (lag-1 ParCorr `-0.031`).
 
 ### Step `4c` — Alarms and logic (F8)
 
-- **True direct graph (8 arrows):** `T→y` (lag [0]), `a→c` (lag [0]), `c→w` (lag [1]), `u→v` (lag [1]), `v→T` (lag [1]), `w→T` (lag [1]), `y→a` (lag [0]), `y→c` (lag [0, 1])
-- **Observed variables:** `u, v, c, w, T, y, a` · **Hidden variables:** none
+- **True direct graph (8 arrows):** `T→y` (lag [0]), `a→u` (lag [0]), `u→w` (lag [1]), `v→T` (lag [1]), `v_ref→v` (lag [1]), `w→T` (lag [1]), `y→a` (lag [0]), `y→u` (lag [0, 1])
+- **Observed variables:** `v_ref, v, u, w, T, y, a` · **Hidden variables:** none
 
 | Method | F / W / C / M / U | F1 strict (95% CI) | F1 lenient (95% CI) | SHD | Runtime (s) |
 |---|---:|---:|---:|---:|---:|
-| Granger [time series] | 7.1 / 0.1 / 8.9 / 0.9 / 0.0 | 0.590 ± 0.013 | 0.937 ± 0.012 | 9.90 | 0.07 |
+| Granger [time series] | 7.1 / 0.1 / 8.9 / 0.9 / 0.0 | 0.590 ± 0.013 | 0.937 ± 0.012 | 9.90 | 0.08 |
 | VAR-LiNGAM [time series] | 7.8 / 1.9 / 9.8 / 0.1 / 0.0 | 0.574 ± 0.027 | 0.888 ± 0.038 | 11.70 | 0.09 |
-| PCMCI+ [time series] | 7.2 / 0.1 / 2.3 / 0.8 / 0.5 | 0.820 ± 0.030 | 0.942 ± 0.025 | 3.15 | 1.29 |
+| PCMCI+ [time series] | 7.2 / 0.1 / 2.3 / 0.8 / 0.5 | 0.820 ± 0.030 | 0.942 ± 0.025 | 3.15 | 1.44 |
 | Baseline: all | 8.0 / 11.0 / 23.0 / 0.0 / 0.0 | 0.320 ± 0.000 | 0.593 ± 0.000 | 34.00 | 0.00 |
 | Baseline: empty | 0.0 / 0.0 / 0.0 / 8.0 / 0.0 | 0.000 ± 0.000 | 0.000 ± 0.000 | 8.00 | 0.00 |
 
-- `[Interpretation]` The binary PLC alarm `a = 1[y > 1.0]` with step `-0.5` into `c` violates linear-Gaussian assumptions in VAR Granger and ParCorr.
-- `[Interpretation]` Threshold nonlinearities degrade Granger (`0.706 → 0.590`) and VAR-LiNGAM (`0.681 → 0.574`) by adding spurious arrows around `(y, a, c)`, while PCMCI+ stays robust (`0.820`).
+- `[Interpretation]` The binary PLC alarm `a = 1[y > 1.0]` with step `-0.5` into `u` violates linear-Gaussian assumptions in VAR Granger and ParCorr.
+- `[Interpretation]` Threshold nonlinearities degrade Granger (`0.706 → 0.590`) and VAR-LiNGAM (`0.681 → 0.574`) by adding spurious arrows around `(y, a, u)`, while PCMCI+ stays robust (`0.820`).
 
 ### Step `4d` — Delay, slow trends, start-up (F1+F2+F10)
 
-- **True direct graph (6 arrows):** `T→y` (lag [0]), `c→w` (lag [1]), `u→v` (lag [1]), `v→T` (lag [4]), `w→T` (lag [4]), `y→c` (lag [0, 1])
-- **Observed variables:** `u, v, c, w, T, y` · **Hidden variables:** none
+- **True direct graph (6 arrows):** `T→y` (lag [0]), `u→w` (lag [1]), `v→T` (lag [4]), `v_ref→v` (lag [1]), `w→T` (lag [4]), `y→u` (lag [0, 1])
+- **Observed variables:** `v_ref, v, u, w, T, y` · **Hidden variables:** none
 
 | Method | F / W / C / M / U | F1 strict (95% CI) | F1 lenient (95% CI) | SHD | Runtime (s) |
 |---|---:|---:|---:|---:|---:|
 | Granger [time series] | 6.0 / 0.0 / 5.0 / 0.0 / 0.0 | 0.706 ± 0.000 | 1.000 ± 0.000 | 5.00 | 0.06 |
 | VAR-LiNGAM [time series] | 5.2 / 1.5 / 3.0 / 0.8 / 0.0 | 0.660 ± 0.060 | 0.815 ± 0.056 | 5.40 | 0.06 |
-| PCMCI+ [time series] | 3.9 / 0.0 / 0.4 / 2.1 / 0.1 | 0.751 ± 0.027 | 0.780 ± 0.023 | 2.55 | 0.51 |
+| PCMCI+ [time series] | 3.9 / 0.0 / 0.4 / 2.1 / 0.1 | 0.751 ± 0.027 | 0.780 ± 0.023 | 2.55 | 0.52 |
 | Baseline: all | 6.0 / 9.0 / 15.0 / 0.0 / 0.0 | 0.333 ± 0.000 | 0.571 ± 0.000 | 24.00 | 0.00 |
 | Baseline: empty | 0.0 / 0.0 / 0.0 / 6.0 / 0.0 | 0.000 ± 0.000 | 0.000 ± 0.000 | 6.00 | 0.00 |
 
@@ -291,15 +291,15 @@ Statement labels: `[Result]` (direct empirical measurement), `[Interpretation]` 
 
 ### Step `4e-nonlin` — Multiplicative nonlinearity (F9)
 
-- **True direct graph (8 arrows):** `T→y` (lag [0]), `c→w` (lag [1]), `h→T` (lag [1]), `h→v` (lag [1]), `h→w` (lag [1]), `u→v` (lag [1]), `v→T` (lag [1]), `w→T` (lag [1])
-- **Observed variables:** `u, v, c, w, T, y, h` · **Hidden variables:** none
+- **True direct graph (8 arrows):** `T→y` (lag [0]), `h→T` (lag [1]), `h→v` (lag [1]), `h→w` (lag [1]), `u→w` (lag [1]), `v→T` (lag [1]), `v_ref→v` (lag [1]), `w→T` (lag [1])
+- **Observed variables:** `v_ref, v, u, w, T, y, h` · **Hidden variables:** none
 
 | Method | F / W / C / M / U | F1 strict (95% CI) | F1 lenient (95% CI) | SHD | Runtime (s) |
 |---|---:|---:|---:|---:|---:|
 | Granger [time series] | 7.5 / 0.1 / 2.3 / 0.5 / 0.0 | 0.840 ± 0.016 | 0.964 ± 0.018 | 2.85 | 0.08 |
-| PCMCI+ [time series] | 6.3 / 0.1 / 1.8 / 1.7 / 0.2 | 0.780 ± 0.033 | 0.876 ± 0.026 | 3.55 | 0.72 |
-| PCMCI+ (ParCorr, matched) [time series] | 5.1 / 0.3 / 0.1 / 2.9 / 1.0 | 0.750 ± 0.046 | 0.755 ± 0.046 | 3.20 | 0.13 |
-| PCMCI+ (CMIknn) [time series] | 1.4 / 0.1 / 0.0 / 6.5 / 2.1 | 0.282 ± 0.089 | 0.282 ± 0.089 | 6.65 | 33.11 |
+| PCMCI+ [time series] | 6.3 / 0.1 / 1.8 / 1.7 / 0.2 | 0.780 ± 0.033 | 0.876 ± 0.026 | 3.55 | 0.79 |
+| PCMCI+ (ParCorr, matched) [time series] | 5.1 / 0.3 / 0.1 / 2.9 / 1.0 | 0.750 ± 0.046 | 0.755 ± 0.046 | 3.20 | 0.14 |
+| PCMCI+ (CMIknn) [time series] | 1.4 / 0.1 / 0.0 / 6.5 / 2.1 | 0.282 ± 0.089 | 0.282 ± 0.089 | 6.65 | 41.12 |
 | Baseline: all | 8.0 / 27.0 / 7.0 / 0.0 / 0.0 | 0.320 ± 0.000 | 0.372 ± 0.000 | 34.00 | 0.00 |
 | Baseline: empty | 0.0 / 0.0 / 0.0 / 8.0 / 0.0 | 0.000 ± 0.000 | 0.000 ± 0.000 | 8.00 | 0.00 |
 
@@ -308,33 +308,33 @@ Statement labels: `[Result]` (direct empirical measurement), `[Interpretation]` 
 
 ### Step `5` — Intervene
 
-- **True direct graph (6 arrows):** `T→y` (lag [0]), `c→w` (lag [1]), `u→v` (lag [1]), `v→T` (lag [1]), `w→T` (lag [1]), `y→c` (lag [0, 1])
-- **Observed variables:** `u, v, c, w, T, y` · **Hidden variables:** none
+- **True direct graph (6 arrows):** `T→y` (lag [0]), `u→w` (lag [1]), `v→T` (lag [1]), `v_ref→v` (lag [1]), `w→T` (lag [1]), `y→u` (lag [0, 1])
+- **Observed variables:** `v_ref, v, u, w, T, y` · **Hidden variables:** none
 
 | Method | F / W / C / M / U | F1 strict (95% CI) | F1 lenient (95% CI) | Ancestral F1 | SHD | Runtime (s) |
 |---|---:|---:|---:|---:|---:|---:|
-| Event study (actuators only, placebo) [time series] | 1.8 / 0.0 / 6.0 / 4.2 / 0.0 | 0.253 ± 0.027 | 0.446 ± 0.045 | 0.539 ± 0.011 | 9.25 | 0.54 |
-| Event study (placebo) [time series] | 5.8 / 0.2 / 14.9 / 0.2 / 0.0 | 0.427 ± 0.014 | 0.963 ± 0.030 | 0.988 ± 0.009 | 15.15 | 1.07 |
-| Event study (twin, simulator only) [time series] | 6.0 / 0.0 / 15.0 / 0.0 / 0.0 | 0.444 ± 0.000 | 1.000 ± 0.000 | 1.000 ± 0.000 | 15.00 | 0.06 |
-| Granger [time series] | 6.0 / 0.0 / 5.0 / 0.0 / 0.0 | 0.706 ± 0.000 | 1.000 ± 0.000 | 0.688 ± 0.000 | 5.00 | 0.06 |
-| VAR-LiNGAM [time series] | 6.0 / 1.6 / 4.3 / 0.0 / 0.0 | 0.681 ± 0.038 | 0.891 ± 0.033 | 0.622 ± 0.051 | 5.85 | 0.06 |
-| PCMCI+ [time series] | 5.0 / 0.0 / 1.4 / 0.9 / 0.2 | 0.813 ± 0.026 | 0.913 ± 0.018 | 0.469 ± 0.022 | 2.35 | 0.76 |
+| Event study (actuators only, placebo) [time series] | 1.8 / 0.0 / 6.0 / 4.2 / 0.0 | 0.253 ± 0.027 | 0.446 ± 0.045 | 0.539 ± 0.011 | 9.25 | 0.55 |
+| Event study (placebo) [time series] | 5.8 / 0.2 / 14.9 / 0.2 / 0.0 | 0.427 ± 0.014 | 0.963 ± 0.030 | 0.988 ± 0.009 | 15.15 | 1.09 |
+| Event study (twin, simulator only) [time series] | 6.0 / 0.0 / 15.0 / 0.0 / 0.0 | 0.444 ± 0.000 | 1.000 ± 0.000 | 1.000 ± 0.000 | 15.00 | 0.05 |
+| Granger [time series] | 6.0 / 0.0 / 5.0 / 0.0 / 0.0 | 0.706 ± 0.000 | 1.000 ± 0.000 | 0.688 ± 0.000 | 5.00 | 0.09 |
+| VAR-LiNGAM [time series] | 6.0 / 1.6 / 4.3 / 0.0 / 0.0 | 0.681 ± 0.038 | 0.891 ± 0.033 | 0.622 ± 0.051 | 5.85 | 0.07 |
+| PCMCI+ [time series] | 5.0 / 0.0 / 1.4 / 0.9 / 0.2 | 0.813 ± 0.026 | 0.913 ± 0.018 | 0.469 ± 0.022 | 2.35 | 0.86 |
 | Baseline: all | 6.0 / 9.0 / 15.0 / 0.0 / 0.0 | 0.333 ± 0.000 | 0.571 ± 0.000 | 0.824 ± 0.000 | 24.00 | 0.00 |
 | Baseline: empty | 0.0 / 0.0 / 0.0 / 6.0 / 0.0 | 0.000 ± 0.000 | 0.000 ± 0.000 | 0.000 ± 0.000 | 6.00 | 0.00 |
 
-- `[Result]` **Actuators-only tested-row `{u, c}` ancestral F1:** 0.983 ± 0.014 · **`T_ref` significant downstream detections (out of 20 seeds):** `{'T': 17, 'y': 17, 'c': 7, 'w': 7, 'u': 1, 'v': 1}`.
-- `[Interpretation]` **Realistic actuators-only event study (`u, c, T_ref`):** On the tested actuator rows `{u, c}` alone, it achieves ancestral F1 = **0.983** (nearly exact reachability for controllable inputs); its full-matrix ancestral F1 (0.539) is lower solely because internal rows `(v, w, T, y)` cannot be stepped on a real machine.
+- `[Result]` **Actuators-only tested-row `{v_ref, u}` ancestral F1:** 0.983 ± 0.014 · **`T_ref` significant downstream detections (out of 20 seeds):** `{'T': 17, 'y': 17, 'u': 7, 'w': 7, 'v_ref': 1, 'v': 1}`.
+- `[Interpretation]` **Realistic actuators-only event study (`v_ref, u, T_ref`):** On the tested actuator rows `{v_ref, u}` alone, it achieves ancestral F1 = **0.983** (nearly exact reachability for controllable inputs); its full-matrix ancestral F1 (0.539) is lower solely because internal rows `(v, w, T, y)` cannot be stepped on a real machine.
 - `[Interpretation]` Stepping all observed variables in the simulator recovers full reachability: Ancestral F1 = 0.988 (placebo) and 1.000 (twin oracle). Strict direct F1 stays ~0.43–0.44 because single-variable interventions cannot separate direct arrows from indirect chains.
 
 ### Step `6` — Hidden state (HMM / Kalman bridge)
 
-- **True direct graph (6 arrows):** `T→y` (lag [0]), `c→w` (lag [1]), `u→v` (lag [1]), `v→T` (lag [1]), `w→T` (lag [1]), `y→c` (lag [0, 1])
-- **Observed variables:** `u, v, c, w, y` · **Hidden variables:** `T`
+- **True direct graph (6 arrows):** `T→y` (lag [0]), `u→w` (lag [1]), `v→T` (lag [1]), `v_ref→v` (lag [1]), `w→T` (lag [1]), `y→u` (lag [0, 1])
+- **Observed variables:** `v_ref, v, u, w, y` · **Hidden variables:** `T`
 
 | Method | F / W / C / M / U | F1 strict (95% CI) | F1 lenient (95% CI) | SHD | Runtime (s) |
 |---|---:|---:|---:|---:|---:|
-| Granger [time series] | 3.0 / 0.1 / 4.0 / 0.0 / 0.0 | 0.597 ± 0.006 | 0.993 ± 0.015 | 4.05 | 0.05 |
-| PCMCI+ [time series] | 2.8 / 0.0 / 3.2 / 0.2 / 0.6 | 0.619 ± 0.052 | 0.950 ± 0.042 | 3.25 | 0.44 |
+| Granger [time series] | 3.0 / 0.1 / 4.0 / 0.0 / 0.0 | 0.597 ± 0.006 | 0.993 ± 0.015 | 4.05 | 0.06 |
+| PCMCI+ [time series] | 2.8 / 0.0 / 3.2 / 0.2 / 0.6 | 0.619 ± 0.052 | 0.950 ± 0.042 | 3.25 | 0.55 |
 | Baseline: all | 3.0 / 7.0 / 10.0 / 0.0 / 0.0 | 0.261 ± 0.000 | 0.462 ± 0.000 | 17.00 | 0.00 |
 | Baseline: empty | 0.0 / 0.0 / 0.0 / 3.0 / 0.0 | 0.000 ± 0.000 | 0.000 ± 0.000 | 3.00 | 0.00 |
 
@@ -343,15 +343,15 @@ Statement labels: `[Result]` (direct empirical measurement), `[Interpretation]` 
 
 ### Step `8` — Realistic
 
-- **True direct graph (15 arrows):** `T→y` (lag [0]), `T→y2` (lag [1]), `a→c` (lag [0]), `c→w` (lag [1]), `h→v` (lag [1]), `h→w` (lag [1]), `s→c` (lag [0]), `s→u` (lag [0]), `u→v` (lag [1]), `u→w` (lag [1]), `v→T` (lag [4]), `v→c` (lag [1]), `w→T` (lag [4]), `y→a` (lag [0]), `y→c` (lag [0, 1])
-- **Observed variables:** `s, u, v, c, w, T, y, y2, a` · **Hidden variables:** `h`
+- **True direct graph (15 arrows):** `T→y` (lag [0]), `T→y2` (lag [1]), `a→u` (lag [0]), `h→v` (lag [1]), `h→w` (lag [1]), `s→u` (lag [0]), `s→v_ref` (lag [0]), `u→w` (lag [1]), `v→T` (lag [4]), `v→u` (lag [1]), `v_ref→v` (lag [1]), `v_ref→w` (lag [1]), `w→T` (lag [4]), `y→a` (lag [0]), `y→u` (lag [0, 1])
+- **Observed variables:** `s, v_ref, v, u, w, T, y, y2, a` · **Hidden variables:** `h`
 - **Note:** F4 cancels the total effect of v on T; multivariate time-series methods can still see the direct lag-1 arrow.
 
 | Method | F / W / C / M / U | F1 strict (95% CI) | F1 lenient (95% CI) | SHD | Runtime (s) |
 |---|---:|---:|---:|---:|---:|
-| Granger [time series] | 11.9 / 1.1 / 8.0 / 1.1 / 0.0 | 0.706 ± 0.022 | 0.917 ± 0.012 | 10.10 | 0.13 |
-| VAR-LiNGAM [time series] | 10.8 / 1.5 / 11.3 / 2.1 / 0.0 | 0.592 ± 0.011 | 0.856 ± 0.020 | 14.95 | 0.18 |
-| PCMCI+ [time series] | 8.0 / 0.3 / 1.2 / 5.0 / 4.4 | 0.712 ± 0.031 | 0.750 ± 0.019 | 6.50 | 2.10 |
+| Granger [time series] | 11.9 / 1.1 / 8.0 / 1.1 / 0.0 | 0.706 ± 0.022 | 0.917 ± 0.012 | 10.10 | 0.16 |
+| VAR-LiNGAM [time series] | 10.8 / 1.5 / 11.3 / 2.1 / 0.0 | 0.592 ± 0.011 | 0.856 ± 0.020 | 14.95 | 0.21 |
+| PCMCI+ [time series] | 8.0 / 0.3 / 1.2 / 5.0 / 4.4 | 0.712 ± 0.031 | 0.750 ± 0.019 | 6.50 | 2.54 |
 | Baseline: all | 13.0 / 26.0 / 33.0 / 0.0 / 0.0 | 0.306 ± 0.000 | 0.500 ± 0.000 | 59.00 | 0.00 |
 | Baseline: empty | 0.0 / 0.0 / 0.0 / 13.0 / 0.0 | 0.000 ± 0.000 | 0.000 ± 0.000 | 13.00 | 0.00 |
 
@@ -371,8 +371,8 @@ Statement labels: `[Result]` (direct empirical measurement), `[Interpretation]` 
 
 | Injected Fault | Exact Physical Root | Earliest Observable Child(ren) | Observable when `h` is hidden? |
 |---|---|---|---|
-| `roller_wear` (`b_uv` drops) | `v` | `{v}` | Yes |
-| `downstream_slip` (`b_cw` drops) | `w` | `{w}` | Yes |
+| `roller_wear` (`b_vref_v` drops) | `v` | `{v}` | Yes |
+| `downstream_slip` (`b_uw` drops) | `w` | `{w}` | Yes |
 | `sensor_bias` (`y += +bias`) | `y` | `{y}` | Yes |
 | `disturbance_burst` (`h` jumps) | `h` (hidden) | `{v, w}` | **No** (max strict exact-root ceiling = **75.0 %**) |
 
@@ -382,7 +382,7 @@ Features per signal: `[signed shift, |shift|, pre-sign-aligned shift (gain-drop 
 
 | Feature Set | Overall Top-1 | Overall Top-3 | Small Top-1 | Medium Top-1 | Large Top-1 | False-Alarm Rate | Sensor-Bias Recall |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Observed without `T` (`u,v,c,w,y`) | 0.335 ± 0.022 | 0.806 ± 0.013 | 0.282 ± 0.023 | 0.328 ± 0.030 | 0.395 ± 0.034 | 0.110 ± 0.049 | 0.256 ± 0.075 |
+| Observed without `T` (`v_ref,v,u,w,y`) | 0.335 ± 0.022 | 0.806 ± 0.013 | 0.282 ± 0.023 | 0.328 ± 0.030 | 0.395 ± 0.034 | 0.110 ± 0.049 | 0.256 ± 0.075 |
 | Kalman-augmented (`+ T_kalman, y - T_kalman`) | 0.459 ± 0.022 | 0.848 ± 0.017 | 0.351 ± 0.024 | 0.461 ± 0.034 | 0.566 ± 0.027 | 0.110 ± 0.040 | 0.729 ± 0.038 |
 | Full observed fair (`+ true T, y - T`) | 0.526 ± 0.017 | 0.878 ± 0.017 | 0.479 ± 0.019 | 0.518 ± 0.023 | 0.580 ± 0.030 | 0.108 ± 0.041 | 0.990 ± 0.006 |
 
@@ -404,10 +404,3 @@ Each node `j` is regressed on its normal parents `PA_G(j)` from no-fault runs; p
 
 - `[Result]` **Eigenvalue bound `max |λ| ≤ 0.95` on presets `4d` and `8`:** Mathematically unattainable by any PI controller when `F2` sets `a_T = 0.97` and `F1` sets `d = 4` (verified global infimum is `0.9740`). Unified gains `Kp = 0.40, Ki = 0.015` satisfy strict stability (`max |λ| = 0.9849 < 1`), boundedness (`≤ 1.65×` Step 4), and `> 76 %` tension std reduction.
 - `[Result]` **`PCMCI+ (CMIknn)` at full `N = 5000, tau_max = 3`:** Exceeds STOP gate B's 5-minute single-run timeout; benchmarked at `N = 400, tau_max = 1, sig_samples = 30` on Step `4e-nonlin` instead.
-
-### App Verification Checklist
-- Pytest suite: 21/21 tests passing (simulator exactness, do(X) surgery, twins, STOP gate A stability across all 16 presets, F4 cancellation, truth graphs, scoring, core & full methods, and exact library parity for all 6 teaching tracers on Steps 1, 2, 5 seed 42).
-- Streamlit App v2 click-through: initial load verified zero auto-runs and zero ticked methods; clicked through all 16 presets (1, 2, 2b, 3a, 3b, 3b-strong, 4, 4b, 4b-hidden, 4c, 4d, 4e-nonlin, 5, 6, 7, 8) with zero exceptions.
-- Data-type guards verified: [time series] methods disabled on static Step 1; [i.i.d.] methods show mismatch warning on time-series steps; [time series]/[i.i.d.] tags displayed in sidebar, Graphs, Scores, Why?, How it works, and report.
-- Tab 6 (How it works): verified PC (15 frames, exact library parity), Granger, Event study (placebo & actuators-only), PCMCI+, DirectLiNGAM, and Kalman filter traces with Back/Play/Next/Slider controls and full tests table.
-- Tab 7 (Bridge) & Tab 8 (Root cause Step 7): verified VAR matrix comparison, do(X) graph surgery & simulation, 2-slice DBN, Kalman + Step 6b HMM, and live + saved 20-seed Step 7 fingerprints, confusion matrices, and structural-residual graph RCA.

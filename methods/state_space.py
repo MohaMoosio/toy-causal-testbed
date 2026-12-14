@@ -130,21 +130,21 @@ def run_hmm_roller_wear(sim_res: SimResult) -> Dict[str, Any]:
     dyn = get_effective_dynamics(sw)
     df = sim_res.data_full
 
-    u = df["u"].to_numpy(dtype=float)
+    v_ref = df["v_ref"].to_numpy(dtype=float)
     v = df["v"].to_numpy(dtype=float)
     true_mode = sim_res.meta.get("wear_mode")
 
-    # Healthy-model residual: r[t] = v[t] - (a_v*v[t-1] + b_uv*u[t-1])
+    # Healthy-model residual: r[t] = v[t] - (a_v*v[t-1] + b_vref_v*v_ref[t-1])
     # In healthy mode: r_v ~ N(0, sigma^2).
-    # In worn mode (gain halved): r_v = -0.5*b_uv*u[t-1] + e_v (much larger variance & signed drop).
+    # In worn mode (gain halved): r_v = -0.5*b_vref_v*v_ref[t-1] + e_v (much larger variance & signed drop).
     r_v = np.zeros_like(v)
-    r_v[1:] = v[1:] - (dyn["a_v"] * v[:-1] + dyn["b_uv"] * u[:-1])
-    u_prev = np.zeros_like(u)
-    u_prev[1:] = u[:-1]
-    signed_drop = -r_v * np.sign(u_prev)
+    r_v[1:] = v[1:] - (dyn["a_v"] * v[:-1] + dyn["b_vref_v"] * v_ref[:-1])
+    v_ref_prev = np.zeros_like(v_ref)
+    v_ref_prev[1:] = v_ref[:-1]
+    signed_drop = -r_v * np.sign(v_ref_prev)
 
     # Fit 2-state Gaussian HMM directly on 1D residuals r_v (variance-switching:
-    # healthy var ≈ sigma^2, worn var ≈ sigma^2 + (0.5*b_uv)^2 * Var(u))
+    # healthy var ≈ sigma^2, worn var ≈ sigma^2 + (0.5*b_vref_v)^2 * Var(v_ref))
     features = r_v.reshape(-1, 1)
     base_var = max(float(sw.sigma) ** 2, 1e-4)
 

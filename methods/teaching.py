@@ -483,7 +483,7 @@ def trace_event_study(
     cfg = METHOD_CONFIG[name]
     bw, as_, ae, alpha = int(cfg["before_win"]), int(cfg["after_start"]), int(cfg["after_end"]), float(cfg["fdr_alpha"])
 
-    if mode == "actuators_only" and interv_data is not None and "u" in interv_data["by_target"]:
+    if mode == "actuators_only" and interv_data is not None and "v_ref" in interv_data["by_target"]:
         data = interv_data
     else:
         data = _ensure_full_interventions(switches, interv_data)
@@ -503,7 +503,7 @@ def trace_event_study(
             dtype=float,
         )
 
-    tested_vars = [v for v in ("u", "c") if v in vars_list] if mode == "actuators_only" else list(vars_list)
+    tested_vars = [v for v in ("v_ref", "u") if v in vars_list] if mode == "actuators_only" else list(vars_list)
     pairs: List[Tuple[int, int]] = []
     pvals: List[float] = []
     shift_records: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray, float]] = {}
