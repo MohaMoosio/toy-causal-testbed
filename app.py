@@ -101,6 +101,16 @@ st.markdown(
             padding-top: 1.3rem;
             padding-bottom: 2rem;
         }}
+        /* Wider sidebar so long preset names and method names do not wrap or get cut */
+        section[data-testid="stSidebar"] {{
+            min-width: 340px !important;
+            width: 340px !important;
+        }}
+        /* Larger tab labels: easier to read on a projector */
+        button[data-baseweb="tab"] p {{
+            font-size: 1.02rem;
+            font-weight: 600;
+        }}
         h1, h2, h3 {{
             color: {COLORS['truth']};
             letter-spacing: -0.01em;
@@ -361,6 +371,7 @@ def _render_color_legend() -> None:
         f'<span class="legend-chip"><span class="legend-box" style="background:{col};text-align:center;line-height:13px;font-size:10px;">{mark}</span>{lbl}</span>'
         for lbl, col, mark in items
     )
+    chips += '<span class="legend-chip" style="margin-left:auto;color:#5B6B82;font-weight:400;">Read each matrix as: row = cause → column = effect</span>'
     st.markdown(f'<div class="legend-row">{chips}</div>', unsafe_allow_html=True)
 
 
@@ -486,20 +497,20 @@ with st.sidebar:
         ts_disabled = (m_dtype == "time series") and current_switches.static
         m_res = done_map.get(m_name)
         if ts_disabled:
-            badge = "time series only"
+            badge = " :gray[· needs time series]"
         elif m_res is None:
-            badge = "not run"
+            badge = ""
         elif m_res.status == "done":
-            badge = f"done ({m_res.runtime_sec:.2f}s)"
+            badge = f" :green[✓ {m_res.runtime_sec:.1f} s]"
         elif m_res.status == "not_applicable":
-            badge = "n/a"
+            badge = " :gray[n/a]"
         else:
-            badge = "failed"
+            badge = " :red[✗ failed]"
 
         rec_mark = " ★" if m_name in recommended else ""
         lbl = method_label(m_name)
         checked = st.checkbox(
-            f"{lbl}{rec_mark}  `[{badge}]`",
+            f"{lbl}{rec_mark}{badge}",
             value=False,  # None ticked by default
             disabled=ts_disabled,
             key=f"chk_{m_name}",
@@ -526,7 +537,7 @@ with st.sidebar:
             "and will ignore time order on this time-series step."
         )
 
-    st.caption("★ Recommended for this step. Previously finished methods are cached and skipped.")
+    st.caption("★ recommended for this step · ✓ already run (kept, not re-run)")
     run_btn = st.button(
         "▶ Run selected methods",
         disabled=(not data_is_fresh or len(selected_methods) == 0),
@@ -595,7 +606,7 @@ elif not data_is_fresh:
 # TAB 1: SYSTEM
 # ===========================================================================
 with tab_sys:
-    col_diag, col_info = st.columns([1.35, 1.0])
+    col_diag, col_info = st.columns([1.7, 1.0])
     with col_diag:
         st.plotly_chart(plot_true_graph_diagram(current_truth, current_switches), width="stretch")
     with col_info:
@@ -1049,11 +1060,10 @@ with tab_how:
                 st.session_state["teaching_step"] = min(n_frames - 1, cur_idx + 1)
                 st.rerun()
             slider_val = b4.slider(
-                "Step",
+                f"Jump to step (1–{n_frames})",
                 min_value=1,
                 max_value=max(2, n_frames),
                 value=cur_idx + 1,
-                format=f"Step %d / {n_frames}",
             )
             if slider_val - 1 != cur_idx:
                 st.session_state["teaching_playing"] = False

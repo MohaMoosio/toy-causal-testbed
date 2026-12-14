@@ -64,7 +64,7 @@ METHOD_CARDS: Dict[str, Dict[str, str]] = {
     },
     "DirectLiNGAM": {
         "how": "Uses non-Gaussianity (higher-order independence of residuals) to identify causal ordering and estimate a linear DAG.",
-        "assumes": "Acyclic linear SCM, causal sufficiency, independent **non-Gaussian** noise, i.i.d. samples.",
+        "assumes": "Acyclic linear SCM, causal sufficiency, independent <b>non-Gaussian</b> noise, i.i.d. samples.",
         "outputs": "Fully oriented weighted adjacency matrix (no Markov equivalence ambiguity when non-Gaussian).",
         "weakness": "Fails to orient arrows reliably under Gaussian noise, hidden confounders, or feedback cycles.",
     },

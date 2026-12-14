@@ -93,9 +93,9 @@ def _control_point(src: str, dst: str, p0: Tuple[float, float], p2: Tuple[float,
     my = 0.5 * (p0[1] + p2[1])
     # Special curved feedback and cross-line arcs so arrows never overlap nodes
     if src == "y" and dst == "c":
-        return (2.15, -1.05)
+        return (2.2, -0.55)
     if src == "a" and dst == "c":
-        return (2.15, -0.78)
+        return (2.2, -1.35)
     if src == "v" and dst == "c":
         return (0.45, 0.65)
     if src == "u" and dst == "w":
@@ -162,9 +162,18 @@ def plot_true_graph_diagram(truth: TrueGraphResult, switches: SimSwitches) -> go
         if switches.static:
             lag_txt = ""
         if lag_txt:
+            # Place the label a third of the way along the edge and push it sideways, so labels of
+            # crossing edges (u->w, v->c) and of the two feedback curves do not sit on top of each other.
+            k = 8 if is_fb else 10
+            tx, ty = xs[k + 1] - xs[k - 1], ys[k + 1] - ys[k - 1]
+            norm = max(float(np.hypot(tx, ty)), 1e-9)
+            nx, ny = -ty / norm, tx / norm
+            if ny < 0:
+                nx, ny = -nx, -ny
+            off = 0.13
             fig.add_annotation(
-                x=xs[12],
-                y=ys[12] + (0.11 if not is_fb else -0.12),
+                x=xs[k] + off * nx,
+                y=ys[k] + off * ny,
                 text=f"<b>{lag_txt}</b>",
                 showarrow=False,
                 font=dict(size=11, color=color),
@@ -188,10 +197,10 @@ def plot_true_graph_diagram(truth: TrueGraphResult, switches: SimSwitches) -> go
                         width=2.5,
                     ),
                 ),
-                text=[f"<b>{var}</b>" + ("<br>(hidden)" if is_hid else "")],
+                text=[f"<b>{var}</b>"],
                 textposition="middle center",
                 textfont=dict(
-                    size=13 if not is_hid else 11,
+                    size=13,
                     color="#6B7A90" if is_hid else COLORS["truth"],
                 ),
                 hoverinfo="text",
@@ -200,9 +209,17 @@ def plot_true_graph_diagram(truth: TrueGraphResult, switches: SimSwitches) -> go
             )
         )
 
+    for var in truth.variables:
+        if var in hidden_set:
+            x, y = NODE_POS[var]
+            fig.add_annotation(
+                x=x + 0.36, y=y, text="hidden", showarrow=False, xanchor="left",
+                font=dict(size=11, color="#6B7A90"),
+            )
+
     xs_all = [NODE_POS[v][0] for v in truth.variables]
     ys_all = [NODE_POS[v][1] for v in truth.variables]
-    y_min = min(ys_all) - (1.15 if switches.controller_closed else 0.55)
+    y_min = min(ys_all) - (1.25 if switches.controller_closed else 0.55)
     y_max = max(ys_all) + 0.55
 
     fig.update_layout(
@@ -215,7 +232,7 @@ def plot_true_graph_diagram(truth: TrueGraphResult, switches: SimSwitches) -> go
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",
         margin=dict(l=15, r=15, t=45, b=15),
-        height=390,
+        height=430,
     )
     return fig
 
@@ -433,14 +450,15 @@ def plot_adjacency_matrix(
         )
     )
 
-    subtitle = f"<br><sup>{caption} · Rows = cause, columns = effect</sup>" if caption else "<br><sup>Rows = cause, columns = effect</sup>"
+    subtitle = f"<br><sup>{caption}</sup>" if caption else ""
+    title_txt = title.replace(" [", "<br>[", 1) if len(title) > 30 else title
     fig.update_layout(
-        title=dict(text=f"<b>{title}</b>{subtitle}", font=dict(size=14, color=COLORS["truth"])),
-        xaxis=dict(title=dict(text="Effect (column)", standoff=4), side="top", tickfont=dict(size=12)),
-        yaxis=dict(title="Cause (row)", autorange="reversed", tickfont=dict(size=12)),
+        title=dict(text=f"<b>{title_txt}</b>{subtitle}", font=dict(size=14, color=COLORS["truth"])),
+        xaxis=dict(side="top", tickfont=dict(size=12)),
+        yaxis=dict(autorange="reversed", tickfont=dict(size=12)),
         plot_bgcolor="#D9E2EC",
         paper_bgcolor="#FFFFFF",
-        margin=dict(l=48, r=16, t=118, b=16),
+        margin=dict(l=30, r=16, t=(124 if "<br>[" in title_txt else 100), b=16),
         height=height,
     )
     return fig
@@ -558,52 +576,52 @@ def plot_f1_bar_chart(scores: Dict[str, ScoreSummary]) -> go.Figure:
     f1_lenient = [scores[m].f1_lenient for m in methods]
 
     fig = go.Figure()
+    y_labels = [m.replace(" [", "<br>[", 1) if len(m) > 26 else m for m in methods]
     fig.add_trace(
         go.Bar(
-            name="F1 strict (chains = FP)",
-            x=methods,
-            y=f1_strict,
+            name="F1 strict (chains count as wrong)",
+            y=y_labels,
+            x=f1_strict,
+            orientation="h",
             marker_color=COLORS["truth"],
             text=[f"{v:.2f}" for v in f1_strict],
             textposition="outside",
+            cliponaxis=False,
         )
     )
     fig.add_trace(
         go.Bar(
-            name="F1 lenient (chains excluded)",
-            x=methods,
-            y=f1_lenient,
+            name="F1 lenient (chains not counted)",
+            y=y_labels,
+            x=f1_lenient,
+            orientation="h",
             marker_color=COLORS["found"],
             text=[f"{v:.2f}" for v in f1_lenient],
             textposition="outside",
+            cliponaxis=False,
         )
     )
     if base_all is not None:
-        fig.add_hline(
-            y=base_all.f1_strict,
+        fig.add_vline(
+            x=base_all.f1_strict,
             line_dash="dash",
             line_color=COLORS["wrong"],
-            annotation_text=f"Baseline: all (F1={base_all.f1_strict:.2f})",
-            annotation_position="top left",
-        )
-    if base_empty is not None:
-        fig.add_hline(
-            y=base_empty.f1_strict,
-            line_dash="dot",
-            line_color="#7C8DA6",
-            annotation_text="Baseline: empty (F1=0.00)",
-            annotation_position="bottom right",
+            annotation_text=f"Draw every arrow: {base_all.f1_strict:.2f}",
+            annotation_position="top",
+            annotation_font=dict(size=12, color=COLORS["wrong"]),
         )
 
     fig.update_layout(
         barmode="group",
-        title=dict(text="Method F1 Scores (Strict vs Lenient)", font=dict(size=16, color=COLORS["truth"])),
-        yaxis=dict(title="F1 score", range=[0, 1.12]),
+        title=dict(text="Method F1 scores (higher is better)", font=dict(size=16, color=COLORS["truth"])),
+        xaxis=dict(title="F1 score", range=[0, 1.12]),
+        yaxis=dict(autorange="reversed", tickfont=dict(size=13)),
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",
-        height=390,
-        margin=dict(l=45, r=20, t=55, b=55),
-        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0),
+        height=max(300, 70 * len(methods) + 120),
+        margin=dict(l=10, r=30, t=70, b=90),
+        legend=dict(orientation="h", yanchor="top", y=-0.18, xanchor="left", x=0.0),
+        bargap=0.25,
     )
     return fig
 
@@ -729,10 +747,11 @@ def plot_dbn_unrolled(truth: TrueGraphResult, switches: SimSwitches) -> go.Figur
             )
             if lag == 0:
                 # Within slice t (curved vertical arrow on right)
-                x0, y0 = 2.0, y_pos[src]
-                x2, y2 = 2.0, y_pos[dst]
-                p1 = (2.55, 0.5 * (y0 + y2))
-                xs, ys = _quadratic_bezier((x0, y0), p1, (x2, y2), n_pts=20)
+                x0, y0 = 2.13, y_pos[src]
+                x2, y2 = 2.13, y_pos[dst]
+                span = abs(y0 - y2)
+                p1 = (2.45 + 0.18 * span, 0.5 * (y0 + y2))
+                xs, ys = _quadratic_bezier((x0, y0), p1, (x2, y2), n_pts=24)
             else:
                 # Across slices: t-1 (x=0) -> t (x=2)
                 xs = np.linspace(0.18, 1.82, 12)
@@ -794,7 +813,7 @@ def plot_dbn_unrolled(truth: TrueGraphResult, switches: SimSwitches) -> go.Figur
 
     fig.update_layout(
         title=dict(text="Unrolled Dynamic Bayesian Network (Two Time Slices)", font=dict(size=15, color=COLORS["truth"])),
-        xaxis=dict(visible=False, range=[-0.6, 2.85]),
+        xaxis=dict(visible=False, range=[-0.6, 3.4]),
         yaxis=dict(visible=False, range=[-0.7, n + 0.3]),
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",
@@ -1020,18 +1039,33 @@ def plot_teaching_graph_frame(
     fig = go.Figure()
     cond_set = set(highlight_cond or [])
     n = len(variables)
+    # Circle layout (in production-line order): with a complete starting graph, curved production-line
+    # edges ran through other nodes; straight chords on a circle never do.
+    order = [v for v in NODE_POS if v in variables] + [v for v in variables if v not in NODE_POS]
+    POS = {
+        v: (1.6 * np.cos(np.pi / 2 - 2 * np.pi * k / len(order)), 1.6 * np.sin(np.pi / 2 - 2 * np.pi * k / len(order)))
+        for k, v in enumerate(order)
+    }
+
+    def _chord(src: str, dst: str, n_pts: int = 21):
+        p0, p2 = np.array(POS[src]), np.array(POS[dst])
+        d = p2 - p0
+        L = max(float(np.hypot(*d)), 1e-9)
+        r = 0.26  # node radius in data units: stop lines at the node border
+        a = p0 + d * (r / L)
+        b = p2 - d * (r / L)
+        t = np.linspace(0.0, 1.0, n_pts)
+        return a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
 
     # Undirected / skeleton edges
     for i in range(n):
         for j in range(i + 1, n):
             if undecided[i, j] == 1 or undecided[j, i] == 1:
                 src, dst = variables[i], variables[j]
-                p0, p2 = NODE_POS[src], NODE_POS[dst]
-                p1 = _control_point(src, dst, p0, p2)
-                xs, ys = _quadratic_bezier(p0, p1, p2, n_pts=19)
+                xs, ys = _chord(src, dst)
                 fig.add_trace(
                     go.Scatter(
-                        x=xs[2:-2], y=ys[2:-2], mode="lines",
+                        x=xs, y=ys, mode="lines",
                         line=dict(color=COLORS["undecided"], width=2.4, dash="solid"),
                         hoverinfo="text", text=f"{src} — {dst} (undirected/candidate)",
                         showlegend=False,
@@ -1044,36 +1078,32 @@ def plot_teaching_graph_frame(
             if i == j or adj[i, j] == 0:
                 continue
             src, dst = variables[i], variables[j]
-            p0, p2 = NODE_POS[src], NODE_POS[dst]
-            p1 = _control_point(src, dst, p0, p2)
-            xs, ys = _quadratic_bezier(p0, p1, p2, n_pts=21)
+            xs, ys = _chord(src, dst)
             is_hi = highlight_edge == (src, dst) and highlight_kind in ("add", "orient")
             col = COLORS["found"] if is_hi else COLORS["truth"]
             fig.add_trace(
                 go.Scatter(
-                    x=xs[2:-2], y=ys[2:-2], mode="lines",
+                    x=xs, y=ys, mode="lines",
                     line=dict(color=col, width=3.6 if is_hi else 2.5),
                     hoverinfo="text", text=f"{src} → {dst}",
                     showlegend=False,
                 )
             )
             fig.add_annotation(
-                x=xs[-3], y=ys[-3], ax=xs[-5], ay=ys[-5],
+                x=xs[-1], y=ys[-1], ax=xs[-3], ay=ys[-3],
                 xref="x", yref="y", axref="x", ayref="y",
                 showarrow=True, arrowhead=3, arrowsize=1.3,
                 arrowwidth=2.4 if is_hi else 1.9, arrowcolor=col,
             )
 
     # Highlighted edge currently being tested or removed
-    if highlight_edge is not None and highlight_edge[0] in NODE_POS and highlight_edge[1] in NODE_POS:
+    if highlight_edge is not None and highlight_edge[0] in POS and highlight_edge[1] in POS:
         src, dst = highlight_edge
-        p0, p2 = NODE_POS[src], NODE_POS[dst]
-        p1 = _control_point(src, dst, p0, p2)
-        xs, ys = _quadratic_bezier(p0, p1, p2, n_pts=21)
+        xs, ys = _chord(src, dst)
         if highlight_kind == "remove":
             fig.add_trace(
                 go.Scatter(
-                    x=xs[2:-2], y=ys[2:-2], mode="lines",
+                    x=xs, y=ys, mode="lines",
                     line=dict(color=COLORS["wrong"], width=3.5, dash="dot"),
                     hoverinfo="text", text=f"Removed: {src} — {dst}",
                     showlegend=False,
@@ -1082,7 +1112,7 @@ def plot_teaching_graph_frame(
         elif highlight_kind == "test":
             fig.add_trace(
                 go.Scatter(
-                    x=xs[2:-2], y=ys[2:-2], mode="lines",
+                    x=xs, y=ys, mode="lines",
                     line=dict(color=COLORS["chain"], width=3.6, dash="dash"),
                     hoverinfo="text", text=f"Testing: {src} → {dst}",
                     showlegend=False,
@@ -1091,7 +1121,7 @@ def plot_teaching_graph_frame(
 
     # Nodes (conditioning set highlighted in UGent yellow)
     for var in variables:
-        x, y = NODE_POS[var]
+        x, y = POS[var]
         in_z = var in cond_set
         fig.add_trace(
             go.Scatter(
@@ -1110,15 +1140,13 @@ def plot_teaching_graph_frame(
             )
         )
 
-    xs_all = [NODE_POS[v][0] for v in variables]
-    ys_all = [NODE_POS[v][1] for v in variables]
     fig.update_layout(
         title=dict(text=title, font=dict(size=15, color=COLORS["truth"])),
-        xaxis=dict(visible=False, range=[min(xs_all) - 0.65, max(xs_all) + 0.65]),
-        yaxis=dict(visible=False, range=[min(ys_all) - 1.0, max(ys_all) + 0.55], scaleanchor="x", scaleratio=1.0),
+        xaxis=dict(visible=False, range=[-2.1, 2.1]),
+        yaxis=dict(visible=False, range=[-2.0, 2.0], scaleanchor="x", scaleratio=1.0),
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",
-        height=370,
+        height=420,
         margin=dict(l=10, r=10, t=42, b=10),
     )
     return fig
