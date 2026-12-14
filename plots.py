@@ -19,7 +19,7 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-from config import COLORS, SimSwitches
+from config import COLORS, STEP_ORDER, SimSwitches
 from scoring import ScoreSummary
 from simulate import SimResult
 from truth import TrueGraphResult, explain_cell
@@ -436,11 +436,11 @@ def plot_adjacency_matrix(
     subtitle = f"<br><sup>{caption} · Rows = cause, columns = effect</sup>" if caption else "<br><sup>Rows = cause, columns = effect</sup>"
     fig.update_layout(
         title=dict(text=f"<b>{title}</b>{subtitle}", font=dict(size=14, color=COLORS["truth"])),
-        xaxis=dict(title="Effect (column)", side="top", tickfont=dict(size=12)),
+        xaxis=dict(title=dict(text="Effect (column)", standoff=4), side="top", tickfont=dict(size=12)),
         yaxis=dict(title="Cause (row)", autorange="reversed", tickfont=dict(size=12)),
         plot_bgcolor="#D9E2EC",
         paper_bgcolor="#FFFFFF",
-        margin=dict(l=48, r=16, t=82, b=16),
+        margin=dict(l=48, r=16, t=118, b=16),
         height=height,
     )
     return fig
@@ -584,7 +584,7 @@ def plot_f1_bar_chart(scores: Dict[str, ScoreSummary]) -> go.Figure:
             line_dash="dash",
             line_color=COLORS["wrong"],
             annotation_text=f"Baseline: all (F1={base_all.f1_strict:.2f})",
-            annotation_position="top right",
+            annotation_position="top left",
         )
     if base_empty is not None:
         fig.add_hline(
@@ -615,6 +615,8 @@ def plot_cross_step_f1(summary_df: pd.DataFrame, steps: Optional[List[str]] = No
         df = df[df["step_id"].isin(steps)]
     else:
         steps = list(dict.fromkeys(df["step_id"].tolist()))
+    # Always show steps in preset order (1, 2, 2b, 3a, ...), not in the order traces first mention them.
+    steps = sorted(steps, key=lambda s: STEP_ORDER.index(s) if s in STEP_ORDER else len(STEP_ORDER))
 
     palette = [
         COLORS["found"],
@@ -661,7 +663,7 @@ def plot_cross_step_f1(summary_df: pd.DataFrame, steps: Optional[List[str]] = No
 
     fig.update_layout(
         title=dict(text="F1 Strict Across Steps (20-seed mean ± 95% CI)", font=dict(size=16, color=COLORS["truth"])),
-        xaxis=dict(title="Step preset", type="category"),
+        xaxis=dict(title="Step preset", type="category", categoryorder="array", categoryarray=steps),
         yaxis=dict(title="F1 strict", range=[-0.03, 1.08]),
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",

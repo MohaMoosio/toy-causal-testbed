@@ -156,6 +156,8 @@ def diagnose_broken_assumption(method_name: str, switches: Any) -> str:
             reasons.append("binary threshold alarm a breaks linear-Gaussian VAR assumptions")
         if switches.F10_nonstationary:
             reasons.append("start-up ramp (F10) violates VAR stationarity")
+        if switches.F9_mult_nonlin:
+            reasons.append("the multiplicative h -> T effect (F9) has zero linear correlation, so a linear VAR cannot see it")
     elif method_name == "VAR-LiNGAM":
         if switches.noise_type == "gaussian":
             reasons.append("Gaussian noise makes lag-0 LiNGAM orientation unreliable")
@@ -166,6 +168,10 @@ def diagnose_broken_assumption(method_name: str, switches: Any) -> str:
         if switches.F10_nonstationary:
             reasons.append("start-up ramp (F10) violates stationarity")
     elif method_name in ("PCMCI+", "LPCMCI"):
+        if switches.controller_closed and method_name == "PCMCI+":
+            reasons.append("in the closed loop, v looks redundant once T's own past is known, so the greedy phase-1 pruning can drop the true v -> T arrow")
+        if switches.F9_mult_nonlin:
+            reasons.append("the multiplicative h -> T effect (F9) is invisible to the linear ParCorr test")
         if switches.F1_transport_delay and switches.delay_d > 3:
             reasons.append(f"transport delay d={switches.delay_d} exceeds tau_max=3")
         if switches.disturbance_on and switches.hide_h and method_name == "PCMCI+":

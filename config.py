@@ -398,7 +398,7 @@ STEP_METADATA: Dict[str, Dict[str, Any]] = {
     "2b": {
         "name": "Slow logger",
         "adds": "Subsampling by factor k = 5: the machine runs fast, but the data logger only keeps every 5th sample.",
-        "watch_for": "Lag-1 physical effects collapse into same-time correlations. Granger only checks lags >= 1 and misses them; PCMCI+ needs contemporaneous links.",
+        "watch_for": "Lag-1 physical effects collapse into same-time correlations. Granger only looks at lags >= 1, so it still finds the arrows but adds extra chain and wrong ones (F1 0.72 -> 0.59); PCMCI+ tests same-time links and copes better (0.995 -> 0.83).",
         "switches": dict(step_id="2b", sampling_factor=5),
         "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "Baseline: all", "Baseline: empty"],
     },
@@ -419,14 +419,14 @@ STEP_METADATA: Dict[str, Dict[str, Any]] = {
     "3b-strong": {
         "name": "Hidden common cause (strong/fast h)",
         "adds": "Stronger, faster hidden disturbance h (g=1.0, a_h=0.70) pushes both v and w so lagged conditioning on v,w cannot absorb h.",
-        "watch_for": "Now even PCMCI+ is strongly confounded between v and w; compare directly against mild Step 3b (g=0.5, a_h=0.95).",
+        "watch_for": "Granger and VAR-LiNGAM still draw false v-w arrows. PCMCI+ does not commit to a false arrow: it marks v-w as undecided (about 2 marks per run), and LPCMCI/FCI flag the confounding explicitly. Compare with mild Step 3b (g=0.5, a_h=0.95).",
         "switches": dict(step_id="3b-strong", disturbance_on=True, hide_h=True, g=1.0, a_h=0.70),
         "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "LPCMCI", "FCI", "Baseline: all", "Baseline: empty"],
     },
     "4": {
         "name": "Close the controller loop",
         "adds": "Incremental PI controller feeds y back to c (plus actuator noise sigma_c=0.02), creating the cycle T -> y -> c -> w -> T.",
-        "watch_for": "Feedback links almost everything, making learned graphs dense with reverse arrows. The controller also hides tension shifts while moving c strongly.",
+        "watch_for": "Feedback links the loop variables, so methods add chain arrows around the loop (yellow). The controller also hides tension shifts while moving c strongly, and PCMCI+ drops the true v -> T arrow in most runs (see the report, Step 4 investigation).",
         "switches": dict(step_id="4", controller_closed=True),
         "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "LPCMCI", "Baseline: all", "Baseline: empty"],
     },
@@ -440,7 +440,7 @@ STEP_METADATA: Dict[str, Dict[str, Any]] = {
     "4b-hidden": {
         "name": "Feedforward cancels (w, c hidden)",
         "adds": "Step 4b with the cancelling path (w and c) unrecorded, leaving only u, v, T, y observed.",
-        "watch_for": "Without w and c to condition on, the direct v -> T arrow and the hidden cancelling path merge into the near-zero total effect, so even multivariate methods lose or weaken v -> T.",
+        "watch_for": "The total effect of v on T is near zero, yet time-series methods still find v -> T: the direct effect arrives after 1 step and the cancelling path after 3 or more, so the timing separates them. Only a method without time order would lose it.",
         "switches": dict(step_id="4b-hidden", controller_closed=True, F4_cancelling_ff=True, hide_w=True, hide_c=True),
         "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "Baseline: all", "Baseline: empty"],
     },
@@ -467,7 +467,7 @@ STEP_METADATA: Dict[str, Dict[str, Any]] = {
     "4e-nonlin": {
         "name": "Multiplicative nonlinearity (F9)",
         "adds": "Open loop with observed h modulating tension gain: 0.6*(w - v)*(1 + 0.5*h). Linear correlation between h and T is zero.",
-        "watch_for": "Linear methods (Granger, ParCorr PCMCI+) miss h -> T completely; nonlinear PCMCI+ (CMIknn) tests conditional mutual information to detect it.",
+        "watch_for": "The h -> T effect has zero linear correlation, so linear tests (Granger, ParCorr PCMCI+) cannot see it. The nonlinear CMIknn test could in principle, but with the sample size it can afford here (N = 400) it misses it too and is about 250x slower.",
         "switches": dict(
             step_id="4e-nonlin",
             controller_closed=False,
@@ -509,7 +509,7 @@ STEP_METADATA: Dict[str, Dict[str, Any]] = {
     "8": {
         "name": "Realistic",
         "adds": "Closed loop with F1 (delay), F2 (slow states), F3 (master speed s observed), F4 (feedforward), F5 (weak link), F7 (proxy y2), F8 (PLC alarm), F10 (ramp), plus hidden disturbance h.",
-        "watch_for": "Closest analogue to the real web-winding machine: every observational method degrades sharply compared to clean Step 4.",
+        "watch_for": "Closest analogue to the real web-winding machine. PCMCI+ (0.81 -> 0.71) and VAR-LiNGAM (0.68 -> 0.59) get worse than in clean Step 4; Granger keeps the same strict F1 (0.71) but draws twice as many extra arrows (SHD 5 -> 10).",
         "switches": dict(
             step_id="8",
             controller_closed=True,

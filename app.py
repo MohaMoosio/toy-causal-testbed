@@ -1050,14 +1050,14 @@ with tab_how:
                 st.rerun()
             slider_val = b4.slider(
                 "Step",
-                min_value=0,
-                max_value=max(1, n_frames - 1),
-                value=cur_idx,
-                format=f"Step %d / {n_frames - 1}",
+                min_value=1,
+                max_value=max(2, n_frames),
+                value=cur_idx + 1,
+                format=f"Step %d / {n_frames}",
             )
-            if slider_val != cur_idx:
+            if slider_val - 1 != cur_idx:
                 st.session_state["teaching_playing"] = False
-                st.session_state["teaching_step"] = slider_val
+                st.session_state["teaching_step"] = min(n_frames - 1, slider_val - 1)
                 st.rerun()
 
             frame = tr.frames[cur_idx]

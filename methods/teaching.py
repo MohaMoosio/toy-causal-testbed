@@ -71,8 +71,38 @@ def _fisher_z_test(corr_mat: np.ndarray, N: int, i: int, j: int, cond: Tuple[int
     return r, p
 
 
+def _flatten_sepsets(raw) -> List[Tuple[int, ...]]:
+    """causal-learn stores sepsets as a list of tuples, sometimes nested one level deeper."""
+    out: List[Tuple[int, ...]] = []
+    for S in raw or []:
+        if len(S) > 0 and isinstance(S[0], tuple):
+            out.extend(tuple(int(k) for k in s) for s in S)
+        else:
+            out.append(tuple(int(k) for k in S))
+    seen, uniq = set(), []
+    for S in out:
+        key = tuple(sorted(S))
+        if key not in seen:
+            seen.add(key)
+            uniq.append(key)
+    return uniq
+
+
 def trace_pc(df_obs: pd.DataFrame) -> TeachingTrace:
-    """Teaching PC algorithm (skeleton pruning -> collider orientation -> Meek rules)."""
+    """Teaching PC trace built from the *library's own* intermediate results.
+
+    Runs causal-learn's three PC phases exactly as ``causallearn.search.ConstraintBased.PC.pc``
+    does with our settings (stable skeleton, uc_rule = 0, uc_priority = 2, Meek rules), and turns
+    the differences between phases into animation frames. The final graph is therefore identical
+    to the library result by construction; the parity check stays as a safety net.
+    """
+    from copy import deepcopy
+
+    from causallearn.utils.cit import CIT
+    from causallearn.utils.PCUtils import Meek, SkeletonDiscovery, UCSepset
+
+    from methods.static_methods import _parse_causallearn_graph
+
     cfg = METHOD_CONFIG["PC"]
     alpha = float(cfg["alpha"])
     vars_list = list(df_obs.columns)
@@ -88,202 +118,185 @@ def trace_pc(df_obs: pd.DataFrame) -> TeachingTrace:
         "4. Meek propagation",
     ]
 
-    # Start with complete undirected graph
-    skel = np.ones((n, n), dtype=int)
+    cit = CIT(X, cfg["indep_test"])
+    cg1 = SkeletonDiscovery.skeleton_discovery(X, alpha, cit, stable=True, show_progress=False)
+    cg2 = UCSepset.uc_sepset(deepcopy(cg1), 2)
+    cg3 = Meek.meek(deepcopy(cg2))
+
+    skel = (cg1.G.graph != 0).astype(int)
     np.fill_diagonal(skel, 0)
-    adj = np.zeros((n, n), dtype=int)
-    sepset: Dict[Tuple[int, int], Tuple[int, ...]] = {}
+    adj1 = np.zeros((n, n), dtype=int)
+    adj2, und2 = _parse_causallearn_graph(cg2.G.graph)
+    adj3, und3 = _parse_causallearn_graph(cg3.G.graph)
+
     frames: List[TeachingFrame] = []
     all_tests: List[Dict[str, Any]] = []
-
+    full = np.ones((n, n), dtype=int)
+    np.fill_diagonal(full, 0)
     frames.append(
         TeachingFrame(
             step_num=0,
             stage_idx=0,
             caption=f"Start with a complete undirected graph over {n} variables ({n*(n-1)//2} links).",
-            adj=adj.copy(),
+            adj=adj1.copy(),
+            undecided=full.copy(),
+        )
+    )
+
+    # Phase 1: removed pairs, grouped by the size of the separating set the library used.
+    removals: List[Tuple[int, int, int, Tuple[int, ...], List[Tuple[int, ...]]]] = []
+    for i in range(n):
+        for j in range(i + 1, n):
+            if skel[i, j] == 1:
+                continue
+            seps = _flatten_sepsets(cg1.sepset[i, j])
+            if not seps:
+                continue
+            first = min(seps, key=lambda S: (len(S), S))
+            removals.append((len(first), i, j, first, seps))
+    removals.sort()
+    current = full.copy()
+    depth_seen = -1
+    for depth, i, j, Z, seps in removals:
+        if depth != depth_seen:
+            depth_seen = depth
+        r, pval = _fisher_z_test(corr, N, i, j, Z)
+        cond_names = [vars_list[k] for k in Z]
+        cond_str = ", ".join(cond_names) if cond_names else "∅ (marginal)"
+        all_tests.append(
+            {
+                "Stage": f"Prune (|Z|={depth})",
+                "Pair": f"{vars_list[i]} — {vars_list[j]}",
+                "Conditioning set": ", ".join(cond_names) if cond_names else "∅",
+                "ParCorr r": round(r, 4),
+                "p-value": round(pval, 5),
+                "Decision": "Remove edge",
+                "Other separating sets": "; ".join(
+                    "{" + ", ".join(vars_list[k] for k in S) + "}" for S in seps if S != Z
+                ),
+            }
+        )
+        current[i, j] = current[j, i] = 0
+        frames.append(
+            TeachingFrame(
+                step_num=len(frames),
+                stage_idx=1,
+                caption=(
+                    f"{vars_list[i]} and {vars_list[j]} are independent given {cond_str} "
+                    f"(r = {r:.2f}, p = {pval:.3f} > {alpha}) → remove the line."
+                ),
+                adj=adj1.copy(),
+                undecided=current.copy(),
+                highlight_edge=(vars_list[i], vars_list[j]),
+                highlight_kind="remove",
+                highlight_cond=cond_names,
+            )
+        )
+    for i in range(n):
+        for j in range(i + 1, n):
+            if skel[i, j] == 1:
+                r0, p0 = _fisher_z_test(corr, N, i, j, ())
+                all_tests.append(
+                    {
+                        "Stage": "Kept",
+                        "Pair": f"{vars_list[i]} — {vars_list[j]}",
+                        "Conditioning set": "no separating set found",
+                        "ParCorr r": round(r0, 4),
+                        "p-value": round(p0, 5),
+                        "Decision": "Keep edge",
+                        "Other separating sets": "",
+                    }
+                )
+    frames.append(
+        TeachingFrame(
+            step_num=len(frames),
+            stage_idx=1,
+            caption=f"Skeleton done: {int(skel.sum()) // 2} lines survive every independence test.",
+            adj=adj1.copy(),
             undecided=skel.copy(),
         )
     )
 
-    # Phase 1: PC-stable skeleton pruning
-    depth = 0
-    while True:
-        adj_snapshot = {i: [j for j in range(n) if skel[i, j] == 1] for i in range(n)}
-        if all(len(nb) - 1 < depth for nb in adj_snapshot.values()):
-            break
-        removed_this_depth: List[Tuple[int, int, Tuple[int, ...], float, float]] = []
-        kept_tests_this_depth = 0
-
-        for i in range(n):
-            for j in range(i + 1, n):
-                if skel[i, j] == 0:
-                    continue
-                nb_i = [k for k in adj_snapshot[i] if k != j]
-                nb_j = [k for k in adj_snapshot[j] if k != i]
-                # Test conditioning sets from neighbors of i, then j
-                tested_sets = set()
-                removed = False
-                for nb in (nb_i, nb_j):
-                    if len(nb) < depth or removed:
-                        continue
-                    for Z in combinations(nb, depth):
-                        Z_sorted = tuple(sorted(Z))
-                        if Z_sorted in tested_sets:
-                            continue
-                        tested_sets.add(Z_sorted)
-                        r, p = _fisher_z_test(corr, N, i, j, Z_sorted)
-                        cond_names = [vars_list[k] for k in Z_sorted]
-                        is_indep = p > alpha
-                        all_tests.append(
-                            {
-                                "Stage": f"Prune (|Z|={depth})",
-                                "Pair": f"{vars_list[i]} — {vars_list[j]}",
-                                "Conditioning set": ", ".join(cond_names) if cond_names else "∅",
-                                "ParCorr r": round(r, 4),
-                                "p-value": round(p, 5),
-                                "Decision": "Remove edge" if is_indep else "Keep edge",
-                            }
-                        )
-                        if is_indep:
-                            skel[i, j] = skel[j, i] = 0
-                            sepset[(i, j)] = Z_sorted
-                            sepset[(j, i)] = Z_sorted
-                            removed_this_depth.append((i, j, Z_sorted, r, p))
-                            removed = True
-                            break
-                        else:
-                            kept_tests_this_depth += 1
-
-        # Log removals (one frame per removal if <= 14 total, else grouped cleanly)
-        for i, j, Z_sorted, r, p in removed_this_depth:
-            cond_names = [vars_list[k] for k in Z_sorted]
-            cond_str = ", ".join(cond_names) if cond_names else "∅ (marginal)"
-            frames.append(
-                TeachingFrame(
-                    step_num=len(frames),
-                    stage_idx=1,
-                    caption=(
-                        f"{vars_list[i]} and {vars_list[j]} are independent given {cond_str} "
-                        f"(r = {r:.2f}, p = {p:.3f}) → remove the line."
-                    ),
-                    adj=adj.copy(),
-                    undecided=skel.copy(),
-                    highlight_edge=(vars_list[i], vars_list[j]),
-                    highlight_kind="remove",
-                    highlight_cond=cond_names,
-                )
+    # Phase 2: colliders, from the library's uc_sepset result.
+    new_dir = [(i, k) for i in range(n) for k in range(n) if adj2[i, k] == 1]
+    by_target: Dict[int, List[int]] = {}
+    for i, k in new_dir:
+        by_target.setdefault(k, []).append(i)
+    adj_step = adj1.copy()
+    und_step = skel.copy()
+    for k, parents in sorted(by_target.items()):
+        for i in parents:
+            adj_step[i, k] = 1
+            und_step[i, k] = und_step[k, i] = 0
+        names = [vars_list[i] for i in parents]
+        frames.append(
+            TeachingFrame(
+                step_num=len(frames),
+                stage_idx=2,
+                caption=(
+                    f"Collider at {vars_list[k]}: {' and '.join(names)} are not adjacent and "
+                    f"{vars_list[k]} is not in their separating set → orient "
+                    + " → ".join([", ".join(names), vars_list[k]])
+                    + "."
+                ),
+                adj=adj_step.copy(),
+                undecided=und_step.copy(),
+                highlight_edge=(names[0], vars_list[k]),
+                highlight_kind="orient",
+                highlight_cond=names[1:],
             )
-        if not removed_this_depth and kept_tests_this_depth > 0:
-            frames.append(
-                TeachingFrame(
-                    step_num=len(frames),
-                    stage_idx=1,
-                    caption=f"Level |Z| = {depth}: tested {kept_tests_this_depth} remaining pairs — all stay dependent (p ≤ {alpha}).",
-                    adj=adj.copy(),
-                    undecided=skel.copy(),
-                )
+        )
+    if not by_target:
+        frames.append(
+            TeachingFrame(
+                step_num=len(frames),
+                stage_idx=2,
+                caption="No unshielded collider found: nothing can be oriented from independence tests alone.",
+                adj=adj2.copy(),
+                undecided=und2.copy(),
             )
-        depth += 1
+        )
+    # Sync to the exact library state after phase 2 (covers conflict resolution).
+    adj_step, und_step = adj2.copy(), und2.copy()
 
-    # Phase 2: Orient unshielded colliders (v-structures: i -> k <- j)
-    undec = skel.copy()
-    for k in range(n):
-        nbrs = [i for i in range(n) if skel[i, k] == 1]
-        for idx_a in range(len(nbrs)):
-            for idx_b in range(idx_a + 1, len(nbrs)):
-                i, j = nbrs[idx_a], nbrs[idx_b]
-                if skel[i, j] == 1:
-                    continue  # shielded
-                if k not in sepset.get((i, j), ()):
-                    adj[i, k] = 1
-                    adj[j, k] = 1
-                    undec[i, k] = undec[k, i] = 0
-                    undec[j, k] = undec[k, j] = 0
-                    frames.append(
-                        TeachingFrame(
-                            step_num=len(frames),
-                            stage_idx=2,
-                            caption=(
-                                f"Unshielded triple {vars_list[i]} — {vars_list[k]} — {vars_list[j]} with "
-                                f"{vars_list[k]} ∉ sep({vars_list[i]}, {vars_list[j]}) → orient collider "
-                                f"{vars_list[i]} → {vars_list[k]} ← {vars_list[j]}."
-                            ),
-                            adj=adj.copy(),
-                            undecided=undec.copy(),
-                            highlight_edge=(vars_list[i], vars_list[k]),
-                            highlight_kind="orient",
-                            highlight_cond=[vars_list[j]],
-                        )
-                    )
-
-    # Phase 3: Meek rules R1-R3
-    changed = True
-    while changed:
-        changed = False
-        # R1: i -> j — k and i not adjacent to k  =>  j -> k
-        for j in range(n):
-            for k in range(n):
-                if undec[j, k] == 0:
-                    continue
-                for i in range(n):
-                    if adj[i, j] == 1 and adj[j, i] == 0 and skel[i, k] == 0:
-                        adj[j, k] = 1
-                        undec[j, k] = undec[k, j] = 0
-                        changed = True
-                        frames.append(
-                            TeachingFrame(
-                                step_num=len(frames),
-                                stage_idx=3,
-                                caption=(
-                                    f"Meek R1: {vars_list[i]} → {vars_list[j]} — {vars_list[k]} "
-                                    f"(no new collider allowed) → orient {vars_list[j]} → {vars_list[k]}."
-                                ),
-                                adj=adj.copy(),
-                                undecided=undec.copy(),
-                                highlight_edge=(vars_list[j], vars_list[k]),
-                                highlight_kind="orient",
-                                highlight_cond=[vars_list[i]],
-                            )
-                        )
-                        break
-        # R2: i -> k -> j and i — j  =>  i -> j
-        for i in range(n):
-            for j in range(n):
-                if undec[i, j] == 0:
-                    continue
-                for k in range(n):
-                    if adj[i, k] == 1 and adj[k, j] == 1:
-                        adj[i, j] = 1
-                        undec[i, j] = undec[j, i] = 0
-                        changed = True
-                        frames.append(
-                            TeachingFrame(
-                                step_num=len(frames),
-                                stage_idx=3,
-                                caption=f"Meek R2 (no cycle): {vars_list[i]} → {vars_list[k]} → {vars_list[j]} → orient {vars_list[i]} → {vars_list[j]}.",
-                                adj=adj.copy(),
-                                undecided=undec.copy(),
-                                highlight_edge=(vars_list[i], vars_list[j]),
-                                highlight_kind="orient",
-                            )
-                        )
-                        break
+    # Phase 3: Meek propagation, from the library's meek result.
+    meek_new = [(j, k) for j in range(n) for k in range(n) if adj3[j, k] == 1 and adj2[j, k] == 0]
+    for j, k in meek_new:
+        adj_step[j, k] = 1
+        und_step[j, k] = und_step[k, j] = 0
+        r1 = [i for i in range(n) if adj2[i, j] == 1 and skel[i, k] == 0 and i != k]
+        r2 = [m for m in range(n) if adj3[j, m] == 1 and adj3[m, k] == 1]
+        if r1:
+            why = f"Meek R1: {vars_list[r1[0]]} → {vars_list[j]} — {vars_list[k]} and {vars_list[r1[0]]}, {vars_list[k]} not adjacent (no new collider allowed)"
+        elif r2:
+            why = f"Meek R2: {vars_list[j]} → {vars_list[r2[0]]} → {vars_list[k]} (no cycle allowed)"
+        else:
+            why = "Meek R3/R4: the only orientation that creates no new collider and no cycle"
+        frames.append(
+            TeachingFrame(
+                step_num=len(frames),
+                stage_idx=3,
+                caption=f"{why} → orient {vars_list[j]} → {vars_list[k]}.",
+                adj=adj_step.copy(),
+                undecided=und_step.copy(),
+                highlight_edge=(vars_list[j], vars_list[k]),
+                highlight_kind="orient",
+            )
+        )
 
     frames.append(
         TeachingFrame(
             step_num=len(frames),
             stage_idx=3,
             caption=(
-                f"Done: {int(adj.sum())} directed arrows and {int(undec.sum()) // 2} undirected edges "
-                f"(Markov equivalence class CPDAG)."
+                f"Done: {int(adj3.sum())} directed arrows and {int(und3.sum()) // 2} unresolved edges "
+                f"(undirected or conflicting; shown as undecided)."
             ),
-            adj=adj.copy(),
-            undecided=undec.copy(),
+            adj=adj3.copy(),
+            undecided=und3.copy(),
         )
     )
 
-    # Condense if > 26 frames by keeping first, last, all collider/Meek frames, and evenly spaced prunes
     if len(frames) > 28:
         keep_idx = {0, len(frames) - 1}
         for idx, fr in enumerate(frames):
@@ -304,8 +317,8 @@ def trace_pc(df_obs: pd.DataFrame) -> TeachingTrace:
         stages=stages,
         frames=frames,
         all_tests=all_tests,
-        final_adj=adj,
-        final_undecided=undec,
+        final_adj=adj3,
+        final_undecided=und3,
     )
 
 

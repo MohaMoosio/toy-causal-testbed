@@ -75,3 +75,22 @@ def test_teaching_kalman_step6_seed42():
     tr = trace_kalman(sim6)
     assert tr.parity_matches is True
     assert len(tr.frames) == 24
+
+
+# --- Added: parity on every preset, not only Steps 1, 2 and 5 -------------------------------
+# The app's default animation (PC) used to disagree with the library on 9 of 16 presets.
+import pytest
+from config import STEP_ORDER
+
+
+@pytest.mark.parametrize("sid", STEP_ORDER)
+def test_teaching_pc_and_granger_parity_all_presets(sid):
+    sw = get_preset_switches(sid, seed=42)
+    sim = simulate(sw)
+    lib_pc = run_method("PC", sim)
+    ok, note = check_teaching_parity(trace_pc(sim.data_obs), lib_pc.adj, lib_pc.undecided)
+    assert ok, f"Teaching PC mismatch on Step {sid}: {note}"
+    if not sw.static:
+        lib_gr = run_method("Granger", sim)
+        ok, note = check_teaching_parity(trace_granger(sim.data_obs), lib_gr.adj, lib_gr.undecided)
+        assert ok, f"Teaching Granger mismatch on Step {sid}: {note}"
