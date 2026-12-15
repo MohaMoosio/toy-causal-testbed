@@ -304,3 +304,90 @@ def explain_cell(
         return "False arrow (no directed causal path in the true system)."
 
     return "No arrow drawn and none in true direct graph."
+
+
+def true_equations_text(switches: SimSwitches, truth: TrueGraphResult) -> Dict[str, str]:
+    """Return readable plain-text ground-truth equations (rounded to 2 decimals) per variable.
+
+    Used by SINDy (Part A4) to display fitted equations side by side with true equations.
+    """
+    from config import DEFAULT_PARAMS
+
+    if switches.step_id == "csv":
+        return {}
+    eqs: Dict[str, str] = {}
+    if switches.static:
+        if "h" in truth.variables:
+            eqs["h"] = "h = e_h"
+        if "s" in truth.variables:
+            eqs["s"] = "s = e_s"
+        eqs["v_ref"] = "v_ref = s + e" if switches.F3_common_driver else "v_ref = e"
+        eqs["u"] = f"u = {DEFAULT_PARAMS['f3_u_gain']:.2f}*s + e" if switches.F3_common_driver else "u = e"
+        eqs["v"] = f"v = {DEFAULT_PARAMS['static_b_vref_v']:.2f}*v_ref" + (f" + {switches.g:.2f}*h" if switches.disturbance_on else "") + " + e_v"
+        eqs["w"] = (
+            f"w = {DEFAULT_PARAMS['static_b_uw']:.2f}*u"
+            + (f" + {switches.g:.2f}*h" if switches.disturbance_on else "")
+            + (f" + {DEFAULT_PARAMS['f5_weak_gain']:.2f}*v_ref" if switches.F5_weak_link else "")
+            + " + e_w"
+        )
+        eqs["T"] = f"T = {DEFAULT_PARAMS['static_b_T']:.2f}*(w - v) + e_T"
+        eqs["y"] = "y = T + e_y"
+        return eqs
+
+    # Time-series equations (use F2-scaled effective dynamics)
+    a_v_old, a_w_old, a_T_old = DEFAULT_PARAMS["a_v"], DEFAULT_PARAMS["a_w"], DEFAULT_PARAMS["a_T"]
+    if switches.F2_strong_self_dep:
+        a_v, a_w, a_T = DEFAULT_PARAMS["f2_a_v"], DEFAULT_PARAMS["f2_a_w"], DEFAULT_PARAMS["f2_a_T"]
+        sv = (1.0 - a_v) / (1.0 - a_v_old)
+        sw_ = (1.0 - a_w) / (1.0 - a_w_old)
+        sT = (1.0 - a_T) / (1.0 - a_T_old)
+    else:
+        a_v, a_w, a_T = a_v_old, a_w_old, a_T_old
+        sv = sw_ = sT = 1.0
+
+    b_vref_v = DEFAULT_PARAMS["b_vref_v"] * sv
+    b_uw = DEFAULT_PARAMS["b_uw"] * sw_
+    b_T = DEFAULT_PARAMS["b_T"] * sT
+    g_v = float(switches.g) * sv
+    g_w = float(switches.g) * sw_
+    f5 = DEFAULT_PARAMS["f5_weak_gain"] * sw_
+    d = int(switches.delay_d) if switches.F1_transport_delay else 1
+    lag_lbl = "t" if d == 1 else f"t-{d - 1}"
+
+    if "h" in truth.variables:
+        eqs["h"] = f"h[t+1] = {switches.a_h:.2f}*h[t] + e_h"
+    if "s" in truth.variables:
+        eqs["s"] = "s[t+1] = exogenous steps" + (" + ramp" if switches.F10_nonstationary else "")
+    eqs["v_ref"] = "v_ref[t+1] = s[t+1] + trim" if switches.F3_common_driver else "v_ref[t+1] = exogenous steps"
+    eqs["v"] = f"v[t+1] = {a_v:.2f}*v[t] + {b_vref_v:.2f}*v_ref[t]" + (f" + {g_v:.2f}*h[t]" if switches.disturbance_on else "") + " + e_v"
+    eqs["w"] = (
+        f"w[t+1] = {a_w:.2f}*w[t] + {b_uw:.2f}*u[t]"
+        + (f" + {g_w:.2f}*h[t]" if switches.disturbance_on else "")
+        + (f" + {f5:.2f}*v_ref[t]" if switches.F5_weak_link else "")
+        + " + e_w"
+    )
+    if switches.controller_closed:
+        kf = (1.0 - a_w) / b_uw if switches.f4_kf is None else float(switches.f4_kf)
+        u_rhs = f"u_pi[t+1] (PI on y, Kp={switches.Kp:.2f}, Ki={switches.Ki:.3f})"
+        if switches.F3_common_driver:
+            u_rhs += f" + {DEFAULT_PARAMS['f3_u_gain']:.2f}*s[t+1]"
+        if switches.F4_cancelling_ff:
+            u_rhs += f" + {kf:.2f}*v[t]"
+        if switches.F8_alarm_logic:
+            u_rhs += f" {DEFAULT_PARAMS['f8_alarm_step']:+.2f}*a[t+1]"
+        eqs["u"] = f"u[t+1] = {u_rhs} + e_u"
+    else:
+        eqs["u"] = "u[t+1] = exogenous steps" + (f" + {DEFAULT_PARAMS['f3_u_gain']:.2f}*s[t+1]" if switches.F3_common_driver else "")
+
+    t_drive = f"{b_T:.2f}*(w[{lag_lbl}] - v[{lag_lbl}])"
+    if switches.nonlinear_tension:
+        t_drive = f"{b_T:.2f}*tanh(2*(w[{lag_lbl}] - v[{lag_lbl}]))/2"
+    if switches.F9_mult_nonlin and switches.disturbance_on:
+        t_drive += f"*(1 + {DEFAULT_PARAMS['f9_mult_coeff']:.2f}*h[t])"
+    eqs["T"] = f"T[t+1] = {a_T:.2f}*T[t] + {t_drive} + e_T"
+    eqs["y"] = "y[t+1] = T[t+1] + e_y  (instantaneous)"
+    if "y2" in truth.variables:
+        eqs["y2"] = "y2[t+1] = T[t] + e_y2"
+    if "a" in truth.variables:
+        eqs["a"] = f"a[t+1] = 1 if y[t+1] > {DEFAULT_PARAMS['f8_alarm_thresh']:.1f} else 0"
+    return eqs

@@ -233,7 +233,22 @@ def format_run_toast(run_timings: Sequence[Tuple[str, float]]) -> str:
 # ---------------------------------------------------------------------------
 METHOD_FAMILIES: List[Tuple[str, List[str]]] = [
     ("i.i.d.", ["PC", "FCI", "GES", "DirectLiNGAM"]),
-    ("Time series", ["Granger", "VAR-LiNGAM", "PCMCI+", "PCMCI+ (CMIknn)", "LPCMCI"]),
+    (
+        "Time series",
+        [
+            "Granger",
+            "VAR-LiNGAM",
+            "PCMCI+",
+            "PCMCI",
+            "PCMCI-nonlinear",
+            "PCMCI+ (CMIknn)",
+            "LPCMCI",
+            "CCM",
+            "ICP",
+            "SINDy",
+            "DYNOTEARS",
+        ],
+    ),
     (
         "Interventions",
         [

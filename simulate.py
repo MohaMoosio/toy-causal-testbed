@@ -451,6 +451,35 @@ def simulate(
         if ramp_len > 1:
             ramp[half:] = np.linspace(0.0, DEFAULT_PARAMS["f10_ramp_target"], ramp_len)
 
+    # Optional known regime changes (4 blocks of step shifts in v_ref / s / open-loop u for ICP)
+    reg_vref = np.zeros(total_len, dtype=float)
+    reg_s = np.zeros(total_len, dtype=float)
+    reg_u_open = np.zeros(total_len, dtype=float)
+    env_labels_out: Optional[np.ndarray] = None
+    env_source: Optional[str] = None
+    env_description: Optional[str] = None
+    if switches.regime_changes:
+        n_blk = int(DEFAULT_PARAMS["regime_n_blocks"])
+        v_shifts = DEFAULT_PARAMS["regime_vref_shifts"]
+        s_shifts = DEFAULT_PARAMS["regime_s_shifts"]
+        u_shifts = DEFAULT_PARAMS["regime_u_open_shifts"]
+        env_labels_out = np.zeros(N_out, dtype=int)
+        for blk in range(n_blk):
+            lo_o = (blk * N_out) // n_blk
+            hi_o = ((blk + 1) * N_out) // n_blk if blk < n_blk - 1 else N_out
+            env_labels_out[lo_o:hi_o] = blk
+            lo_f = b_in + lo_o * k_sub
+            hi_f = b_in + hi_o * k_sub
+            reg_vref[lo_f:hi_f] = float(v_shifts[blk % len(v_shifts)])
+            reg_s[lo_f:hi_f] = float(s_shifts[blk % len(s_shifts)])
+            reg_u_open[lo_f:hi_f] = float(u_shifts[blk % len(u_shifts)])
+        env_source = "regime_changes"
+        env_description = f"{n_blk} known regime blocks (step shifts in v_ref" + (" and s)" if switches.F3_common_driver else ", and open-loop u)" if not switches.controller_closed else ")")
+    elif switches.F10_nonstationary:
+        env_labels_out = (np.arange(N_out) >= (N_out // 2)).astype(int)
+        env_source = "F10_nonstationary"
+        env_description = "2 regimes from F10: steady state (first half) vs start-up ramp (second half)"
+
     # Build do(X) and additive step schedules in fine-time coordinates
     do_arrays: Dict[str, Tuple[int, np.ndarray]] = {}
     if do_interventions:
@@ -523,15 +552,15 @@ def simulate(
 
         # 2. Master speed reference s (F3)
         if switches.F3_common_driver:
-            s[t] = s_raw[t] + ramp[t]
+            s[t] = s_raw[t] + ramp[t] + reg_s[t]
         if "s" in do_arrays and t >= do_arrays["s"][0]:
             s[t] = do_arrays["s"][1][t]
 
         # 3. Upstream motor command v_ref
         if switches.F3_common_driver:
-            v_ref[t] = s[t] + v_ref_trim[t] + add_v_ref[t]
+            v_ref[t] = s[t] + v_ref_trim[t] + reg_vref[t] + add_v_ref[t]
         else:
-            v_ref[t] = v_ref_raw[t] + (ramp[t] if switches.F10_nonstationary else 0.0) + add_v_ref[t]
+            v_ref[t] = v_ref_raw[t] + (ramp[t] if switches.F10_nonstationary else 0.0) + reg_vref[t] + add_v_ref[t]
         if "v_ref" in do_arrays and t >= do_arrays["v_ref"][0]:
             v_ref[t] = do_arrays["v_ref"][1][t]
 
@@ -607,6 +636,7 @@ def simulate(
             u[t] = (
                 u_raw[t]
                 + (f3_gain * s[t] if switches.F3_common_driver else 0.0)
+                + reg_u_open[t]
                 + add_u[t]
             )
         if "u" in do_arrays and t >= do_arrays["u"][0]:
@@ -641,6 +671,10 @@ def simulate(
         "delay_d": d,
         "kf": kf,
     }
+    if env_labels_out is not None:
+        meta["environments"] = env_labels_out
+        meta["env_source"] = env_source
+        meta["env_description"] = env_description
     if switches.hmm_wear_on:
         meta["wear_mode"] = wear_mode[sl]
     if fault:

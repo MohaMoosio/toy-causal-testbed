@@ -194,9 +194,15 @@ _APPROX_BASE_SEC: Dict[str, float] = {
     "Granger": 0.05,
     "VAR-LiNGAM": 0.16,
     "PCMCI+": 0.45,
+    "PCMCI": 2.10,
+    "PCMCI-nonlinear": 12.0,
     "PCMCI+ (ParCorr, matched)": 0.12,
     "PCMCI+ (CMIknn)": 32.0,
     "LPCMCI": 2.4,
+    "CCM": 0.30,
+    "ICP": 0.35,
+    "SINDy": 0.04,
+    "DYNOTEARS": 0.45,
     "Event study (actuators only, placebo)": 0.35,
     "Event study (placebo)": 0.65,
     "Event study (twin, simulator only)": 0.65,
@@ -281,10 +287,12 @@ def apply_param_value(
         sw_d["sampling_factor"] = max(1, int(round(value)))
     elif param_key == "alpha":
         a_f = float(value)
-        for m in ("PC", "FCI", "Granger"):
+        for m in ("PC", "FCI", "Granger", "CCM", "ICP"):
             overrides.setdefault(m, {})["alpha"] = a_f
         for m in ("PCMCI+", "LPCMCI", "PCMCI+ (ParCorr, matched)", "PCMCI+ (CMIknn)"):
             overrides.setdefault(m, {})["pc_alpha"] = a_f
+        for m in ("PCMCI", "PCMCI-nonlinear"):
+            overrides.setdefault(m, {})["alpha_level"] = a_f
         for m in (
             "Event study (actuators only, placebo)",
             "Event study (placebo)",
@@ -295,8 +303,9 @@ def apply_param_value(
         lag_i = max(1, int(round(value)))
         overrides.setdefault("Granger", {})["maxlags"] = lag_i
         overrides.setdefault("VAR-LiNGAM", {})["lags"] = lag_i
-        for m in ("PCMCI+", "LPCMCI", "PCMCI+ (ParCorr, matched)", "PCMCI+ (CMIknn)"):
+        for m in ("PCMCI+", "PCMCI", "LPCMCI", "PCMCI+ (ParCorr, matched)", "PCMCI+ (CMIknn)", "ICP", "SINDy", "DYNOTEARS"):
             overrides.setdefault(m, {})["tau_max"] = lag_i
+        overrides.setdefault("PCMCI-nonlinear", {})["tau_max"] = min(3, lag_i)
     elif param_key == "interv_step_size":
         step_f = float(value)
         for m in (

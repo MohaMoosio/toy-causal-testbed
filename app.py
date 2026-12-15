@@ -31,12 +31,15 @@ from config import (
     DATA_DIR,
     DEFAULT_PARAMS,
     FEATURE_TOOLTIPS,
+    METHOD_CONFIG,
     METHOD_DATA_TYPE,
+    METHOD_EVIDENCE_GROUP,
     RESULTS_DIR,
     STEP_METADATA,
     STEP_ORDER,
     SimSwitches,
     get_preset_switches,
+    method_evidence_group,
     method_label,
 )
 from csv_loader import (
@@ -628,6 +631,7 @@ def _build_switches_from_ws_widgets(ws: Workspace) -> SimSwitches:
         sampling_factor=int(st.session_state[_ws_key(wid, "sw_sampling_factor")]),
         speed_sensor_noise=bool(st.session_state[_ws_key(wid, "sw_speed_sensor_noise")]),
         nonlinear_tension=bool(st.session_state[_ws_key(wid, "sw_nonlinear_tension")]),
+        regime_changes=bool(st.session_state.get(_ws_key(wid, "sw_regime_changes"), False)),
         F1_transport_delay=bool(st.session_state[_ws_key(wid, "sw_F1_transport_delay")]),
         delay_d=int(st.session_state[_ws_key(wid, "sw_delay_d")]),
         F2_strong_self_dep=bool(st.session_state[_ws_key(wid, "sw_F2_strong_self_dep")]),
@@ -952,7 +956,8 @@ def _execute_run_methods(
     timings: List[tuple[str, float]] = []
     for idx, m_name in enumerate(to_run):
         prog.progress(idx / len(to_run), text=f"Running {method_label(m_name)}...")
-        res = run_method(m_name, sim_res, interv_data=interv_data)
+        cfg_ov = ws.method_overrides.get(m_name)
+        res = run_method(m_name, sim_res, interv_data=interv_data, cfg_override=cfg_ov)
         if "interv_data" in res.extra and interv_data is None:
             interv_data = res.extra["interv_data"]
             ws.sim_interv_data = interv_data
@@ -1474,6 +1479,11 @@ else:
                 if st.session_state[_ws_key(active_id, "sw_speed_sensor_noise")]:
                     st.number_input("Speed noise sigma_m", min_value=0.0, max_value=1.0, step=0.05, format="%.3f", key=_ws_key(active_id, "sw_sigma_m"))
                 st.checkbox("Nonlinear tension tanh (EXPLORATORY)", key=_ws_key(active_id, "sw_nonlinear_tension"))
+                st.checkbox(
+                    "Regime changes (ICP environments)",
+                    key=_ws_key(active_id, "sw_regime_changes"),
+                    help=FEATURE_TOOLTIPS["regime_changes"],
+                )
 
                 st.divider()
                 st.caption("Harder dependency features (F1–F10)")
@@ -1599,6 +1609,14 @@ else:
                             m_help = f"{term_help('i.i.d.')} On time-series steps it ignores time order."
                         elif m_dtype == "i.i.d.":
                             m_help = term_help("i.i.d.")
+                        elif m_name == "ICP":
+                            m_help = "Invariant Causal Prediction across regimes. Requires regime changes, F10 ramp, or interventions; returns 'not run' otherwise."
+                        elif m_name == "CCM":
+                            m_help = "Pairwise Convergent Cross Mapping (<= 2000 samples, ~0.3 s). Cannot separate direct from indirect links — expect yellow chain arrows."
+                        elif m_name == "SINDy":
+                            m_help = "Sparse discrete-time equations (PySINDy STLSQ). Adjust threshold/degree under Method options below."
+                        elif m_name == "PCMCI-nonlinear":
+                            m_help = "Nonlinear PCMCI with GPDC (default, ~10 s) or CMIknn (~30 s), capped at N <= 1000 and tau_max <= 3."
                         elif m_dtype == "time series":
                             m_help = term_help("time series")
                         else:
@@ -1620,6 +1638,93 @@ else:
             st.caption(f"Selected ({len(selected_methods)}): {', '.join(selected_methods)}")
         else:
             st.caption("None selected — pick a family above or click ★ Recommended.")
+
+        # Per-method options for SINDy, CCM, and PCMCI-nonlinear (Part A)
+        with st.expander("Method options (SINDy · PCMCI-nonlinear · CCM)", expanded=("SINDy" in selected_methods or "PCMCI-nonlinear" in selected_methods)):
+            sindy_ov = ws.method_overrides.get("SINDy", {})
+            sindy_th = st.slider(
+                "SINDy threshold (standardised scale)",
+                min_value=0.01,
+                max_value=0.30,
+                value=float(sindy_ov.get("threshold", METHOD_CONFIG["SINDy"]["threshold"])),
+                step=0.01,
+                key=_ws_key(active_id, "opt_sindy_thresh"),
+                help="STLSQ sparsity cutoff on standardised data. The learned SINDy graph depends directly on this threshold.",
+            )
+            sindy_deg = st.radio(
+                "SINDy polynomial degree",
+                options=[1, 2],
+                index=0 if int(sindy_ov.get("degree", 1)) == 1 else 1,
+                horizontal=True,
+                key=_ws_key(active_id, "opt_sindy_deg"),
+                help="Degree 1 = linear terms; degree 2 adds quadratic & multiplicative interactions (e.g. w*h).",
+            )
+            new_sindy_ov = {"threshold": round(float(sindy_th), 3), "degree": int(sindy_deg)}
+            if new_sindy_ov != {"threshold": METHOD_CONFIG["SINDy"]["threshold"], "degree": METHOD_CONFIG["SINDy"]["degree"]}:
+                if ws.method_overrides.get("SINDy") != new_sindy_ov:
+                    ws.method_overrides["SINDy"] = new_sindy_ov
+                    ws.method_results.pop("SINDy", None)
+            elif "SINDy" in ws.method_overrides:
+                ws.method_overrides.pop("SINDy", None)
+                ws.method_results.pop("SINDy", None)
+            st.caption("Note: SINDy's graph depends directly on the standardised threshold (default 0.05).")
+
+            st.divider()
+            nl_ov = ws.method_overrides.get("PCMCI-nonlinear", {})
+            nl_test = st.radio(
+                "PCMCI-nonlinear CI test",
+                options=["GPDC", "CMIknn"],
+                index=0 if str(nl_ov.get("cond_ind_test", "GPDC")) == "GPDC" else 1,
+                horizontal=True,
+                key=_ws_key(active_id, "opt_nl_test"),
+            )
+            nl_cap = st.slider(
+                "PCMCI-nonlinear max samples (≤ 1000)",
+                min_value=200,
+                max_value=1000,
+                value=int(nl_ov.get("max_samples", METHOD_CONFIG["PCMCI-nonlinear"]["max_samples"])),
+                step=100,
+                key=_ws_key(active_id, "opt_nl_cap"),
+            )
+            nl_tau = st.slider(
+                "PCMCI-nonlinear tau_max (≤ 3)",
+                min_value=1,
+                max_value=3,
+                value=int(nl_ov.get("tau_max", METHOD_CONFIG["PCMCI-nonlinear"]["tau_max"])),
+                step=1,
+                key=_ws_key(active_id, "opt_nl_tau"),
+            )
+            new_nl_ov = {"cond_ind_test": nl_test, "max_samples": int(nl_cap), "tau_max": int(nl_tau)}
+            def_nl = {
+                "cond_ind_test": METHOD_CONFIG["PCMCI-nonlinear"]["cond_ind_test"],
+                "max_samples": METHOD_CONFIG["PCMCI-nonlinear"]["max_samples"],
+                "tau_max": METHOD_CONFIG["PCMCI-nonlinear"]["tau_max"],
+            }
+            if new_nl_ov != def_nl:
+                if ws.method_overrides.get("PCMCI-nonlinear") != new_nl_ov:
+                    ws.method_overrides["PCMCI-nonlinear"] = new_nl_ov
+                    ws.method_results.pop("PCMCI-nonlinear", None)
+            elif "PCMCI-nonlinear" in ws.method_overrides:
+                ws.method_overrides.pop("PCMCI-nonlinear", None)
+                ws.method_results.pop("PCMCI-nonlinear", None)
+
+            est_nl_s = (
+                (10.0 * (nl_cap / 500.0) ** 2.4 * (nl_tau / 2.0))
+                if nl_test == "GPDC"
+                else (32.0 * (nl_cap / 400.0) * (nl_tau / 1.0))
+            )
+            st.caption(
+                f"Estimated runtime — **PCMCI-nonlinear ({nl_test})**: ~{fmt_runtime(est_nl_s)} · "
+                f"**CCM** (≤ 2000 samples, 50 surrogates): ~0.3 s."
+            )
+
+        if "PCMCI-nonlinear" in selected_methods or "CCM" in selected_methods:
+            est_bits = []
+            if "PCMCI-nonlinear" in selected_methods:
+                est_bits.append(f"PCMCI-nonlinear ({nl_test}, N≤{nl_cap}, τ≤{nl_tau}): ~{fmt_runtime(est_nl_s)}")
+            if "CCM" in selected_methods:
+                est_bits.append("CCM (N≤2000, 50 surrogates): ~0.3 s")
+            st.info("⏱ Expected runtime: " + " · ".join(est_bits))
 
         if mismatched_iid:
             st.warning(
@@ -2298,11 +2403,18 @@ elif active_tab == "Why?":
                 n_dr = int(np.sum((done_map[m_name].adj > 0) & (done_map[m_name].undecided == 0)))
                 live_score_str = f" — <b>This run:</b> {n_dr} drawn arrows (no ground truth)"
 
+        ev_grp = method_evidence_group(m_name)
+        ev_badge = (
+            f' <span style="display:inline-block;white-space:nowrap;font-size:0.78rem;background:#EEF4FC;'
+            f'color:{COLORS["truth"]};border:1px solid #D3E1F5;border-radius:999px;padding:1px 8px;font-weight:500;">{ev_grp}</span>'
+            if ev_grp
+            else ""
+        )
         with cols_why[idx % 2]:
             st.markdown(
                 f"""
                 <div class="method-card">
-                    <h4>{method_label(m_name)}</h4>
+                    <h4>{method_label(m_name)}{ev_badge}</h4>
                     <p><b>How it works:</b> {card['how']}</p>
                     <p><b>Assumes:</b> {card['assumes']}</p>
                     <p><b>Outputs:</b> {card['outputs']}</p>
@@ -2707,6 +2819,63 @@ elif active_tab == "Graphs":
         failed = [f"{method_label(m)} ({done_map[m].notes})" for m in done_map if done_map[m].status != "done"]
         if failed:
             st.warning("Not completed: " + " | ".join(failed))
+
+        # Method-specific diagnostic panels (SINDy equations, ICP environments, CCM note)
+        if "SINDy" in done_map and done_map["SINDy"].status == "done":
+            s_ex = done_map["SINDy"].extra
+            with st.expander("SINDy fitted equations vs true equations (rounded to 2 decimals)", expanded=True):
+                st.caption(
+                    f"Threshold = **{s_ex.get('threshold', 0.05):.2f}** on standardised scale · "
+                    f"Degree = **{s_ex.get('degree', 1)}** · tau_max = **{s_ex.get('tau_max', 3)}**. "
+                    "Adjust the threshold slider in the sidebar (**Method options**) to see how sparsity changes the graph."
+                )
+                eq_rows = []
+                eq_raw = s_ex.get("equations_raw", {})
+                eq_true = s_ex.get("true_equations", {})
+                for v_nm in done_map["SINDy"].variables:
+                    eq_rows.append(
+                        {
+                            "Variable": v_nm,
+                            "SINDy fitted equation": eq_raw.get(v_nm, "—"),
+                            "True equation (truth.py)": eq_true.get(v_nm, "— (not available)"),
+                        }
+                    )
+                st.dataframe(pd.DataFrame(eq_rows), width="stretch", hide_index=True)
+
+        if "ICP" in done_map and done_map["ICP"].status == "done":
+            i_ex = done_map["ICP"].extra
+            env_u = i_ex.get("environments_used", {})
+            with st.expander("ICP environments used & per-target invariance", expanded=True):
+                st.markdown(
+                    f"**Environments used:** {env_u.get('description', '—')}  \n"
+                    f"**Counts per environment:** `{env_u.get('counts', {})}`"
+                )
+                pt_rows = []
+                for v_nm, info in i_ex.get("per_target", {}).items():
+                    if info["status"] == "no_invariant_set":
+                        par_str = "no invariant set found"
+                    else:
+                        par_str = ", ".join(info["parents"]) if info["parents"] else "∅ (no lagged parents)"
+                    pt_rows.append(
+                        {
+                            "Target": v_nm,
+                            "Invariance outcome": info["status"].replace("_", " "),
+                            "Accepted sets": info["n_accepted_sets"],
+                            "Recovered parents (intersection)": par_str,
+                            "Pre-selected candidates": ", ".join(info.get("candidates", [])),
+                        }
+                    )
+                st.dataframe(pd.DataFrame(pt_rows), width="stretch", hide_index=True)
+
+        if "CCM" in done_map and done_map["CCM"].status == "done":
+            c_ex = done_map["CCM"].extra
+            st.info(
+                f"**CCM note:** Convergent Cross Mapping is a **pairwise** dynamics-reconstruction method "
+                f"(N={c_ex.get('n_used', '?')}, {c_ex.get('n_surrogates', 50)} circular-shift surrogates, "
+                f"selected E={c_ex.get('E_by_var', {})}). Because it tests pairs in isolation, it cannot "
+                "separate direct causes from indirect paths — expect yellow chain arrows."
+            )
+
         if not_run:
             st.caption("Not run yet: " + ", ".join(not_run))
 

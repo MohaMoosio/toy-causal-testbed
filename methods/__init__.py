@@ -86,6 +86,18 @@ METHOD_CARDS: Dict[str, Dict[str, str]] = {
         "outputs": "Lagged + contemporaneous time-series graph (directed, undirected, or conflicting marks).",
         "weakness": "Misses delays > tau_max (F1), linear ParCorr misses pure multiplicative nonlinearity (F9), degraded by hidden confounders (3b) or binary logic (F8).",
     },
+    "PCMCI": {
+        "how": "Classic two-stage PCMCI (ParCorr) without the contemporaneous (+) phase: lagged PC1 parent selection (automatic pc_alpha) followed by MCI tests at lags 1..tau_max.",
+        "assumes": "Stationary linear-Gaussian time series, causal sufficiency, faithfulness, max causal lag <= tau_max.",
+        "outputs": "Directed lagged time-series graph (tau >= 1); avoids PCMCI+'s contemporaneous pruning of v -> T in closed-loop Step 4.",
+        "weakness": "Misses purely instantaneous (lag-0) arrows such as T -> y and y -> u, delays > tau_max, and pure nonlinear coupling (F9).",
+    },
+    "PCMCI-nonlinear": {
+        "how": "Nonlinear PCMCI replacing linear ParCorr with Gaussian Process Distance Correlation (GPDC, default) or CMIknn on lagged links (capped at N <= 1000, tau_max <= 3).",
+        "assumes": "Stationary time series, causal sufficiency, faithfulness, max lag <= tau_max (relaxes linearity).",
+        "outputs": "Lagged time-series graph able to detect nonlinear/multiplicative links such as h -> T in Step 4e-nonlin.",
+        "weakness": "Substantially slower than linear ParCorr (~8–15 s for GPDC, ~30 s for CMIknn) and misses purely lag-0 links.",
+    },
     "PCMCI+ (CMIknn)": {
         "how": "Nonlinear variant of PCMCI+ using k-NN Conditional Mutual Information (shuffle significance test) instead of linear ParCorr.",
         "assumes": "Stationary time series, causal sufficiency, faithfulness, max causal lag <= tau_max (relaxes linearity).",
@@ -97,6 +109,30 @@ METHOD_CARDS: Dict[str, Dict[str, str]] = {
         "assumes": "Stationary linear-Gaussian time series, faithfulness, max lag <= tau_max (relaxes causal sufficiency).",
         "outputs": "Time-series PAG marking potentially confounded links as uncertain (o-o, o->, <->).",
         "weakness": "Substantially slower on dense/feedback graphs; conservative orientation yields more undecided marks.",
+    },
+    "CCM": {
+        "how": "Convergent Cross Mapping: embeds target Y's delay manifold (E chosen in 1..6) and cross-maps to predict X; calls X -> Y if skill rises with library size (Δρ > 0.05) and beats 50 circular-shift surrogates (p < 0.05).",
+        "assumes": "Coupled deterministic/stochastic dynamical system where cause X leaves an imprint on effect Y's attractor.",
+        "outputs": "Pairwise directed graph with cross-map skill weights ρ (<= 2000 samples).",
+        "weakness": "Pairwise method — cannot separate direct causes from indirect paths, so expect yellow chain arrows; strong feedback or synchrony can produce bidirectional skill.",
+    },
+    "ICP": {
+        "how": "Invariant Causal Prediction (Peters et al., 2016): pre-selects up to 6 lagged candidates via Lasso, tests subsets up to size 3 for invariant residual equation and variance across regimes (Chow F + Levene, α = 0.05), and intersects accepted sets.",
+        "assumes": "Linear lagged structural equations that stay identical across >= 2 known regimes/environments (no direct intervention on the target itself).",
+        "outputs": "Conservative parent set (intersection of invariant subsets), or explicit 'no invariant set found' per target. Refuses to run without genuine regimes.",
+        "weakness": "Low power when regimes only shift a subset of variables (conservative intersection may leave parents undiscovered) and cannot run on stationary single-regime data.",
+    },
+    "SINDy": {
+        "how": "Sparse Identification of Nonlinear Dynamics (PySINDy STLSQ) fits discrete-time x[t+1] = Θ(x[t], ..., x[t-tau_max+1]) ξ on standardised data; draws i -> j if any non-zero term in j's equation uses i.",
+        "assumes": "Sparse polynomial dynamics (degree 1 or 2) with causal sufficiency and max lag <= tau_max.",
+        "outputs": "Explicit symbolic equations (rounded to 2 decimals) alongside the summary adjacency matrix.",
+        "weakness": "Graph sparsity depends directly on the STLSQ threshold (default 0.05 on standardised data); misses purely lag-0 mechanisms and can keep collinear proxy terms.",
+    },
+    "DYNOTEARS": {
+        "how": "Score-based continuous optimisation (L-BFGS-B augmented Lagrangian) fitting linear SVAR X_t = X_t W + X_{t-1..p} A + e with L1 sparsity and smooth acyclicity h(W) = tr(e^{W o W}) - d = 0, thresholded at 0.10.",
+        "assumes": "Stationary linear SVAR, causal sufficiency, acyclic contemporaneous effects (W), max lag <= p.",
+        "outputs": "Both lag-0 (W) and lagged (A) weighted adjacency matrices combined into a summary graph.",
+        "weakness": "Sensitive to L1 penalties and the 0.10 threshold, assumes linearity and causal sufficiency, and acyclicity on W can distort simultaneous feedback loops.",
     },
     "Event study (actuators only, placebo)": {
         "how": "Realistic machine experiment stepping only controllable actuators/setpoints (v_ref, u, T_ref) vs 50 calm placebo runs (BH-FDR).",
@@ -167,23 +203,60 @@ def diagnose_broken_assumption(method_name: str, switches: Any) -> str:
             reasons.append("hidden disturbance h violates causal sufficiency")
         if switches.F10_nonstationary:
             reasons.append("start-up ramp (F10) violates stationarity")
-    elif method_name in ("PCMCI+", "LPCMCI"):
+    elif method_name in ("PCMCI+", "PCMCI", "PCMCI-nonlinear", "LPCMCI"):
+        if switches.static:
+            reasons.append("static data has no time lags")
         if switches.controller_closed and method_name == "PCMCI+":
-            reasons.append("in the closed loop, v looks redundant once T's own past is known, so the greedy phase-1 pruning can drop the true v -> T arrow")
-        if switches.F9_mult_nonlin:
+            reasons.append("in the closed loop, v looks redundant once T's own past is known, so the greedy phase-1 pruning can drop the true v -> T arrow (classic PCMCI recovers it)")
+        if method_name in ("PCMCI", "PCMCI-nonlinear") and not switches.static:
+            reasons.append("lagged-only test (tau >= 1) cannot capture purely instantaneous lag-0 arrows like T -> y")
+        if switches.F9_mult_nonlin and method_name != "PCMCI-nonlinear":
             reasons.append("the multiplicative h -> T effect (F9) is invisible to the linear ParCorr test")
-        if switches.F1_transport_delay and switches.delay_d > 3:
-            reasons.append(f"transport delay d={switches.delay_d} exceeds tau_max=3")
-        if switches.disturbance_on and switches.hide_h and method_name == "PCMCI+":
+        if switches.F1_transport_delay and switches.delay_d > (2 if method_name == "PCMCI-nonlinear" else 3):
+            reasons.append(f"transport delay d={switches.delay_d} exceeds configured tau_max")
+        if switches.disturbance_on and switches.hide_h and method_name != "LPCMCI":
             reasons.append("hidden disturbance h violates causal sufficiency (use LPCMCI)")
         if switches.F4_cancelling_ff and switches.controller_closed:
             reasons.append("feedforward cancellation (F4) violates faithfulness for v -> T")
         if switches.F6_near_det_sensor:
             reasons.append("near-deterministic sensor (F6) breaks partial-correlation conditioning")
-        if switches.F8_alarm_logic:
+        if switches.F8_alarm_logic and method_name != "PCMCI-nonlinear":
             reasons.append("binary PLC alarm (F8) breaks linear ParCorr assumptions")
         if switches.F10_nonstationary:
             reasons.append("start-up ramp (F10) violates stationarity")
+    elif method_name == "CCM":
+        if switches.static:
+            reasons.append("static data has no delay-embedding trajectory")
+        reasons.append("pairwise cross-mapping cannot distinguish direct arrows from indirect chains (expect yellow chain arrows)")
+        if switches.controller_closed:
+            reasons.append("closed-loop feedback synchronises variables, often causing bidirectional cross-map skill")
+    elif method_name == "ICP":
+        if switches.static:
+            reasons.append("ICP here runs on lagged time-series regimes")
+        elif not (switches.regime_changes or switches.F10_nonstationary or switches.interventions_on):
+            reasons.append("no regime changes, start-up ramp, or interventions exist in this step (ICP refuses fake splits)")
+        if switches.disturbance_on and switches.hide_h:
+            reasons.append("hidden disturbance h can break residual invariance across environments")
+        if switches.F9_mult_nonlin:
+            reasons.append("multiplicative nonlinearity violates linear equation invariance")
+    elif method_name == "SINDy":
+        if switches.static:
+            reasons.append("discrete-time x[t+1] map requires time-series data")
+        if switches.F1_transport_delay and switches.delay_d > 3:
+            reasons.append(f"transport delay d={switches.delay_d} exceeds default tau_max=3")
+        if switches.disturbance_on and switches.hide_h:
+            reasons.append("hidden disturbance h creates spurious terms in fitted equations")
+        if switches.F9_mult_nonlin:
+            reasons.append("degree-1 polynomial library misses multiplicative terms (switch to degree 2)")
+    elif method_name == "DYNOTEARS":
+        if switches.static:
+            reasons.append("SVAR requires time-series data")
+        if switches.F1_transport_delay and switches.delay_d > 2:
+            reasons.append(f"transport delay d={switches.delay_d} exceeds default lag p=2")
+        if switches.disturbance_on and switches.hide_h:
+            reasons.append("hidden disturbance h violates causal sufficiency")
+        if switches.F9_mult_nonlin:
+            reasons.append("linear SVAR misses purely multiplicative h -> T coupling")
     elif method_name.startswith("Event study"):
         if switches.F4_cancelling_ff and switches.controller_closed:
             reasons.append("feedforward cancels the total effect of v on T even under intervention")

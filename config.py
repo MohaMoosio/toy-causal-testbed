@@ -5,9 +5,14 @@ and plotting colours live here so nothing is tuned ad hoc.
 """
 from __future__ import annotations
 
+import os
+import tempfile
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+# Ensure Numba disk cache uses a short temp path (avoids Windows 260-char MAX_PATH on dcor/GPDC)
+os.environ.setdefault("NUMBA_CACHE_DIR", str(Path(tempfile.gettempdir()) / "nb_c"))
 
 # ---------------------------------------------------------------------------
 # Paths (relative to this project folder, OS-agnostic via pathlib)
@@ -142,6 +147,11 @@ DEFAULT_PARAMS: Dict[str, Any] = {
     "f8_alarm_step": -0.5,     # F8 PLC step added to u[t] when a[t] == 1
     "f9_mult_coeff": 0.50,     # F9 multiplicative modulation by h
     "f10_ramp_target": 2.0,    # F10 ramp from 0 to 2 starting halfway through
+    # Regime changes for ICP (4 known blocks, step shifts in v_ref / s / open-loop u)
+    "regime_n_blocks": 4,
+    "regime_vref_shifts": (0.0, 1.5, -1.5, 0.8),
+    "regime_s_shifts": (0.0, 0.8, -1.0, 1.5),
+    "regime_u_open_shifts": (0.0, -1.2, 1.5, -0.6),
     # Length & burn-in
     "N": 5000,
     "burn_in": 200,
@@ -226,6 +236,22 @@ METHOD_CONFIG: Dict[str, Dict[str, Any]] = {
         "tau_max": 3,
         "pc_alpha": 0.01,
     },
+    "PCMCI": {
+        "cond_ind_test": "ParCorr",
+        "tau_max": 3,
+        "pc_alpha": None,      # None -> tigramite selects optimal pc_alpha automatically
+        "alpha_level": 0.05,
+    },
+    "PCMCI-nonlinear": {
+        "cond_ind_test": "GPDC",  # "GPDC" (default) or "CMIknn"
+        "tau_max": 2,             # capped <= 3
+        "max_samples": 500,       # capped <= 1000
+        "pc_alpha": 0.1,
+        "alpha_level": 0.05,
+        "knn": 0.1,
+        "shuffle_neighbors": 5,
+        "sig_samples": 30,
+    },
     "PCMCI+ (ParCorr, matched)": {
         "cond_ind_test": "ParCorr",
         "tau_max": 1,
@@ -245,6 +271,37 @@ METHOD_CONFIG: Dict[str, Dict[str, Any]] = {
         "cond_ind_test": "ParCorr",
         "tau_max": 3,
         "pc_alpha": 0.01,
+    },
+    "CCM": {
+        "E": None,             # None -> auto-selected in 1..max_E by simplex prediction skill
+        "max_E": 6,
+        "tau": 1,
+        "max_samples": 2000,
+        "n_surrogates": 50,
+        "convergence_delta": 0.05,
+        "alpha": 0.05,
+        "n_lib_sizes": 6,
+        "n_subsamples": 15,
+    },
+    "ICP": {
+        "tau_max": 3,
+        "max_candidates": 6,
+        "max_subset_size": 3,
+        "alpha": 0.05,
+    },
+    "SINDy": {
+        "tau_max": 3,
+        "degree": 1,           # 1 (linear) or 2 (quadratic)
+        "threshold": 0.05,     # on standardised scale
+        "ridge_alpha": 0.05,
+    },
+    "DYNOTEARS": {
+        "tau_max": 2,
+        "lambda_w": 0.05,
+        "lambda_a": 0.05,
+        "threshold": 0.10,
+        "max_iter": 100,
+        "h_tol": 1e-8,
     },
     "Event study (actuators only, placebo)": {
         "before_win": 20,
@@ -280,15 +337,64 @@ METHOD_DATA_TYPE: Dict[str, str] = {
     "Granger": "time series",
     "VAR-LiNGAM": "time series",
     "PCMCI+": "time series",
+    "PCMCI": "time series",
+    "PCMCI-nonlinear": "time series",
     "PCMCI+ (ParCorr, matched)": "time series",
     "PCMCI+ (CMIknn)": "time series",
     "LPCMCI": "time series",
+    "CCM": "time series",
+    "ICP": "time series",
+    "SINDy": "time series",
+    "DYNOTEARS": "time series",
     "Event study (actuators only, placebo)": "time series",
     "Event study (placebo)": "time series",
     "Event study (twin, simulator only)": "time series",
     "Baseline: all": "any",
     "Baseline: empty": "any",
 }
+
+# Evidence groups for group-aware Ensemble voting (Part A / Part B; baselines excluded -> None)
+EVIDENCE_GROUPS_ORDER: List[str] = [
+    "Conditional independence",
+    "Score / optimisation",
+    "Noise shape",
+    "Prediction",
+    "Dynamics reconstruction",
+    "Invariance",
+    "Equations",
+    "Interventions",
+]
+
+METHOD_EVIDENCE_GROUP: Dict[str, Optional[str]] = {
+    "PC": "Conditional independence",
+    "FCI": "Conditional independence",
+    "PCMCI+": "Conditional independence",
+    "PCMCI": "Conditional independence",
+    "LPCMCI": "Conditional independence",
+    "PCMCI-nonlinear": "Conditional independence",
+    "PCMCI+ (ParCorr, matched)": "Conditional independence",
+    "PCMCI+ (CMIknn)": "Conditional independence",
+    "GES": "Score / optimisation",
+    "DYNOTEARS": "Score / optimisation",
+    "DirectLiNGAM": "Noise shape",
+    "DirectLiNGAM (Gaussian)": "Noise shape",
+    "DirectLiNGAM (Laplace)": "Noise shape",
+    "VAR-LiNGAM": "Noise shape",
+    "Granger": "Prediction",
+    "CCM": "Dynamics reconstruction",
+    "ICP": "Invariance",
+    "SINDy": "Equations",
+    "Event study (actuators only, placebo)": "Interventions",
+    "Event study (placebo)": "Interventions",
+    "Event study (twin, simulator only)": "Interventions",
+    "Baseline: all": None,
+    "Baseline: empty": None,
+}
+
+
+def method_evidence_group(method_name: str) -> Optional[str]:
+    """Return the evidence group for a method, or None for baselines."""
+    return METHOD_EVIDENCE_GROUP.get(method_name)
 
 
 def method_tag(method_name: str) -> str:
@@ -328,6 +434,7 @@ class SimSwitches:
     sampling_factor: int = 1
     speed_sensor_noise: bool = False
     nonlinear_tension: bool = False
+    regime_changes: bool = False  # Step changes in v_ref & s across 4 blocks (environments for ICP; unchanged true graph)
 
     # Dependency features F1-F10 (Section 2.1b)
     F1_transport_delay: bool = False
@@ -379,6 +486,7 @@ FEATURE_TOOLTIPS: Dict[str, str] = {
     "F8_alarm_logic": "F8 On/off PLC alarm (a): binary alarm when y > 1.0 triggers -0.5 step in u; breaks Gaussian/linear assumptions.",
     "F9_mult_nonlin": "F9 Multiplicative nonlinearity: tension term scales with (1 + 0.5*h); breaks linear methods.",
     "F10_nonstationary": "F10 Non-stationarity: speed ramps from 0 to 2 halfway through the run (start-up); breaks stationarity.",
+    "regime_changes": "Regime changes (ICP environments): 4 known blocks with step shifts in v_ref and master speed s; true causal graph is unchanged.",
 }
 
 # ---------------------------------------------------------------------------
@@ -434,9 +542,9 @@ STEP_METADATA: Dict[str, Dict[str, Any]] = {
     "4": {
         "name": "Close the controller loop",
         "adds": "Incremental PI controller feeds y back to u (plus actuator noise sigma_u=0.02), creating the cycle T -> y -> u -> w -> T.",
-        "watch_for": "Feedback links the loop variables, so methods add chain arrows around the loop (yellow). The controller also hides tension shifts while moving u strongly, and PCMCI+ drops the true v -> T arrow in most runs (see the report, Step 4 investigation).",
+        "watch_for": "Feedback links the loop variables, so methods add chain arrows around the loop (yellow). The controller also hides tension shifts while moving u strongly, and PCMCI+ drops the true v -> T arrow in most runs (see the report, Step 4 investigation). Classic PCMCI (without the contemporaneous + phase) recovers v -> T in 100 % of seeds (20/20).",
         "switches": dict(step_id="4", controller_closed=True),
-        "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "LPCMCI", "Baseline: all", "Baseline: empty"],
+        "default_methods": ["Granger", "VAR-LiNGAM", "PCMCI+", "PCMCI", "LPCMCI", "Baseline: all", "Baseline: empty"],
     },
     "4b": {
         "name": "Feedforward cancels (F4)",
@@ -483,7 +591,7 @@ STEP_METADATA: Dict[str, Dict[str, Any]] = {
             hide_h=False,
             F9_mult_nonlin=True,
         ),
-        "default_methods": ["Granger", "PCMCI+", "PCMCI+ (CMIknn)", "Baseline: all", "Baseline: empty"],
+        "default_methods": ["Granger", "PCMCI+", "PCMCI-nonlinear", "PCMCI+ (CMIknn)", "Baseline: all", "Baseline: empty"],
     },
     "5": {
         "name": "Intervene",

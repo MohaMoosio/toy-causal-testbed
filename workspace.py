@@ -76,6 +76,8 @@ def summarize_switches(sw: SimSwitches, method_overrides: Optional[Dict[str, Dic
         parts.append(sw.noise_type)
     if sw.sampling_factor > 1:
         parts.append(f"k={sw.sampling_factor}")
+    if getattr(sw, "regime_changes", False):
+        parts.append("regimes=4")
     if sw.disturbance_on:
         parts.append(f"h({'hidden' if sw.hide_h else 'obs'}, g={sw.g:g})")
     hidden = [
@@ -433,6 +435,7 @@ _SETTING_LABELS: Dict[str, str] = {
     "sampling_factor": "Sampling factor k",
     "speed_sensor_noise": "Speed sensor noise",
     "nonlinear_tension": "Nonlinear tension",
+    "regime_changes": "Regime changes (ICP)",
     "F1_transport_delay": "F1: Transport delay",
     "delay_d": "Delay d",
     "F2_strong_self_dep": "F2: Slow dynamics",

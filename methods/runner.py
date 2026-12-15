@@ -7,11 +7,17 @@ from typing import Any, Dict, List, Optional
 from config import METHOD_DATA_TYPE, SimSwitches
 from methods import MethodResult, empty_method_result
 from methods.baselines import run_baseline_all, run_baseline_empty
+from methods.ccm import run_ccm
+from methods.dynotears import run_dynotears
 from methods.event_study import run_event_study
+from methods.icp import run_icp
+from methods.sindy_method import run_sindy
 from methods.static_methods import run_direct_lingam, run_fci, run_ges, run_pc
 from methods.tigramite_methods import (
     run_lpcmci,
+    run_pcmci_classic,
     run_pcmci_cmiknn,
+    run_pcmci_nonlinear,
     run_pcmci_parcorr_matched,
     run_pcmci_plus,
 )
@@ -26,8 +32,14 @@ ALL_DISCOVERY_METHODS: List[str] = [
     "Granger",
     "VAR-LiNGAM",
     "PCMCI+",
+    "PCMCI",
+    "PCMCI-nonlinear",
     "PCMCI+ (CMIknn)",
     "LPCMCI",
+    "CCM",
+    "ICP",
+    "SINDy",
+    "DYNOTEARS",
     "Event study (actuators only, placebo)",
     "Event study (placebo)",
     "Event study (twin, simulator only)",
@@ -104,6 +116,20 @@ def run_method(
                     notes="Not run: PCMCI+ [time series] requires time-series data.",
                 )
             return run_pcmci_plus(df_obs, cfg_override=cfg_override)
+        if method_name == "PCMCI":
+            if sw.static:
+                return empty_method_result(
+                    method_name, variables, status="not_applicable",
+                    notes="Not run: PCMCI [time series] requires time-series data.",
+                )
+            return run_pcmci_classic(df_obs, cfg_override=cfg_override)
+        if method_name == "PCMCI-nonlinear":
+            if sw.static:
+                return empty_method_result(
+                    method_name, variables, status="not_applicable",
+                    notes="Not run: PCMCI-nonlinear [time series] requires time-series data.",
+                )
+            return run_pcmci_nonlinear(df_obs, cfg_override=cfg_override)
         if method_name == "PCMCI+ (ParCorr, matched)":
             if sw.static:
                 return empty_method_result(
@@ -125,6 +151,34 @@ def run_method(
                     notes="Not run: LPCMCI [time series] requires time-series data.",
                 )
             return run_lpcmci(df_obs, cfg_override=cfg_override)
+        if method_name == "CCM":
+            if sw.static:
+                return empty_method_result(
+                    method_name, variables, status="not_applicable",
+                    notes="Not run: CCM [time series] requires time-series trajectories for delay embedding.",
+                )
+            return run_ccm(df_obs, seed=int(sw.seed), cfg_override=cfg_override)
+        if method_name == "ICP":
+            if sw.static:
+                return empty_method_result(
+                    method_name, variables, status="not_applicable",
+                    notes="Not run: no regime changes in this data (static preset).",
+                )
+            return run_icp(sim_res, interv_data=interv_data, cfg_override=cfg_override)
+        if method_name == "SINDy":
+            if sw.static:
+                return empty_method_result(
+                    method_name, variables, status="not_applicable",
+                    notes="Not run: SINDy [time series] fits discrete-time x[t+1] equations.",
+                )
+            return run_sindy(df_obs, switches=sw, truth=sim_res.truth, cfg_override=cfg_override)
+        if method_name == "DYNOTEARS":
+            if sw.static:
+                return empty_method_result(
+                    method_name, variables, status="not_applicable",
+                    notes="Not run: DYNOTEARS [time series] fits a lagged SVAR.",
+                )
+            return run_dynotears(df_obs, cfg_override=cfg_override)
         if method_name in ("Event study (actuators only, placebo)", "Event study (placebo)"):
             if sw.static:
                 return empty_method_result(
