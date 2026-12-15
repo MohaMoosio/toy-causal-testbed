@@ -133,6 +133,7 @@ class Workspace:
     # True while the name is the automatic "Step X — ..." name: it then follows preset changes.
     # Set to False as soon as the user renames the workspace.
     auto_named: bool = True
+    last_run_at: float = 0.0
 
     # Simulation & method state (isolated to this workspace)
     sim_result: Optional[SimResult] = None
@@ -233,6 +234,7 @@ class Workspace:
         self.sweep_results = {}
         self.stability_results = {}
         self.verify_results = {}
+        self.last_run_at = 0.0
         self.settings_changed_notice = bool(mark_settings_changed and had_data)
 
     def update_switches(self, new_switches: SimSwitches) -> bool:
@@ -733,6 +735,7 @@ def save_workspaces(
             "ws_id": ws.ws_id,
             "name": ws.name,
             "auto_named": bool(getattr(ws, "auto_named", False)),
+            "last_run_at": float(getattr(ws, "last_run_at", 0.0)),
             "kind": ws.kind,
             "has_truth": bool(ws.has_truth),
             "csv_meta": ws.csv_meta,
@@ -851,6 +854,7 @@ def load_workspaces(
             switches=sw,
             kind=settings.get("kind", "toy"),
             auto_named=bool(settings.get("auto_named", False)),
+            last_run_at=float(settings.get("last_run_at", 0.0)),
             has_truth=bool(settings.get("has_truth", True)),
             csv_meta=dict(settings.get("csv_meta", {})),
             created_at=settings.get("created_at", ""),
