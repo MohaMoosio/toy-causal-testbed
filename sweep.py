@@ -362,6 +362,7 @@ def estimate_runtime_sec(
         per_method[m] = unit * total_runs
 
     total_sec = sim_cost + sum(per_method.values())
+    measured = bool(observed_runtimes) and all(m in (observed_runtimes or {}) for m in methods)
     needs_confirm = total_sec > 120.0
     if total_sec < 60.0:
         label = f"~{total_sec:.0f} s"
@@ -373,7 +374,38 @@ def estimate_runtime_sec(
         "per_method_sec": per_method,
         "needs_confirm": needs_confirm,
         "label": label,
+        "measured": measured,
     }
+
+
+def pilot_runtime_sec(
+    base_switches: SimSwitches,
+    methods: Sequence[str],
+    param_key: Optional[str],
+    value: Any,
+    **engine_kwargs: Any,
+) -> Dict[str, float]:
+    """Time ONE real evaluation (one value, one seed) of each method on this computer.
+
+    The static estimate is a rough guess: actual speed depends on the machine, the preset
+    (closed loops and extra variables are slower) and the swept value. A single pilot run gives
+    per-method seconds that the estimator can scale by the number of runs.
+    """
+    res = run_sweep_engine(
+        base_switches,
+        methods,
+        param_key,
+        [value],
+        [int(base_switches.seed)],
+        include_baselines=False,
+        **engine_kwargs,
+    )
+    out: Dict[str, float] = {}
+    df = res.export_df() if hasattr(res, "export_df") else None
+    if df is not None and "runtime_sec" in df.columns and "method" in df.columns:
+        for m, sec in df.groupby("method")["runtime_sec"].sum().items():
+            out[str(m)] = float(sec)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -769,6 +801,13 @@ class SweepJob:
 
     def join(self, timeout: Optional[float] = None) -> None:
         self._thread.join(timeout=timeout)
+
+    def eta_sec(self) -> Optional[float]:
+        """Remaining time, extrapolated from the evaluations finished so far."""
+        done, total, _, elapsed = self.progress()
+        if done <= 0 or total <= 0:
+            return None
+        return max(0.0, elapsed / done * (total - done))
 
     def progress(self) -> Tuple[int, int, str, float]:
         with self._lock:

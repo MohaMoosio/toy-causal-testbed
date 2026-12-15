@@ -442,9 +442,16 @@ def check_implied_independences(
     n_tested = len(tests)
     n_viol = int(np.sum(reject))
     v_rate = n_viol / float(n_tested)
+    # With thousands of samples even tiny dependences are "significant", so the share of violations
+    # alone is not enough: one STRONG violation (|r| >= 0.2) almost always means a missing arrow
+    # (e.g. Granger cannot draw the same-time sensor link T -> y), and must not be reported as a mild WARN.
+    strong_r = 0.2
+    n_strong = int(sum(1 for (_, _, _, r, _), rej in zip(tests, reject) if rej and abs(r) >= strong_r))
 
     if n_viol == 0:
         status = "PASS"
+    elif n_strong > 0:
+        status = "FAIL"
     elif v_rate <= 0.10 or n_viol == 1:
         status = "WARN"
     else:
@@ -459,10 +466,13 @@ def check_implied_independences(
         check_id="implied_indep",
         title="1. Implied independences (d-separation)",
         status=status,
-        summary=f"{n_viol} / {n_tested} implied independences violated ({100*v_rate:.1f}% at BH-FDR α={alpha}).{worst_txt}",
+        summary=(
+            f"{n_viol} / {n_tested} implied independences violated ({100*v_rate:.1f}% at BH-FDR α={alpha}); "
+            f"{n_strong} strongly (|r| ≥ {strong_r}), which usually means a missing arrow.{worst_txt}"
+        ),
         meaning="A correct causal graph's implied conditional independences should hold in the data.",
         runtime_sec=dt,
-        metrics={"tested": n_tested, "violated": n_viol, "violation_rate": v_rate},
+        metrics={"tested": n_tested, "violated": n_viol, "violation_rate": v_rate, "strong_violations": n_strong},
         details_df=det_df,
         notes=notes,
     )

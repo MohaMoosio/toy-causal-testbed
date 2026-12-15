@@ -130,6 +130,9 @@ class Workspace:
     csv_meta: Dict[str, Any] = field(default_factory=dict)
     created_at: str = field(default_factory=lambda: dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     method_overrides: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # True while the name is the automatic "Step X — ..." name: it then follows preset changes.
+    # Set to False as soon as the user renames the workspace.
+    auto_named: bool = True
 
     # Simulation & method state (isolated to this workspace)
     sim_result: Optional[SimResult] = None
@@ -280,7 +283,13 @@ def create_workspace(
     default_name = f"Step {step_id} — {STEP_METADATA[step_id]['name']}" if step_id in STEP_METADATA else f"Step {step_id}"
     final_name = unique_name(name or default_name, existing_names)
     ws_id = f"ws_{uuid.uuid4().hex[:8]}"
-    return Workspace(ws_id=ws_id, name=final_name, switches=sw)
+    return Workspace(ws_id=ws_id, name=final_name, switches=sw, auto_named=(name is None))
+
+
+def auto_name_for_step(step_id: str, existing_names: Iterable[str] = ()) -> str:
+    """Automatic workspace name for a preset, made unique among the other workspaces."""
+    base = f"Step {step_id} — {STEP_METADATA[step_id]['name']}" if step_id in STEP_METADATA else f"Step {step_id}"
+    return unique_name(base, existing_names)
 
 
 def create_csv_workspace(
@@ -379,6 +388,7 @@ def rename_workspace(
     siblings = [w.name for wid, w in workspaces.items() if wid != ws_id]
     final_name = unique_name(cleaned, siblings)
     workspaces[ws_id].name = final_name
+    workspaces[ws_id].auto_named = False
     workspaces[ws_id].stamp["workspace_name"] = final_name
     return final_name
 
@@ -722,6 +732,7 @@ def save_workspaces(
         settings_payload = {
             "ws_id": ws.ws_id,
             "name": ws.name,
+            "auto_named": bool(getattr(ws, "auto_named", False)),
             "kind": ws.kind,
             "has_truth": bool(ws.has_truth),
             "csv_meta": ws.csv_meta,
@@ -839,6 +850,7 @@ def load_workspaces(
             name=restored_name,
             switches=sw,
             kind=settings.get("kind", "toy"),
+            auto_named=bool(settings.get("auto_named", False)),
             has_truth=bool(settings.get("has_truth", True)),
             csv_meta=dict(settings.get("csv_meta", {})),
             created_at=settings.get("created_at", ""),

@@ -110,12 +110,14 @@ from sweep import (
     compute_break_points,
     compute_stability_summary,
     estimate_runtime_sec,
+    pilot_runtime_sec,
     evaluate_stability_selection,
     generate_sweep_values,
 )
 from truth import TrueGraphResult, do_cut_matrix
 from verify import ALL_CHECK_IDS, CheckResult, run_verification_check
 from workspace import (
+    auto_name_for_step,
     Workspace,
     build_compare_scores,
     build_settings_diff_table,
@@ -709,6 +711,10 @@ with st.sidebar:
         if selected_step != ws.switches.step_id:
             new_preset_sw = get_preset_switches(selected_step)
             ws.update_switches(new_preset_sw)
+            if getattr(ws, "auto_named", False):
+                # Keep automatic names in step with the preset, so Compare never shows three
+                # workspaces called "Step 2 — Add time" that are really Steps 4, 4 and 8.
+                ws.name = auto_name_for_step(selected_step, [w.name for wid, w in workspaces.items() if wid != active_id])
             _sync_widget_keys_from_workspace(ws, overwrite=True, include_preset=False)
             st.rerun()
 
@@ -1151,7 +1157,8 @@ if is_csv_ws:
     st.title(f"{ws.name} — CSV Dataset ({ws.csv_meta.get('filename', 'custom')})")
 else:
     step_info = STEP_METADATA[current_switches.step_id]
-    st.title(f"{ws.name} — Step {current_switches.step_id}: {step_info['name']}")
+    _step_title = f"Step {current_switches.step_id}: {step_info['name']}"
+    st.title(_step_title if getattr(ws, "auto_named", False) else f"{ws.name} — {_step_title}")
 st.markdown(
     f'<span class="ws-meta-pill">Workspace: {ws.name} · {ws.status_label()}</span> '
     f'<span style="color:#5B6B82;font-size:0.9rem;">{ws.settings_summary()}</span>',
@@ -1160,7 +1167,9 @@ st.markdown(
 
 # Top-level 3-group navigation (remembers group & tab when switching workspaces)
 with st.container(border=True):
-    nav_c1, nav_c2 = st.columns([1.05, 2.25])
+    # Two rows (group, then tab) so long group names are never cut off on narrow screens.
+    nav_c1 = st.container()
+    nav_c2 = st.container()
     with nav_c1:
         active_group = st.segmented_control(
             "Section",
@@ -2537,10 +2546,46 @@ elif active_tab == "Sweep":
             values=grid_vals,
             n_vars_override=n_vars_ov,
         )
-        st.caption(
-            f"Estimated runtime: **{est['label']}** "
-            f"({len(grid_vals)} values × {int(sw_n_seeds)} seeds × {len(sweep_methods)} method(s))."
+        # A single timed test run on this computer replaces the rough guess (speed depends on the
+        # machine, the preset and the swept value).
+        pilot_sig = (
+            str(chosen_param), tuple(str(v) for v in grid_vals), tuple(sweep_methods),
+            str(sorted(current_switches.to_dict().items())), str(ws.method_overrides),
         )
+        pilot = ws.sweep_results.get("_pilot")
+        if pilot is not None and pilot.get("sig") == pilot_sig and sweep_methods:
+            tot = sum(pilot["sec"].get(m, 0.0) for m in sweep_methods) * len(grid_vals) * int(sw_n_seeds)
+            est = dict(est)
+            est["total_sec"] = tot
+            est["needs_confirm"] = tot > 120.0
+            est["label"] = f"~{tot:.0f} s" if tot < 60 else f"~{tot / 60.0:.1f} min"
+            est["measured"] = True
+        est_cols = st.columns([3.0, 1.2])
+        est_cols[0].caption(
+            f"Estimated runtime: **{est['label']}** "
+            f"({len(grid_vals)} values × {int(sw_n_seeds)} seeds × {len(sweep_methods)} method(s))"
+            + (" · measured on this computer" if est.get("measured") else " · rough guess: press ⏱ Time a test run for a real estimate")
+        )
+        if est_cols[1].button(
+            "⏱ Time a test run",
+            disabled=len(sweep_methods) == 0,
+            width="stretch",
+            key=_ws_key(active_id, "sweep_pilot_btn"),
+            help="Runs each chosen method once (middle grid value, one seed) and times it.",
+        ):
+            with st.spinner("Timing one test run of each method…"):
+                mid_val = grid_vals[len(grid_vals) // 2] if grid_vals else None
+                sec = pilot_runtime_sec(
+                    SimSwitches(**current_switches.to_dict()),
+                    list(sweep_methods),
+                    chosen_param,
+                    mid_val,
+                    resampling="fixed" if is_csv_ws else "seeds",
+                    base_sim_result=ws.sim_result if is_csv_ws else None,
+                    base_method_overrides=ws.method_overrides,
+                )
+            ws.sweep_results["_pilot"] = {"sig": pilot_sig, "sec": sec}
+            st.rerun()
 
         confirm_ok = True
         if est["needs_confirm"]:
@@ -2594,7 +2639,9 @@ elif active_tab == "Sweep":
     if active_job is not None:
         done_n, tot_n, status_txt, elapsed = active_job.progress()
         if active_job.is_running():
-            st.progress(min(1.0, done_n / max(1, tot_n)), text=f"{status_txt} ({done_n}/{tot_n} · {elapsed:.0f}s)")
+            eta = active_job.eta_sec()
+            eta_txt = f" · about {eta:.0f} s left" if eta is not None and eta < 90 else (f" · about {eta / 60:.1f} min left" if eta is not None else "")
+            st.progress(min(1.0, done_n / max(1, tot_n)), text=f"{status_txt} ({done_n}/{tot_n} · {elapsed:.0f}s{eta_txt})")
             time.sleep(0.25)
             st.rerun()
         else:
@@ -2818,7 +2865,37 @@ elif active_tab == "Stability":
             observed_runtimes=obs_rt,
             n_vars_override=n_vars_ov,
         )
-        st.caption(f"Estimated runtime: **{est_s['label']}** ({int(stab_n_runs)} runs × {len(stab_methods)} method(s)).")
+        stab_sig = (stab_mode, tuple(stab_methods), str(sorted(current_switches.to_dict().items())), str(ws.method_overrides))
+        s_pilot = ws.stability_results.get("_pilot")
+        if s_pilot is not None and s_pilot.get("sig") == stab_sig and stab_methods:
+            tot = sum(s_pilot["sec"].get(m, 0.0) for m in stab_methods) * int(stab_n_runs)
+            est_s = dict(est_s)
+            est_s.update(total_sec=tot, needs_confirm=tot > 120.0, measured=True,
+                         label=(f"~{tot:.0f} s" if tot < 60 else f"~{tot / 60.0:.1f} min"))
+        s_cols = st.columns([3.0, 1.2])
+        s_cols[0].caption(
+            f"Estimated runtime: **{est_s['label']}** ({int(stab_n_runs)} runs × {len(stab_methods)} method(s))"
+            + (" · measured on this computer" if est_s.get("measured") else " · rough guess: press ⏱ Time a test run for a real estimate")
+        )
+        if s_cols[1].button(
+            "⏱ Time a test run",
+            disabled=len(stab_methods) == 0,
+            width="stretch",
+            key=_ws_key(active_id, "stab_pilot_btn"),
+            help="Runs each chosen method once on one seed and times it.",
+        ):
+            with st.spinner("Timing one test run of each method…"):
+                sec = pilot_runtime_sec(
+                    SimSwitches(**current_switches.to_dict()),
+                    list(stab_methods),
+                    None,
+                    None,
+                    resampling="fixed" if is_csv_ws else "seeds",
+                    base_sim_result=ws.sim_result if is_csv_ws else None,
+                    base_method_overrides=ws.method_overrides,
+                )
+            ws.stability_results["_pilot"] = {"sig": stab_sig, "sec": sec}
+            st.rerun()
 
         stab_confirm_ok = True
         if est_s["needs_confirm"]:
@@ -2873,7 +2950,9 @@ elif active_tab == "Stability":
     if s_job is not None:
         done_n, tot_n, status_txt, elapsed = s_job.progress()
         if s_job.is_running():
-            st.progress(min(1.0, done_n / max(1, tot_n)), text=f"{status_txt} ({done_n}/{tot_n} · {elapsed:.0f}s)")
+            eta = s_job.eta_sec()
+            eta_txt = f" · about {eta:.0f} s left" if eta is not None and eta < 90 else (f" · about {eta / 60:.1f} min left" if eta is not None else "")
+            st.progress(min(1.0, done_n / max(1, tot_n)), text=f"{status_txt} ({done_n}/{tot_n} · {elapsed:.0f}s{eta_txt})")
             time.sleep(0.25)
             st.rerun()
         else:
