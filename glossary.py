@@ -112,6 +112,18 @@ GLOSSARY_ENTRIES: List[Dict[str, str]] = [
         "detail": "Sets how many past steps (t−1 … t−tau_max) PCMCI+, LPCMCI, Granger, or VAR-LiNGAM test. If the true physical delay exceeds tau_max, the arrow is missed.",
         "example": "In Step 4d (transport delay d = 4), PCMCI+ misses v → T when tau_max = 3 but recovers it at tau_max ≥ 4.",
     },
+    {
+        "term": "evidence group",
+        "short": "Family of causal methods that rely on the same statistical principle (e.g. conditional independence, noise shape, equations).",
+        "detail": "Group-aware ensemble voting gives each evidence group one vote so closely related methods (such as PCMCI and PCMCI+) do not double-count.",
+        "example": "Conditional independence (PCMCI, PCMCI+), Prediction (Granger), and Equations (SINDy) each cast one vote.",
+    },
+    {
+        "term": "ensemble",
+        "short": "Two-stage consensus graph: per-method stability filtering (τ_stab) followed by group-aware voting across methods.",
+        "detail": "Filters out random finite-sample errors by requiring arrows to survive across seeds and multiple evidence groups, while flagging direction ties as undecided (○).",
+        "example": "With k = 2 and τ_stab = 0.60, an arrow is drawn only if at least two evidence groups keep it in ≥ 60 % of seeds.",
+    },
 ]
 
 GLOSSARY_MAP: Dict[str, Dict[str, str]] = {e["term"]: e for e in GLOSSARY_ENTRIES}

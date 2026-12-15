@@ -2057,6 +2057,408 @@ def plot_stability_heatmap(
 
 
 # ---------------------------------------------------------------------------
+# Ensemble Voting Visualisations (Part B3)
+# ---------------------------------------------------------------------------
+def plot_ensemble_matrix(
+    ens_res: Any,
+    height: int = 470,
+    focus: bool = False,
+) -> go.Figure:
+    """Ensemble adjacency matrix: 'k / G' cells, vote-share intensity, truth overlay & method hover."""
+    truth: TrueGraphResult = ens_res.truth
+    has_truth: bool = bool(ens_res.has_truth)
+    vars_list = truth.variables
+    obs_vars = ens_res.variables
+    obs_idx = {v: k for k, v in enumerate(obs_vars)}
+    hidden_set = set(truth.hidden_vars)
+    n = len(vars_list)
+    G = max(1, int(ens_res.n_active_groups))
+
+    # Build full (V_all, V_all) status overlay using the exact same classifier as single methods
+    from scoring import build_drawn_only_status_matrix, build_full_status_matrix
+
+    if has_truth:
+        st_full = build_full_status_matrix(truth, ens_res.adj, ens_res.undecided)
+    else:
+        st_full = build_drawn_only_status_matrix(obs_vars, ens_res.adj, ens_res.undecided)
+
+    z = np.full((n, n), np.nan, dtype=float)
+    hover_mat = [["" for _ in range(n)] for _ in range(n)]
+    cell_annots: List[Tuple[str, str, str, str, bool]] = []
+
+    status_human = {
+        "found": "Found ✓ (true direct arrow)",
+        "chain": "Chain ⇢ (real, indirect path)",
+        "wrong": "Wrong × (false positive)",
+        "missed": "Missed (true direct arrow not selected)",
+        "undecided": "Undecided ○ (direction tie or undirected-only)",
+        "drawn": "Selected ✓ (no ground truth)",
+        "empty": "Not selected",
+    }
+
+    for i, src in enumerate(vars_list):
+        for j, dst in enumerate(vars_list):
+            if i == j:
+                hover_mat[i][j] = f"<b>{src} → {dst}</b><br>Diagonal (excluded)"
+                continue
+            if src in hidden_set or dst in hidden_set:
+                hover_mat[i][j] = f"<b>{src} → {dst}</b><br>Hidden variable (unobserved)"
+                continue
+
+            oi, oj = obs_idx[src], obs_idx[dst]
+            st = st_full[i][j] if has_truth else st_full[oi][oj]
+            is_undec = st == "undecided"
+            k_cell = int(ens_res.adj_pair_group_count[oi, oj] if is_undec else ens_res.dir_group_count[oi, oj])
+            k_rev = int(ens_res.dir_group_count[oj, oi])
+            share = float(ens_res.vote_share[oi, oj])
+            z[i, j] = share
+
+            flags = ens_res.support_flags.get((oi, oj), [])
+            star = " ★" if (ens_res.rule == "pipeline" and flags and st in ("found", "chain", "wrong", "drawn")) else ""
+
+            # Cell label: always "k/G" (plus symbol for selected/undecided/missed)
+            k_txt = f"{k_cell}/{G}"
+            if st == "found":
+                lbl = f"✓ {k_txt}{star}"
+                bold = True
+            elif st == "chain":
+                lbl = f"⇢ {k_txt}{star}"
+                bold = True
+            elif st == "wrong":
+                lbl = f"× {k_txt}{star}"
+                bold = True
+            elif st == "drawn":
+                lbl = f"✓ {k_txt}{star}"
+                bold = True
+            elif st == "undecided":
+                lbl = f"○ {k_txt}"
+                bold = True
+            elif st == "missed":
+                lbl = k_txt
+                bold = True
+            else:
+                lbl = k_txt if k_cell > 0 else ""
+                bold = False
+
+            if lbl:
+                if st == "undecided":
+                    txt_col = COLORS["truth"]
+                elif st in ("found", "drawn") and share >= 0.55:
+                    txt_col = "#FFFFFF"
+                elif share >= 0.62:
+                    txt_col = "#FFFFFF"
+                elif st == "empty":
+                    txt_col = "#64748B"
+                else:
+                    txt_col = COLORS["truth"]
+                cell_annots.append((dst, src, lbl, txt_col, bold))
+
+            # Build rich per-method hover breakdown grouped by evidence group
+            lines = [
+                f"<b>{src} → {dst}</b>",
+                f"Status: <b>{status_human.get(st, st)}</b>",
+                f"Votes ({src} → {dst}): <b>{k_cell} / {G}</b> groups ({fmt_pct(share)})",
+            ]
+            if k_rev > 0:
+                lines.append(f"Reverse votes ({dst} → {src}): <b>{k_rev} / {G}</b> groups")
+            if flags:
+                lines.append(f"Corroborated by: <b>{', '.join(flags)}</b>")
+            breakdown = ens_res.cell_breakdown.get((oi, oj), [])
+            if breakdown:
+                lines.append("────────────────────────")
+                for b in breakdown:
+                    f_pct = fmt_pct(b["f_dir"])
+                    u_note = f" · ○ {fmt_pct(b['f_undec'])}" if b["f_undec"] > 0 else ""
+                    mark = " ✓" if b["kept_dir"] else (" ○" if b["kept_undec"] else "")
+                    w_note = f" (w={b['weight']:g})" if abs(b["weight"] - 1.0) > 1e-6 else ""
+                    lines.append(
+                        f"• <b>{b['method']}</b> [{b['group']}]: {f_pct}{u_note}{mark}{w_note}"
+                    )
+            hover_mat[i][j] = "<br>".join(lines)
+
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=z,
+            x=vars_list,
+            y=vars_list,
+            zmin=0.0,
+            zmax=1.0,
+            colorscale=[
+                [0.0, "#FFFFFF"],
+                [0.25, "#E3EEFC"],
+                [0.55, "#8AB6EC"],
+                [0.82, FOUND_ACCESSIBLE_COLOR],
+                [1.0, COLORS["found"]],
+            ],
+            colorbar=dict(
+                title="Vote share",
+                tickvals=[0.0, 0.25, 0.5, 0.75, 1.0],
+                ticktext=["0 %", "25 %", "50 %", "75 %", "100 %"],
+                len=0.82,
+            ),
+            hoverinfo="text",
+            hovertext=hover_mat,
+            xgap=2,
+            ygap=2,
+        )
+    )
+
+    # Overlay cell frames for hidden, diagonal, undecided, and truth categories
+    border_w = 3.4 if focus else 2.8
+    for i, src in enumerate(vars_list):
+        for j, dst in enumerate(vars_list):
+            if src in hidden_set or dst in hidden_set:
+                fig.add_shape(
+                    type="rect",
+                    x0=j - 0.48, x1=j + 0.48, y0=i - 0.48, y1=i + 0.48,
+                    fillcolor=COLORS["hidden"],
+                    line=dict(width=0),
+                    layer="above",
+                )
+                continue
+            if i == j:
+                fig.add_shape(
+                    type="rect",
+                    x0=j - 0.48, x1=j + 0.48, y0=i - 0.48, y1=i + 0.48,
+                    fillcolor="#F4F6FA",
+                    line=dict(width=0),
+                    layer="above",
+                )
+                continue
+
+            oi, oj = obs_idx[src], obs_idx[dst]
+            st = st_full[i][j] if has_truth else st_full[oi][oj]
+            if st == "undecided":
+                fig.add_shape(
+                    type="rect",
+                    x0=j - 0.47, x1=j + 0.47, y0=i - 0.47, y1=i + 0.47,
+                    fillcolor="rgba(156, 192, 238, 0.62)",
+                    line=dict(color=FOUND_ACCESSIBLE_COLOR, width=border_w, dash="dash"),
+                    layer="above",
+                )
+            elif st == "found":
+                fig.add_shape(
+                    type="rect",
+                    x0=j - 0.47, x1=j + 0.47, y0=i - 0.47, y1=i + 0.47,
+                    fillcolor="rgba(0,0,0,0)",
+                    line=dict(color=COLORS["truth"], width=border_w + 0.4),
+                    layer="above",
+                )
+            elif st == "drawn":
+                fig.add_shape(
+                    type="rect",
+                    x0=j - 0.47, x1=j + 0.47, y0=i - 0.47, y1=i + 0.47,
+                    fillcolor="rgba(0,0,0,0)",
+                    line=dict(color=COLORS["truth"], width=border_w),
+                    layer="above",
+                )
+            elif st == "chain":
+                fig.add_shape(
+                    type="rect",
+                    x0=j - 0.47, x1=j + 0.47, y0=i - 0.47, y1=i + 0.47,
+                    fillcolor="rgba(255, 210, 0, 0.24)",
+                    line=dict(color=COLORS["chain"], width=border_w + 0.5),
+                    layer="above",
+                )
+            elif st == "wrong":
+                fig.add_shape(
+                    type="rect",
+                    x0=j - 0.47, x1=j + 0.47, y0=i - 0.47, y1=i + 0.47,
+                    fillcolor="rgba(242, 166, 94, 0.22)",
+                    line=dict(color=COLORS["wrong"], width=border_w + 0.5),
+                    layer="above",
+                )
+            elif st == "missed":
+                fig.add_shape(
+                    type="rect",
+                    x0=j - 0.47, x1=j + 0.47, y0=i - 0.47, y1=i + 0.47,
+                    fillcolor="rgba(197, 206, 218, 0.35)",
+                    line=dict(color="#64748B", width=border_w, dash="dot"),
+                    layer="above",
+                )
+
+    txt_sz = (13.0 if n <= 7 else 10.5) if focus else (11.5 if n <= 7 else 9.5)
+    for dst, src, lbl, txt_col, bold in cell_annots:
+        fig.add_annotation(
+            x=dst,
+            y=src,
+            text=f"<b>{lbl}</b>" if bold else lbl,
+            showarrow=False,
+            font=dict(size=txt_sz, color=txt_col),
+        )
+
+    rule_lbl_map = {
+        "at_least_k": f"At least k={ens_res.k_groups} / {G} groups",
+        "intersection": f"Intersection ({G} / {G} groups)",
+        "union": f"Union (≥ 1 / {G} groups)",
+        "pipeline": f"Pipeline ({G} active groups)",
+    }
+    title_main = f"Ensemble Vote Matrix — {rule_lbl_map.get(ens_res.rule, ens_res.rule)}"
+    if has_truth and ens_res.score is not None:
+        sc = ens_res.score
+        sub_txt = (
+            f"F1 strict={fmt_score(sc.f1_strict)} · F1 lenient={fmt_score(sc.f1_lenient)} · "
+            f"found {sc.found} · wrong {sc.wrong} · chain {sc.chain} · missed {sc.missed} · "
+            f"undecided {sc.undecided} · Rows = cause, cols = effect"
+        )
+    else:
+        sub_txt = (
+            f"{int(ens_res.adj.sum())} directed · {int(ens_res.undecided.sum() // 2)} undecided pairs · "
+            f"τ_stab={ens_res.tau_stab:.2f} · Rows = cause, cols = effect"
+        )
+    sub_html = _matrix_subtitle_html(sub_txt, font_px=(12.5 if focus else 11.5))
+    ex_cfg: Dict[str, Any] = dict(side="top", tickfont=dict(size=(14 if focus else 12)))
+    ey_cfg: Dict[str, Any] = dict(autorange="reversed", tickfont=dict(size=(14 if focus else 12)))
+    if focus:
+        ex_cfg["constrain"] = "domain"
+        ey_cfg.update(scaleanchor="x", scaleratio=1.0, constrain="domain")
+    fig.update_layout(
+        title=dict(
+            text=f"<b>{title_main}</b>{sub_html}",
+            font=dict(size=(16.5 if focus else 14.5), color=COLORS["truth"]),
+            y=0.97,
+            yanchor="top",
+        ),
+        xaxis=ex_cfg,
+        yaxis=ey_cfg,
+        plot_bgcolor="#F1F5F9",
+        paper_bgcolor="#FFFFFF",
+        margin=dict(l=(50 if focus else 42), r=20, t=(128 if focus else 115), b=20),
+        height=height,
+    )
+    return fig
+
+
+def plot_ensemble_f1_vs_k(
+    f1_vs_k_df: pd.DataFrame,
+    current_k: int,
+    *,
+    baseline_all_f1: Optional[float] = None,
+    has_truth: bool = True,
+    height: int = 370,
+) -> go.Figure:
+    """Explanatory plot of Ensemble F1 / Precision / Recall against k = 1..G (Part B3 & B4)."""
+    fig = go.Figure()
+    if f1_vs_k_df.empty:
+        return fig
+
+    ks = f1_vs_k_df["k"].astype(int).tolist()
+    G = int(f1_vs_k_df["G"].iloc[0]) if "G" in f1_vs_k_df.columns else max(ks)
+
+    if has_truth and f1_vs_k_df["f1_strict"].notna().any():
+        fig.add_trace(
+            go.Scatter(
+                x=ks,
+                y=f1_vs_k_df["f1_strict"].tolist(),
+                mode="lines+markers",
+                name="F1 strict",
+                line=dict(color=COLORS["truth"], width=3.0),
+                marker=dict(size=9),
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=ks,
+                y=f1_vs_k_df["f1_lenient"].tolist(),
+                mode="lines+markers",
+                name="F1 lenient",
+                line=dict(color=COLORS["found"], width=2.6),
+                marker=dict(size=8),
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=ks,
+                y=f1_vs_k_df["precision_strict"].tolist(),
+                mode="lines+markers",
+                name="Precision (strict)",
+                line=dict(color="#2E8B57", width=2.0, dash="dash"),
+                marker=dict(size=6),
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=ks,
+                y=f1_vs_k_df["recall_strict"].tolist(),
+                mode="lines+markers",
+                name="Recall (strict)",
+                line=dict(color=COLORS["wrong"], width=2.0, dash="dash"),
+                marker=dict(size=6),
+            )
+        )
+        if baseline_all_f1 is not None and np.isfinite(baseline_all_f1):
+            fig.add_hline(
+                y=float(baseline_all_f1),
+                line_dash="dot",
+                line_color="#94A3B8",
+                annotation_text=f"Baseline: all ({fmt_score(baseline_all_f1)})",
+                annotation_position="bottom right",
+                annotation_font=dict(size=11, color="#64748B"),
+            )
+        y_title = "Score (0–1)"
+        y_range = [-0.04, 1.08]
+        title_txt = "Ensemble F1, Precision & Recall vs k (1 … G)"
+    else:
+        fig.add_trace(
+            go.Scatter(
+                x=ks,
+                y=f1_vs_k_df["n_edges"].tolist(),
+                mode="lines+markers",
+                name="Directed edges",
+                line=dict(color=COLORS["found"], width=2.8),
+                marker=dict(size=8),
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=ks,
+                y=(f1_vs_k_df["n_undecided"] / 2.0).tolist(),
+                mode="lines+markers",
+                name="Undecided pairs",
+                line=dict(color=COLORS["undecided"], width=2.2, dash="dash"),
+                marker=dict(size=7),
+            )
+        )
+        y_title = "Edge count"
+        y_range = None
+        title_txt = "Ensemble Edge Count vs k (1 … G)"
+
+    if current_k in ks:
+        fig.add_vline(
+            x=int(current_k),
+            line_dash="dot",
+            line_color=COLORS["found"],
+            line_width=1.8,
+            annotation_text=f"selected k={current_k}",
+            annotation_position="top right",
+            annotation_yshift=10,
+            annotation_font=dict(size=11.5, color=COLORS["found"]),
+        )
+    y_range = [-0.04, 1.13] if (has_truth and f1_vs_k_df["f1_strict"].notna().any()) else None
+
+    sub_html = _matrix_subtitle_html(
+        f"For explanation only — do not tune k on ground truth (default k = 2 fixed before seeing scores; G = {G} active groups)",
+        font_px=11.5,
+    )
+    fig.update_layout(
+        title=dict(
+            text=f"<b>{title_txt}</b>{sub_html}",
+            font=dict(size=15, color=COLORS["truth"]),
+            y=0.96,
+            yanchor="top",
+        ),
+        xaxis=dict(title="Minimum agreeing groups (k)", dtick=1, tickmode="linear", tick0=1),
+        yaxis=dict(title=y_title, range=y_range),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=height,
+        margin=dict(l=52, r=24, t=82, b=76),
+        legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="left", x=0.0),
+    )
+    return fig
+
+
+# ---------------------------------------------------------------------------
 # Static Matplotlib PNG Exporters (for slides in figures/ & app downloads)
 # ---------------------------------------------------------------------------
 def _draw_mpl_status_matrix(
@@ -2256,19 +2658,20 @@ def export_compare_matrices_png_bytes(
                     ax_t.set_title(f"{ws_title} — Truth", fontsize=9.2, fontweight="bold", color=COLORS["truth"])
                     ax_t.axis("off")
 
-                res = ws.method_results.get(method_name) if ws.data_is_fresh() else None
-                if res is not None and res.status == "done" and ws.sim_result is not None:
+                res = ws.get_comparable_result(method_name) if hasattr(ws, "get_comparable_result") else (ws.method_results.get(method_name) if ws.data_is_fresh() else None)
+                if res is not None and res.status == "done":
+                    tg_m = ws.sim_result.truth if ws.sim_result is not None else ws.current_truth()
                     if getattr(ws, "has_truth", True):
-                        sc = score_graph(res.adj, ws.sim_result.truth, res.undecided)
-                        m_st = build_full_status_matrix(ws.sim_result.truth, res.adj, res.undecided)
+                        sc = score_graph(res.adj, tg_m, res.undecided)
+                        m_st = build_full_status_matrix(tg_m, res.adj, res.undecided)
                         cap = f"F1={fmt_score(sc.f1_strict)} · F={sc.found} W={sc.wrong} C={sc.chain} M={sc.missed}"
                     else:
                         from scoring import build_drawn_only_status_matrix
-                        m_st = build_drawn_only_status_matrix(ws.sim_result.truth.variables, res.adj, res.undecided)
+                        m_st = build_drawn_only_status_matrix(tg_m.variables, res.adj, res.undecided)
                         n_dr = int(np.sum((res.adj > 0) & (res.undecided == 0)))
                         n_un = int(np.sum(res.undecided > 0))
                         cap = f"{n_dr} drawn · {n_un} undecided (no truth)"
-                    _draw_mpl_status_matrix(ax_m, ws.sim_result.truth.variables, m_st, f"{ws_title}", cap)
+                    _draw_mpl_status_matrix(ax_m, tg_m.variables, m_st, f"{ws_title}", cap)
                 else:
                     ax_m.set_xlim(0, 1)
                     ax_m.set_ylim(0, 1)

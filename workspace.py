@@ -157,6 +157,7 @@ class Workspace:
     sweep_results: Dict[str, Any] = field(default_factory=dict)
     stability_results: Dict[str, Any] = field(default_factory=dict)
     verify_results: Dict[str, Any] = field(default_factory=dict)
+    ensemble_results: Dict[str, Any] = field(default_factory=dict)
 
     # Reproducibility stamp (Part B)
     stamp: Dict[str, Any] = field(default_factory=dict)
@@ -210,12 +211,31 @@ class Workspace:
         return [m for m, r in self.method_results.items() if r.status == "done"]
 
     def status_label(self) -> str:
+        has_ens = self.ensemble_results.get("latest") is not None
         if not self.data_is_fresh():
-            return "empty"
+            return "ensemble ready" if has_ens else "empty"
         n_done = len(self.done_methods())
         if n_done == 0:
+            if has_ens:
+                return "ensemble ready"
             return "CSV loaded" if self.kind == "csv" else "simulated"
-        return f"{n_done} method run" if n_done == 1 else f"{n_done} methods run"
+        base = f"{n_done} method run" if n_done == 1 else f"{n_done} methods run"
+        return f"{base} + ens" if has_ens else base
+
+    def get_comparable_result(self, method_name: str) -> Optional[MethodResult]:
+        """Return a completed MethodResult for single methods or the cached Ensemble."""
+        if method_name == "Ensemble":
+            ens = self.ensemble_results.get("latest")
+            if ens is not None and getattr(ens, "method_result", None) is not None:
+                if ens.method_result.status == "done":
+                    return ens.method_result
+            return None
+        if not self.data_is_fresh():
+            return None
+        res = self.method_results.get(method_name)
+        if res is not None and res.status == "done":
+            return res
+        return None
 
     def clear_results(self, mark_settings_changed: bool = False) -> None:
         """Clear all simulated data, method results, and caches in THIS workspace only."""
@@ -236,6 +256,7 @@ class Workspace:
         self.sweep_results = {}
         self.stability_results = {}
         self.verify_results = {}
+        self.ensemble_results = {}
         self.last_run_at = 0.0
         self.settings_changed_notice = bool(mark_settings_changed and had_data)
 
@@ -264,8 +285,15 @@ class Workspace:
         self.refresh_stamp()
 
     def score_for_method(self, method_name: str) -> Optional[ScoreSummary]:
-        """Compute ScoreSummary for a completed method in this workspace."""
-        if (not self.has_truth) or (not self.data_is_fresh()) or self.sim_result is None:
+        """Compute ScoreSummary for a completed method or Ensemble in this workspace."""
+        if not self.has_truth:
+            return None
+        if method_name == "Ensemble":
+            res = self.get_comparable_result("Ensemble")
+            if res is None:
+                return None
+            return score_graph(res.adj, self.current_truth(), res.undecided)
+        if (not self.data_is_fresh()) or self.sim_result is None:
             return None
         res = self.method_results.get(method_name)
         if res is None or res.status != "done":
@@ -542,7 +570,7 @@ def build_settings_diff_table(
 
 
 def methods_run_in_any(workspaces: Sequence[Workspace]) -> List[str]:
-    """Ordered list of methods that completed in at least one workspace."""
+    """Ordered list of methods (plus Ensemble when available) completed in at least one workspace."""
     seen = {
         m
         for ws in workspaces
@@ -550,10 +578,14 @@ def methods_run_in_any(workspaces: Sequence[Workspace]) -> List[str]:
         for m, r in ws.method_results.items()
         if r.status == "done"
     }
+    has_ens = any(ws.get_comparable_result("Ensemble") is not None for ws in workspaces)
     ordered = [m for m in ALL_DISCOVERY_METHODS if m in seen]
     for m in sorted(seen):
         if m not in ordered:
             ordered.append(m)
+    if has_ens and "Ensemble" not in ordered:
+        b_idx = next((i for i, m in enumerate(ordered) if str(m).startswith("Baseline:")), len(ordered))
+        ordered.insert(b_idx, "Ensemble")
     return ordered
 
 
@@ -585,12 +617,20 @@ def build_compare_scores(
             if not getattr(ws, "has_truth", True):
                 wide_rec[ws.name] = "no truth (CSV)"
                 continue
-            if ws.data_is_fresh() and ws.sim_result is not None:
+            if m_name == "Ensemble":
+                sc = ws.score_for_method("Ensemble")
+            elif ws.data_is_fresh() and ws.sim_result is not None:
                 if m_name in ws.method_results and ws.method_results[m_name].status == "done":
                     sc = ws.score_for_method(m_name)
                 elif include_baselines and m_name.startswith("Baseline:"):
                     bres = run_method(m_name, ws.sim_result)
                     sc = score_graph(bres.adj, ws.sim_result.truth, bres.undecided)
+            elif include_baselines and m_name.startswith("Baseline:") and ws.get_comparable_result("Ensemble") is not None:
+                tg = ws.current_truth()
+                n_o = len(tg.observed_vars)
+                b_adj = np.ones((n_o, n_o), dtype=int) if m_name == "Baseline: all" else np.zeros((n_o, n_o), dtype=int)
+                np.fill_diagonal(b_adj, 0)
+                sc = score_graph(b_adj, tg)
 
             if sc is not None:
                 long_rows.append(
@@ -639,8 +679,8 @@ def compute_two_workspace_diff(
       - "unavailable": variable not observed in at least one workspace
       - "diag":        diagonal
     """
-    res_a = ws_a.method_results.get(method_name) if ws_a.data_is_fresh() else None
-    res_b = ws_b.method_results.get(method_name) if ws_b.data_is_fresh() else None
+    res_a = ws_a.get_comparable_result(method_name)
+    res_b = ws_b.get_comparable_result(method_name)
     if res_a is None or res_a.status != "done" or res_b is None or res_b.status != "done":
         return {"ready": False, "reason": f"{method_name} must be run in both workspaces."}
 
@@ -771,6 +811,7 @@ def save_workspaces(
             "sweep_results": {k: v for k, v in ws.sweep_results.items() if k != "_job"},
             "stability_results": {k: v for k, v in ws.stability_results.items() if k != "_job"},
             "verify_results": {k: v for k, v in ws.verify_results.items() if k != "_job"},
+            "ensemble_results": {k: v for k, v in ws.ensemble_results.items() if k != "_job"},
         }
         with open(ws_dir / "state.pkl", "wb") as f:
             pickle.dump(state_payload, f, protocol=pickle.HIGHEST_PROTOCOL)
@@ -876,6 +917,7 @@ def load_workspaces(
             sweep_results=state.get("sweep_results", {}),
             stability_results=state.get("stability_results", {}),
             verify_results=state.get("verify_results", {}),
+            ensemble_results=state.get("ensemble_results", {}),
             stamp=saved_stamp,
         )
         loaded.append(ws)

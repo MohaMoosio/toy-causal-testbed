@@ -161,6 +161,14 @@ DEFAULT_PARAMS: Dict[str, Any] = {
     "bootstrap_block_len": 25,
     "sweep_default_seeds": 10,
     "stability_default_runs": 20,
+    # Ensemble defaults (Part B — fixed before looking at scores; do not tune per preset)
+    "ensemble_default_seeds": 20,
+    "ensemble_default_tau_stab": 0.60,
+    "ensemble_default_k": 2,
+    "ensemble_default_rule": "at_least_k",
+    "ensemble_default_group_aware": True,
+    "ensemble_default_group_agg": "any",
+    "ensemble_default_auto_weights": False,
     # Interventions (Step 5)
     "interv_step_size": 1.0,
     "interv_n_repeats": 30,
@@ -351,6 +359,7 @@ METHOD_DATA_TYPE: Dict[str, str] = {
     "Event study (twin, simulator only)": "time series",
     "Baseline: all": "any",
     "Baseline: empty": "any",
+    "Ensemble": "any",
 }
 
 # Evidence groups for group-aware Ensemble voting (Part A / Part B; baselines excluded -> None)
@@ -389,6 +398,7 @@ METHOD_EVIDENCE_GROUP: Dict[str, Optional[str]] = {
     "Event study (twin, simulator only)": "Interventions",
     "Baseline: all": None,
     "Baseline: empty": None,
+    "Ensemble": None,
 }
 
 

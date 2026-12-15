@@ -50,6 +50,20 @@ from csv_loader import (
     parse_truth_graph_csv,
     prepare_csv_dataset,
 )
+from ensemble import (
+    ENSEMBLE_INFO_LINE,
+    ENSEMBLE_LAG_NOTE,
+    ENSEMBLE_RULES,
+    ENSEMBLE_RULE_LABELS,
+    EnsembleResult,
+    append_ensemble_to_sweep,
+    collect_cached_stabilities,
+    combine_ensemble,
+    compute_auto_weights,
+    extract_method_stabilities_from_sweep,
+    extract_verify_and_intervention_support,
+    store_stage1_cache,
+)
 from glossary import GLOSSARY_ENTRIES, search_glossary, term_badge_html, term_help
 from methods import METHOD_CARDS, diagnose_broken_assumption
 from methods.event_study import compute_step_responses
@@ -76,6 +90,8 @@ from plots import (
     plot_confusion_matrix,
     plot_cross_step_f1,
     plot_dbn_unrolled,
+    plot_ensemble_f1_vs_k,
+    plot_ensemble_matrix,
     plot_event_shifts_frame,
     plot_f1_bar_chart,
     plot_granger_residuals_frame,
@@ -160,7 +176,7 @@ from workspace import (
 # ---------------------------------------------------------------------------
 NAV_GROUPS: Dict[str, List[str]] = {
     "Understand": ["System", "Data", "How it works", "Why?", "Bridge"],
-    "Results": ["Graphs", "Scores", "Root cause"],
+    "Results": ["Graphs", "Scores", "Ensemble", "Root cause"],
     "Compare & check": ["Compare", "Sweep", "Stability", "Verify"],
 }
 
@@ -3100,6 +3116,620 @@ elif active_tab == "Scores":
                 st.info(f"No saved discovery benchmark table for Step `{current_switches.step_id}` (see Root cause tab for Step 7).")
 
 
+elif active_tab == "Ensemble":
+    st.subheader(f"Ensemble View — {ws.name}")
+    st.markdown(
+        '<div class="ugent-banner">'
+        f"<strong>Two-stage consensus:</strong> Stage 1 measures each method's stability across runs "
+        f"(keeping arrows with frequency ≥ τ_stab); Stage 2 votes across each {term_badge_html('evidence group')}.<br>"
+        f"<strong>Important:</strong> {ENSEMBLE_INFO_LINE}<br>"
+        f"<span style='font-size:0.88rem;color:#334155;'>{ENSEMBLE_LAG_NOTE} "
+        "Defaults (<code>τ_stab = 0.60</code>, <code>k = 2</code>) are fixed before looking at scores.</span>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+    non_base_ens = [m for m in ALL_DISCOVERY_METHODS if not m.startswith("Baseline:")]
+    if is_csv_ws:
+        non_base_ens = [
+            m for m in non_base_ens
+            if not _method_disabled_reason(m) and not m.startswith("Event study")
+        ]
+    if current_switches.static:
+        avail_ens_methods = [m for m in non_base_ens if METHOD_DATA_TYPE.get(m) == "i.i.d."]
+        default_ens_methods = [m for m in ("PC", "FCI", "GES", "DirectLiNGAM") if m in avail_ens_methods]
+    else:
+        avail_ens_methods = non_base_ens
+        default_ens_methods = [
+            m for m in ("Granger", "PCMCI", "PCMCI+", "VAR-LiNGAM", "SINDy", "DYNOTEARS")
+            if m in avail_ens_methods
+        ]
+        if current_switches.step_id == "4e-nonlin" and "PCMCI-nonlinear" in avail_ens_methods:
+            default_ens_methods.append("PCMCI-nonlinear")
+        if current_switches.step_id == "5" and "Event study (placebo)" in avail_ens_methods:
+            default_ens_methods.append("Event study (placebo)")
+
+    def _ens_method_fmt(m_name: str) -> str:
+        grp = method_evidence_group(m_name) or "Other"
+        return f"{method_label(m_name)} · {grp}"
+
+    # --- Stage 1 Configuration (Stability per method) ---
+    if not pres_mode:
+        with st.container(border=True):
+            st.markdown("#### Stage 1 — Stability per method (reuses Stability cache)")
+            ec1, ec2, ec3 = st.columns([1.45, 0.85, 0.95])
+            emode_k = _ws_key(active_id, "ens_mode")
+            if is_csv_ws:
+                st.session_state[emode_k] = "bootstrap"
+                ens_mode = "bootstrap"
+                ec1.info(
+                    "Real CSV data uses **"
+                    + ("plain bootstrap (i.i.d.)" if current_switches.static else "moving-block bootstrap")
+                    + "**."
+                )
+            else:
+                st.session_state.setdefault(emode_k, "seeds")
+                ens_mode = ec1.radio(
+                    "Stage 1 resampling",
+                    options=["seeds", "bootstrap"],
+                    format_func=lambda x: (
+                        "Many seeds (independent simulations)"
+                        if x == "seeds"
+                        else ("Plain bootstrap (i.i.d.)" if current_switches.static else "Block bootstrap")
+                    ),
+                    horizontal=True,
+                    key=emode_k,
+                )
+
+            eruns_k = _ws_key(active_id, "ens_n_seeds")
+            st.session_state.setdefault(eruns_k, DEFAULT_PARAMS["ensemble_default_seeds"])
+            ens_n_seeds = int(ec2.number_input("Seeds / runs (S)", min_value=5, max_value=50, step=5, key=eruns_k))
+
+            eblk_k = _ws_key(active_id, "ens_block_len")
+            st.session_state.setdefault(eblk_k, DEFAULT_PARAMS["bootstrap_block_len"])
+            if ens_mode == "bootstrap" and not current_switches.static:
+                ens_block_len = int(ec3.number_input("Block length", min_value=5, max_value=200, step=5, key=eblk_k))
+            else:
+                ens_block_len = int(st.session_state[eblk_k])
+                ec3.caption("Seeds start at workspace seed." if ens_mode == "seeds" else "Plain row bootstrap.")
+
+            em_k = _ws_key(active_id, "ens_methods")
+            if em_k not in st.session_state:
+                st.session_state[em_k] = list(default_ens_methods)
+            else:
+                st.session_state[em_k] = [m for m in st.session_state[em_k] if m in avail_ens_methods]
+            ens_methods = st.multiselect(
+                "Methods in ensemble (grouped by evidence group; baselines excluded)",
+                options=avail_ens_methods,
+                format_func=_ens_method_fmt,
+                key=em_k,
+            )
+
+            ens_seed_list = list(range(int(current_switches.seed), int(current_switches.seed) + ens_n_seeds))
+            cached_map, missing_ens_methods = collect_cached_stabilities(
+                ws, ens_methods, ens_mode, ens_seed_list, ens_block_len
+            )
+            if ens_methods:
+                n_cached = len(cached_map)
+                n_miss = len(missing_ens_methods)
+                if n_miss == 0:
+                    st.caption(
+                        f"✅ All **{n_cached} / {len(ens_methods)}** selected method(s) are already cached "
+                        "(instant Stage 2 vote, ~0 s)."
+                    )
+                else:
+                    obs_rt = {m: r.runtime_sec for m, r in ws.method_results.items() if r.status == "done"}
+                    n_vars_ov = len(ws.sim_result.data_obs.columns) if (is_csv_ws and ws.sim_result is not None) else None
+                    est_e = estimate_runtime_sec(
+                        current_switches,
+                        missing_ens_methods,
+                        1,
+                        ens_n_seeds,
+                        observed_runtimes=obs_rt,
+                        n_vars_override=n_vars_ov,
+                    )
+                    ens_pilot_sig = (
+                        ens_mode, tuple(missing_ens_methods),
+                        str(sorted(current_switches.to_dict().items())), str(ws.method_overrides),
+                    )
+                    e_pilot = ws.ensemble_results.get("_pilot")
+                    if e_pilot is not None and e_pilot.get("sig") == ens_pilot_sig:
+                        tot = sum(e_pilot["sec"].get(m, 0.0) for m in missing_ens_methods) * ens_n_seeds
+                        est_e = dict(est_e)
+                        est_e.update(
+                            total_sec=tot,
+                            needs_confirm=tot > 120.0,
+                            measured=True,
+                            label=(f"about {tot:.0f} s" if tot < 60 else f"about {tot / 60.0:.1f} min"),
+                        )
+                    else:
+                        tot_raw = float(est_e["total_sec"])
+                        est_e = dict(est_e)
+                        est_e["label"] = f"about {tot_raw:.0f} s" if tot_raw < 60 else f"about {tot_raw / 60.0:.1f} min"
+
+                    ep1, ep2 = st.columns([3.0, 1.2])
+                    ep1.caption(
+                        f"Estimated runtime: **{est_e['label']}** "
+                        f"({n_cached} cached · {n_miss} to run × {ens_n_seeds} runs)"
+                        + (" · measured on this computer" if est_e.get("measured") else " · rough guess: press ⏱ Time a test run for a real estimate")
+                    )
+                    if ep2.button(
+                        "⏱ Time a test run",
+                        disabled=len(missing_ens_methods) == 0,
+                        width="stretch",
+                        key=_ws_key(active_id, "ens_pilot_btn"),
+                        help="Runs each uncached method once on one seed and times it.",
+                    ):
+                        with st.spinner("Timing one test run of each uncached method…"):
+                            sec = pilot_runtime_sec(
+                                SimSwitches(**current_switches.to_dict()),
+                                list(missing_ens_methods),
+                                None,
+                                None,
+                                resampling="fixed" if is_csv_ws else "seeds",
+                                base_sim_result=ws.sim_result if is_csv_ws else None,
+                                base_method_overrides=ws.method_overrides,
+                            )
+                        ws.ensemble_results["_pilot"] = {"sig": ens_pilot_sig, "sec": sec}
+                        st.rerun()
+            else:
+                est_e = {"needs_confirm": False, "label": "0 s"}
+
+            ens_confirm_ok = True
+            if missing_ens_methods and est_e.get("needs_confirm"):
+                st.warning(f"Estimated runtime is **{est_e['label']}** (> 2 minutes). Tick to confirm before running.")
+                ens_confirm_ok = st.checkbox(
+                    "Yes, run this long ensemble",
+                    value=False,
+                    key=_ws_key(active_id, "ens_confirm_long"),
+                )
+
+            e_job: SweepJob | None = ws.ensemble_results.get("_job")
+            e_running = e_job is not None and e_job.is_running()
+
+            eb_run, eb_cancel = st.columns([1.4, 1.0])
+            if eb_run.button(
+                "▶ Run ensemble",
+                type="primary",
+                disabled=(e_running or len(ens_methods) == 0 or not ens_confirm_ok),
+                width="stretch",
+                key=_ws_key(active_id, "ens_run_btn"),
+            ):
+                if len(missing_ens_methods) == 0:
+                    # Everything is already cached — assemble Stage 1 immediately
+                    ws.ensemble_results["stage1"] = {
+                        "stabilities": cached_map,
+                        "methods": list(ens_methods),
+                        "seeds": ens_seed_list,
+                        "resampling": ens_mode,
+                        "block_len": ens_block_len,
+                        "truth": current_truth,
+                        "runtime_sec": 0.0,
+                        "cancelled": False,
+                        "stamp": ws.refresh_stamp(seeds=ens_seed_list),
+                    }
+                    ws.last_run_at = time.time()
+                    st.rerun()
+                else:
+                    base_sim = ws.sim_result if data_is_fresh else None
+                    base_iv = ws.sim_interv_data if data_is_fresh else None
+                    job = SweepJob(
+                        {
+                            "base_switches": SimSwitches(**current_switches.to_dict()),
+                            "methods": list(missing_ens_methods),
+                            "param_key": None,
+                            "values": [None],
+                            "seeds": ens_seed_list,
+                            "workspace_name": ws.name,
+                            "resampling": ens_mode,
+                            "base_sim_result": base_sim,
+                            "base_interv_data": base_iv,
+                            "block_len": int(ens_block_len),
+                            "base_method_overrides": ws.method_overrides,
+                            "include_baselines": False,
+                        }
+                    )
+                    ws.ensemble_results["_job"] = job
+                    ws.ensemble_results["_job_meta"] = {
+                        "methods": list(ens_methods),
+                        "cached_map": cached_map,
+                        "seeds": ens_seed_list,
+                        "resampling": ens_mode,
+                        "block_len": ens_block_len,
+                    }
+                    job.start()
+                    st.rerun()
+
+            if e_running and e_job is not None:
+                if eb_cancel.button("⏹ Cancel", width="stretch", key=_ws_key(active_id, "ens_cancel_btn")):
+                    e_job.cancel()
+                    st.rerun()
+
+    # Live progress polling for active background Ensemble Stage 1 job
+    e_job = ws.ensemble_results.get("_job")
+    if e_job is not None:
+        done_n, tot_n, status_txt, elapsed = e_job.progress()
+        if e_job.is_running():
+            eta = e_job.eta_sec()
+            eta_txt = (
+                f" · about {eta:.0f} s left"
+                if eta is not None and eta < 90
+                else (f" · about {eta / 60:.1f} min left" if eta is not None else "")
+            )
+            st.progress(min(1.0, done_n / max(1, tot_n)), text=f"{status_txt} ({done_n}/{tot_n} · {elapsed:.0f}s{eta_txt})")
+            time.sleep(0.25)
+            st.rerun()
+        else:
+            if e_job.error:
+                st.error(f"Ensemble run failed: {e_job.error}")
+            elif e_job.result is not None:
+                jmeta = ws.ensemble_results.get("_job_meta", {})
+                fresh_stabs = extract_method_stabilities_from_sweep(e_job.result, source="fresh")
+                if not e_job.result.cancelled:
+                    store_stage1_cache(
+                        ws,
+                        fresh_stabs,
+                        jmeta.get("resampling", "seeds"),
+                        jmeta.get("seeds", e_job.result.seeds),
+                        int(jmeta.get("block_len", DEFAULT_PARAMS["bootstrap_block_len"])),
+                    )
+                merged_stabs = dict(jmeta.get("cached_map", {}))
+                merged_stabs.update(fresh_stabs)
+                ordered_stabs = {m: merged_stabs[m] for m in jmeta.get("methods", list(merged_stabs.keys())) if m in merged_stabs}
+                ws.ensemble_results["stage1"] = {
+                    "stabilities": ordered_stabs,
+                    "methods": list(ordered_stabs.keys()),
+                    "seeds": list(jmeta.get("seeds", e_job.result.seeds)),
+                    "resampling": str(jmeta.get("resampling", e_job.result.resampling)),
+                    "block_len": int(jmeta.get("block_len", e_job.result.block_len)),
+                    "truth": e_job.result.truth,
+                    "runtime_sec": float(e_job.result.runtime_sec),
+                    "cancelled": bool(e_job.result.cancelled),
+                    "stamp": e_job.result.stamp,
+                }
+                ws.last_run_at = time.time()
+            ws.ensemble_results.pop("_job", None)
+            ws.ensemble_results.pop("_job_meta", None)
+            st.rerun()
+
+    # --- Stage 2: Vote Across Methods & Display ---
+    stage1_data = ws.ensemble_results.get("stage1")
+    if stage1_data is None:
+        st.info("Choose methods and seeds above, then press **▶ Run ensemble** to compute stability and vote across evidence groups.")
+    else:
+        stabs_map = stage1_data["stabilities"]
+        ens_truth = stage1_data["truth"]
+        if stage1_data.get("cancelled"):
+            st.warning("Stage 1 was cancelled partway through; showing completed runs.")
+
+        # Reference simulation for Auto-weights checks (uses workspace data or lightweight single seed if needed)
+        sim_for_aw = ws.sim_result if data_is_fresh else ws.ensemble_results.get("_aw_sim")
+        if sim_for_aw is None and not is_csv_ws:
+            sim_for_aw = simulate(SimSwitches(**current_switches.to_dict()))
+            ws.ensemble_results["_aw_sim"] = sim_for_aw
+
+        aw_details = compute_auto_weights(
+            sim_for_aw,
+            list(stabs_map.keys()),
+            switches=current_switches,
+            interv_data=ws.sim_interv_data if data_is_fresh else None,
+            method_overrides=ws.method_overrides,
+        )
+
+        # Stage 2 voting controls (instant recomputation from cached Stage 1 stabilities)
+        tau_k = _ws_key(active_id, "ens_tau_stab")
+        rule_k = _ws_key(active_id, "ens_rule")
+        k_k = _ws_key(active_id, "ens_k_groups")
+        ga_k = _ws_key(active_id, "ens_group_aware")
+        gagg_k = _ws_key(active_id, "ens_group_agg")
+        aw_k = _ws_key(active_id, "ens_auto_weights")
+
+        st.session_state.setdefault(tau_k, DEFAULT_PARAMS["ensemble_default_tau_stab"])
+        st.session_state.setdefault(rule_k, DEFAULT_PARAMS["ensemble_default_rule"])
+        st.session_state.setdefault(k_k, DEFAULT_PARAMS["ensemble_default_k"])
+        st.session_state.setdefault(ga_k, DEFAULT_PARAMS["ensemble_default_group_aware"])
+        st.session_state.setdefault(gagg_k, DEFAULT_PARAMS["ensemble_default_group_agg"])
+        st.session_state.setdefault(aw_k, DEFAULT_PARAMS["ensemble_default_auto_weights"])
+
+        manual_weights: Dict[str, float] = {}
+        if not pres_mode:
+            with st.container(border=True):
+                st.markdown("#### Stage 2 — Vote across evidence groups (instant on cached Stage 1)")
+                v1, v2, v3, v4 = st.columns([1.05, 1.35, 0.95, 0.95])
+                tau_stab_val = float(
+                    v1.slider(
+                        "Stability cutoff τ_stab",
+                        min_value=0.10,
+                        max_value=1.00,
+                        step=0.05,
+                        key=tau_k,
+                        help="Keep an arrow for method m only if f_m(e) ≥ τ_stab (default 0.60, fixed before seeing scores).",
+                    )
+                )
+                rule_val = str(
+                    v2.selectbox(
+                        "Combination rule",
+                        options=ENSEMBLE_RULES,
+                        format_func=lambda r: ENSEMBLE_RULE_LABELS[r],
+                        key=rule_k,
+                    )
+                )
+                group_aware_val = bool(
+                    v3.checkbox(
+                        "Group-aware",
+                        key=ga_k,
+                        help="One vote per evidence group so close relatives do not double-count. " + term_help("evidence group"),
+                    )
+                )
+                group_agg_val = str(
+                    v3.radio(
+                        "Within a group",
+                        options=["any", "majority"],
+                        format_func=lambda x: "Any member" if x == "any" else "Majority (>50%)",
+                        horizontal=True,
+                        disabled=not group_aware_val,
+                        key=gagg_k,
+                    )
+                )
+                auto_weights_val = bool(
+                    v4.toggle(
+                        "Auto weights",
+                        key=aw_k,
+                        help="Automatically lowers a method's weight when its statistical assumption check fails on this data.",
+                    )
+                )
+
+                # Compute active group count G to bound k slider cleanly
+                active_grps_preview = []
+                for m_nm, m_d in stabs_map.items():
+                    if m_d.status == "done" and m_d.n_runs > 0:
+                        w_check = aw_details[m_nm].multiplier if auto_weights_val else 1.0
+                        if w_check > 0:
+                            g_nm = (method_evidence_group(m_nm) or m_nm) if group_aware_val else m_nm
+                            if g_nm not in active_grps_preview:
+                                active_grps_preview.append(g_nm)
+                max_g_slider = max(1, len(active_grps_preview))
+                if int(st.session_state[k_k]) > max_g_slider:
+                    st.session_state[k_k] = max_g_slider
+                if rule_val == "at_least_k":
+                    if max_g_slider > 1:
+                        k_val = int(
+                            v1.slider(
+                                f"Minimum agreeing groups k (1 … {max_g_slider})",
+                                min_value=1,
+                                max_value=max_g_slider,
+                                step=1,
+                                key=k_k,
+                                help="Default k = 2 (fixed before seeing scores).",
+                            )
+                        )
+                    else:
+                        k_val = 1
+                        v1.caption("Only 1 active group (k = 1).")
+                else:
+                    k_val = int(st.session_state[k_k])
+
+                # Optional per-method weights + Auto weights assumption-check reasons
+                with st.expander(
+                    "Method weights & Auto-weight assumption checks",
+                    expanded=auto_weights_val,
+                ):
+                    w_cols_hdr = st.columns([1.4, 1.15, 0.75, 0.75, 2.2])
+                    w_cols_hdr[0].markdown("**Method**")
+                    w_cols_hdr[1].markdown("**Evidence group**")
+                    w_cols_hdr[2].markdown("**Base weight**")
+                    w_cols_hdr[3].markdown("**Effective**")
+                    w_cols_hdr[4].markdown("**Assumption check / reason**")
+                    for m_nm in stabs_map:
+                        mw_k = _ws_key(active_id, f"ens_mw_{m_nm}")
+                        st.session_state.setdefault(mw_k, 1.0)
+                        wc = st.columns([1.4, 1.15, 0.75, 0.75, 2.2])
+                        wc[0].markdown(f"`{m_nm}`")
+                        wc[1].caption(method_evidence_group(m_nm) or "—")
+                        base_w = float(
+                            wc[2].number_input(
+                                f"w_{m_nm}",
+                                min_value=0.0,
+                                max_value=2.0,
+                                step=0.1,
+                                label_visibility="collapsed",
+                                key=mw_k,
+                            )
+                        )
+                        manual_weights[m_nm] = base_w
+                        aw_i = aw_details.get(m_nm)
+                        eff_w = round(base_w * (aw_i.multiplier if (auto_weights_val and aw_i) else 1.0), 2)
+                        wc[3].markdown(f"**{eff_w:.2f}**")
+                        md_i = stabs_map[m_nm]
+                        if md_i.status != "done" or md_i.n_runs <= 0:
+                            wc[4].caption(f"Not run: {md_i.notes or md_i.status}")
+                        elif auto_weights_val and aw_i and aw_i.reasons:
+                            wc[4].caption("⚠️ " + " ; ".join(aw_i.reasons))
+                        elif aw_i and aw_i.reasons:
+                            wc[4].caption("ℹ️ (Auto weights off) " + " ; ".join(aw_i.reasons))
+                        else:
+                            wc[4].caption("✓ Assumption checks passed")
+        else:
+            tau_stab_val = float(st.session_state[tau_k])
+            rule_val = str(st.session_state[rule_k])
+            k_val = int(st.session_state[k_k])
+            group_aware_val = bool(st.session_state[ga_k])
+            group_agg_val = str(st.session_state[gagg_k])
+            auto_weights_val = bool(st.session_state[aw_k])
+            for m_nm in stabs_map:
+                manual_weights[m_nm] = float(st.session_state.get(_ws_key(active_id, f"ens_mw_{m_nm}"), 1.0))
+
+        # Support flags for Pipeline (from Interventions & Verify tab checks)
+        sup_flags = extract_verify_and_intervention_support(
+            ens_truth.observed_vars,
+            method_stabilities=stabs_map,
+            tau_stab=tau_stab_val,
+            method_results=ws.method_results if data_is_fresh else None,
+            verify_results=ws.verify_results,
+        )
+
+        ens_res: EnsembleResult = combine_ensemble(
+            stabs_map,
+            ens_truth,
+            tau_stab=tau_stab_val,
+            rule=rule_val,
+            k_groups=k_val,
+            group_aware=group_aware_val,
+            group_agg=group_agg_val,
+            manual_weights=manual_weights,
+            auto_weights=auto_weights_val,
+            auto_weight_details=aw_details,
+            support_flags=sup_flags,
+            has_truth=ws.has_truth,
+            n_seeds=len(stage1_data["seeds"]),
+            resampling=stage1_data["resampling"],
+            runtime_sec=float(stage1_data.get("runtime_sec", 0.0)),
+            stamp=stage1_data.get("stamp", {}),
+        )
+        ws.ensemble_results["latest"] = ens_res
+
+        # Summary header: active groups, skipped methods, Pipeline notes
+        if ens_res.active_groups:
+            grp_pills = " ".join(
+                f'<span style="display:inline-block;background:#EEF4FC;color:#0E2A52;border:1px solid #C5D8F6;'
+                f'border-radius:999px;padding:2px 9px;font-size:0.82rem;margin:2px 3px 2px 0;">'
+                f'<strong>{g}</strong>: {", ".join(ens_res.group_members[g])}</span>'
+                for g in ens_res.active_groups
+            )
+            st.markdown(
+                f"<div style='margin:0.2rem 0 0.5rem 0;'><strong>Active voting groups ({ens_res.n_active_groups}):</strong> {grp_pills}</div>",
+                unsafe_allow_html=True,
+            )
+        if ens_res.skipped_methods:
+            sk_txt = " · ".join(f"{m} ({rsn})" for m, rsn in ens_res.skipped_methods.items())
+            st.caption(f"Excluded from vote (weight 0 or not run): {sk_txt}")
+        for pn in ens_res.pipeline_notes:
+            st.warning(pn)
+
+        # --- 1. Ensemble Adjacency Matrix ("k / G" + truth overlay + hover) ---
+        st.markdown("### 1. Ensemble vote matrix (`k / G` groups)")
+        st.markdown(
+            '<div class="legend-row">'
+            f'<span class="legend-chip"><span class="legend-box" style="background:#FFFFFF;border:2px solid {COLORS["truth"]};color:{COLORS["truth"]};">✓</span>Found (true direct)</span>'
+            f'<span class="legend-chip"><span class="legend-box" style="background:rgba(255,210,0,0.38);border:2px solid {COLORS["chain"]};color:{COLORS["truth"]};">⇢</span>Chain (indirect)</span>'
+            f'<span class="legend-chip"><span class="legend-box" style="background:rgba(242,166,94,0.32);border:2px solid {COLORS["wrong"]};color:{COLORS["truth"]};">×</span>Wrong (FP)</span>'
+            f'<span class="legend-chip"><span class="legend-box" style="background:#DCE3EC;border:2px dotted #64748B;color:{COLORS["truth"]};">·</span>Missed (true)</span>'
+            f'<span class="legend-chip"><span class="legend-box" style="background:{COLORS["undecided"]};border:2px dashed {FOUND_ACCESSIBLE_COLOR};color:{COLORS["truth"]};">○</span>Undecided (tie / no dir)</span>'
+            f'<span class="legend-chip"><span class="legend-box" style="background:{COLORS["hidden"]};"></span>Hidden var</span>'
+            + (f'<span class="legend-chip"><span class="legend-box" style="background:#FFFFFF;border:1.5px solid {COLORS["truth"]};color:{COLORS["truth"]};">★</span>Verify / Interv. support</span>' if ens_res.rule == "pipeline" else "")
+            + "</div>",
+            unsafe_allow_html=True,
+        )
+        _render_enlargeable_matrix(
+            plot_ensemble_matrix(ens_res, height=490),
+            lambda _er=ens_res: plot_ensemble_matrix(_er, height=640, focus=True),
+            key=_ws_key(active_id, f"ens_mat_{ens_res.rule}_{ens_res.k_groups}_{ens_res.tau_stab}"),
+            focus_caption=f"Ensemble Vote Matrix — {ws.name}",
+        )
+        st.caption("Hover any cell to see every method's Stage 1 stability f_m(e) and its evidence group.")
+
+        # --- 2. Comparison table under the matrix (Ensemble vs Best single vs Baselines) ---
+        st.markdown("### 2. Ensemble vs best single method and trivial baselines")
+        if ws.has_truth and not ens_res.comparison_df.empty:
+            cdisp = ens_res.comparison_df.copy()
+            for col in ("F1 strict", "F1 lenient"):
+                cdisp[col] = [fmt_score(v) for v in cdisp[col]]
+            cdisp["SHD"] = [fmt_score(v) if (isinstance(v, float) and not v.is_integer()) else f"{int(round(v))}" for v in cdisp["SHD"]]
+            st.dataframe(
+                cdisp,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "F1 strict": st.column_config.Column(help=term_help("F1 strict")),
+                    "F1 lenient": st.column_config.Column(help=term_help("F1 lenient")),
+                    "SHD": st.column_config.Column(help=term_help("SHD")),
+                    "Wrong": st.column_config.Column(help=term_help("wrong")),
+                    "Chain": st.column_config.Column(help=term_help("chain")),
+                    "Missed": st.column_config.Column(help=term_help("missed")),
+                    "Undecided": st.column_config.Column(help=term_help("undecided")),
+                },
+            )
+        else:
+            st.info(
+                f"No ground truth supplied — Ensemble selected **{int(ens_res.adj.sum())}** directed arrow(s) "
+                f"and **{int(ens_res.undecided.sum() // 2)}** undecided pair(s)."
+            )
+
+        # --- 3. Explanatory F1-against-k plot ---
+        st.markdown("### 3. Precision / recall trade-off across k (`1 … G`) — *for explanation only*")
+        b_all_f1 = None
+        if not ens_res.comparison_df.empty:
+            b_rows = ens_res.comparison_df[ens_res.comparison_df["Model"].str.startswith("Baseline: all")]
+            if not b_rows.empty:
+                b_all_f1 = float(b_rows["F1 strict"].iloc[0])
+        _render_chart(
+            plot_ensemble_f1_vs_k(
+                ens_res.f1_vs_k_df,
+                ens_res.k_groups,
+                baseline_all_f1=b_all_f1,
+                has_truth=ws.has_truth,
+                height=380,
+            ),
+            width="stretch",
+            key=_ws_key(active_id, f"ens_f1k_{ens_res.rule}_{ens_res.k_groups}_{ens_res.tau_stab}"),
+        )
+
+        # --- Detailed tables & stamped export ---
+        if not pres_mode:
+            with st.expander("Per-method Stage 1 breakdown & edge vote list", expanded=False):
+                if not ens_res.per_method_df.empty:
+                    pm_disp = ens_res.per_method_df.drop(columns=["method_key"], errors="ignore").copy()
+                    for col in ("F1 strict (mean)", "F1 lenient (mean)", "SHD (mean)", "F1 strict (τ_stab)", "F1 lenient (τ_stab)", "SHD (τ_stab)"):
+                        if col in pm_disp.columns:
+                            pm_disp[col] = [fmt_score(v) for v in pm_disp[col]]
+                    st.dataframe(pm_disp, width="stretch", hide_index=True)
+
+                # Build edge-level vote table for all selected / undecided edges
+                e_rows = []
+                obs_v = ens_res.variables
+                td_obs = ens_truth.submatrix_observed(ens_truth.direct_adj) if ws.has_truth else None
+                ta_obs = ens_truth.submatrix_observed(ens_truth.ancestral_adj) if ws.has_truth else None
+                for i, src in enumerate(obs_v):
+                    for j, dst in enumerate(obs_v):
+                        if i == j:
+                            continue
+                        is_sel = ens_res.adj[i, j] == 1
+                        is_und = ens_res.undecided[i, j] == 1 and i < j
+                        if not (is_sel or is_und):
+                            continue
+                        if is_und:
+                            arrow_s = f"{src} ○—○ {dst}"
+                            k_c = int(ens_res.adj_pair_group_count[i, j])
+                            t_st = "undecided"
+                        else:
+                            arrow_s = f"{src} → {dst}"
+                            k_c = int(ens_res.dir_group_count[i, j])
+                            if ws.has_truth and td_obs is not None and ta_obs is not None:
+                                t_st = "found ✓" if td_obs[i, j] == 1 else ("chain ⇢" if ta_obs[i, j] == 1 else "wrong ×")
+                            else:
+                                t_st = "selected"
+                        sup_s = ", ".join(ens_res.support_flags.get((i, j), [])) or "—"
+                        e_rows.append(
+                            {
+                                "Edge": arrow_s,
+                                "Votes": f"{k_c} / {ens_res.n_active_groups}",
+                                "Vote share": fmt_pct(ens_res.vote_share[i, j]),
+                                "Status": t_st,
+                                "Verify / Interventions support": sup_s,
+                            }
+                        )
+                if e_rows:
+                    edge_df = pd.DataFrame(e_rows)
+                    st.dataframe(edge_df, width="stretch", hide_index=True)
+                    stamp_line = format_stamp_one_line(ens_res.stamp or ws.stamp)
+                    st.download_button(
+                        "⬇ Download ensemble edges CSV (stamped)",
+                        data=dataframe_to_stamped_csv(edge_df, stamp_line),
+                        file_name=f"ensemble_step{ws.switches.step_id}_{ens_res.rule}.csv",
+                        mime="text/csv",
+                    )
+
+
 elif active_tab == "Root cause":
     st.subheader("Step 7 — Root-Cause Analysis (Fingerprints vs Kalman-T vs Structural-Residual Graph RCA)")
     if is_csv_ws:
@@ -3256,7 +3886,10 @@ elif active_tab == "Compare":
             "Use **➕** or **⋯ → Duplicate** in the workspace tab bar at the top."
         )
     else:
-        with_results = [wid for wid in all_ids if len(workspaces[wid].done_methods()) > 0]
+        with_results = [
+            wid for wid in all_ids
+            if len(workspaces[wid].done_methods()) > 0 or workspaces[wid].get_comparable_result("Ensemble") is not None
+        ]
         default_sel = with_results if len(with_results) >= 2 else all_ids
         if "cmp_ws_multiselect" not in st.session_state:
             st.session_state["cmp_ws_multiselect"] = list(default_sel)
@@ -3377,29 +4010,30 @@ elif active_tab == "Compare":
                     # Method row
                     m_cols = st.columns(n_c)
                     for idx, w in enumerate(chunk):
-                        m_res = w.method_results.get(chosen_method) if w.data_is_fresh() else None
+                        m_res = w.get_comparable_result(chosen_method)
                         with m_cols[idx]:
-                            if m_res is not None and m_res.status == "done" and w.sim_result is not None:
+                            if m_res is not None and m_res.status == "done":
+                                tg_m = w.sim_result.truth if w.sim_result is not None else w.current_truth()
                                 m_title = f"{w.name} — {method_label(chosen_method)}"
                                 if getattr(w, "has_truth", True):
-                                    sc = score_graph(m_res.adj, w.sim_result.truth, m_res.undecided)
-                                    m_st = build_full_status_matrix(w.sim_result.truth, m_res.adj, m_res.undecided)
+                                    sc = score_graph(m_res.adj, tg_m, m_res.undecided)
+                                    m_st = build_full_status_matrix(tg_m, m_res.adj, m_res.undecided)
                                     m_cap = f"F1={fmt_score(sc.f1_strict)} · found {sc.found} · wrong {sc.wrong} · chain {sc.chain} · missed {sc.missed}"
                                 else:
-                                    m_st = build_drawn_only_status_matrix(w.sim_result.truth.variables, m_res.adj, m_res.undecided)
+                                    m_st = build_drawn_only_status_matrix(tg_m.variables, m_res.adj, m_res.undecided)
                                     n_dr = int(np.sum((m_res.adj > 0) & (m_res.undecided == 0)))
                                     m_cap = f"{n_dr} drawn arrows (no ground truth)"
                                 fig_m = (
                                     plot_adjacency_matrix(
-                                        w.sim_result.truth, m_st, w.switches, m_title, m_cap,
+                                        tg_m, m_st, w.switches, m_title, m_cap,
                                         method_lag_info=m_res.lag_info, height=360,
                                     )
                                     if cmp_view == "Adjacency matrices"
-                                    else plot_network_view(w.sim_result.truth, m_st, w.switches, m_title, m_cap, height=360)
+                                    else plot_network_view(tg_m, m_st, w.switches, m_title, m_cap, height=360)
                                 )
                                 _render_enlargeable_matrix(
                                     fig_m,
-                                    lambda _tg=w.sim_result.truth, _st=m_st, _sw=w.switches, _mt=m_title, _mc=m_cap, _lg=m_res.lag_info, _cv=cmp_view: (
+                                    lambda _tg=tg_m, _st=m_st, _sw=w.switches, _mt=m_title, _mc=m_cap, _lg=m_res.lag_info, _cv=cmp_view: (
                                         plot_adjacency_matrix(_tg, _st, _sw, _mt, _mc, method_lag_info=_lg, height=620, focus=True)
                                         if _cv == "Adjacency matrices"
                                         else plot_network_view(_tg, _st, _sw, _mt, _mc, height=620, focus=True)
@@ -3691,6 +4325,31 @@ elif active_tab == "Sweep":
             key=meth_k,
         )
 
+        # Optional Ensemble curve evaluated from the swept methods (zero extra method runs)
+        sw_ens_on_k = _ws_key(active_id, "sweep_inc_ens")
+        sw_ens_rule_k = _ws_key(active_id, "sweep_ens_rule")
+        sw_ens_k_k = _ws_key(active_id, "sweep_ens_k")
+        sw_ens_tau_k = _ws_key(active_id, "sweep_ens_tau")
+        st.session_state.setdefault(sw_ens_on_k, False)
+        st.session_state.setdefault(sw_ens_rule_k, DEFAULT_PARAMS["ensemble_default_rule"])
+        st.session_state.setdefault(sw_ens_k_k, DEFAULT_PARAMS["ensemble_default_k"])
+        st.session_state.setdefault(sw_ens_tau_k, DEFAULT_PARAMS["ensemble_default_tau_stab"])
+        inc_ens_sweep = st.checkbox(
+            "Include Ensemble in sweep (group-aware vote across the selected methods, zero extra method runs)",
+            disabled=(len(sweep_methods) < 2),
+            key=sw_ens_on_k,
+        )
+        if inc_ens_sweep and len(sweep_methods) >= 2:
+            se1, se2, se3 = st.columns([1.4, 0.85, 0.95])
+            se1.selectbox(
+                "Ensemble rule",
+                options=ENSEMBLE_RULES,
+                format_func=lambda r: ENSEMBLE_RULE_LABELS[r],
+                key=sw_ens_rule_k,
+            )
+            se2.number_input("k groups", min_value=1, max_value=8, step=1, key=sw_ens_k_k)
+            se3.slider("τ_stab", min_value=0.10, max_value=1.00, step=0.05, key=sw_ens_tau_k)
+
         # Estimate runtime before starting + >2 min confirmation gate
         obs_rt = {m: r.runtime_sec for m, r in ws.method_results.items() if r.status == "done"}
         n_vars_ov = len(ws.sim_result.data_obs.columns) if (is_csv_ws and ws.sim_result is not None) else None
@@ -3806,7 +4465,16 @@ elif active_tab == "Sweep":
             if active_job.error:
                 st.error(f"Sweep failed: {active_job.error}")
             elif active_job.result is not None:
-                ws.sweep_results["latest"] = active_job.result
+                sw_out = active_job.result
+                if st.session_state.get(_ws_key(active_id, "sweep_inc_ens"), False):
+                    sw_out = append_ensemble_to_sweep(
+                        sw_out,
+                        tau_stab=float(st.session_state.get(_ws_key(active_id, "sweep_ens_tau"), 0.60)),
+                        rule=str(st.session_state.get(_ws_key(active_id, "sweep_ens_rule"), "at_least_k")),
+                        k_groups=int(st.session_state.get(_ws_key(active_id, "sweep_ens_k"), 2)),
+                        has_truth=ws.has_truth,
+                    )
+                ws.sweep_results["latest"] = sw_out
                 ws.sweep_results["use_log_x"] = (str(st.session_state.get(sp_k, "linear")) == "log")
             ws.sweep_results.pop("_job", None)
             st.rerun()

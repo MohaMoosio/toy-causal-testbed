@@ -160,13 +160,18 @@ def workflow_stage_state(
     """
     has_data = ws.data_is_fresh()
     done_m = ws.done_methods()
-    has_results = has_data and (
-        len(done_m) > 0
-        or ws.bridge_kalman_result is not None
-        or ws.rc_live_result is not None
-    )
+    ens_dict = getattr(ws, "ensemble_results", {}) or {}
+    has_ens = (ens_dict.get("latest") is not None) or (ens_dict.get("stage1") is not None)
+    has_results = (
+        has_data
+        and (
+            len(done_m) > 0
+            or ws.bridge_kalman_result is not None
+            or ws.rc_live_result is not None
+        )
+    ) or has_ens
 
-    if not has_data:
+    if not has_data and not has_ens:
         stages = [
             {"id": "setup", "label": "Set up", "status": "done"},
             {"id": "simulate", "label": "Simulate", "status": "current"},
@@ -263,6 +268,9 @@ METHOD_FAMILIES: List[Tuple[str, List[str]]] = [
 
 def workspace_status_dot(ws: Workspace) -> Tuple[str, str, str]:
     """Return (dot_emoji, hex_color, short_state) for a workspace tab."""
+    ens_dict = getattr(ws, "ensemble_results", {}) or {}
+    if ens_dict.get("latest") is not None or ens_dict.get("stage1") is not None:
+        return ("🟢", "#16A34A", "has results")
     if not ws.data_is_fresh():
         return ("⚪", "#94A3B8", "empty")
     if len(ws.done_methods()) > 0 or ws.bridge_kalman_result is not None or ws.rc_live_result is not None:
