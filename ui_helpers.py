@@ -5,10 +5,139 @@ Kept free of Streamlit calls so every rule can be unit-tested cleanly with pytes
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
 
 from config import METHOD_DATA_TYPE, STEP_METADATA
 from workspace import Workspace
+
+# ---------------------------------------------------------------------------
+# 2.4 Unified Number Formatting Helpers (scores, percentages, runtimes, deltas)
+# ---------------------------------------------------------------------------
+def fmt_score(val: Any) -> str:
+    """Format a score (F1, precision, recall, Jaccard, MAP@3) to two decimals, e.g. '0.71'."""
+    if val is None:
+        return "—"
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(f):
+        return "—"
+    return f"{f:.2f}"
+
+
+def fmt_pct(val: Any, *, already_pct: bool = False) -> str:
+    """Format a proportion (0..1) or percentage (0..100) as a whole-number percent, e.g. '95 %'."""
+    if val is None:
+        return "—"
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(f):
+        return "—"
+    pct = f if already_pct else (100.0 * f)
+    return f"{round(pct):.0f} %"
+
+
+def fmt_runtime(seconds: Any) -> str:
+    """Format a duration cleanly as '0.2 s', '1.5 s', or '2.1 min'."""
+    if seconds is None:
+        return "—"
+    try:
+        s = float(seconds)
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(s) or s < 0.0:
+        return "—"
+    if s < 60.0:
+        return f"{s:.1f} s"
+    return f"{s / 60.0:.1f} min"
+
+
+def fmt_delta(
+    delta: Any,
+    *,
+    lower_is_better: bool = False,
+    tol: float = 0.02,
+    is_int: bool = False,
+) -> Tuple[str, str]:
+    """Format a change against a reference workspace and classify as 'better' | 'worse' | 'neutral'."""
+    if delta is None:
+        return ("", "neutral")
+    try:
+        d = float(delta)
+    except (TypeError, ValueError):
+        return ("", "neutral")
+    if not math.isfinite(d):
+        return ("", "neutral")
+    txt = f"{d:+.0f}" if is_int else f"{d:+.2f}"
+    if abs(d) <= tol + 1e-12:
+        return (txt, "neutral")
+    improved = (d < 0.0) if lower_is_better else (d > 0.0)
+    return (txt, "better" if improved else "worse")
+
+
+def build_compare_delta_table(
+    long_df: pd.DataFrame,
+    ws_names: Sequence[str],
+    ref_ws_name: Optional[str],
+    metric: str = "f1_strict",
+) -> Tuple[pd.DataFrame, Dict[Tuple[int, str], str]]:
+    """Build Compare score table showing value + delta vs ref_ws_name and per-cell tone map.
+
+    Tones: 'ref', 'better', 'worse', 'neutral', 'empty'.
+    """
+    if long_df.empty:
+        return pd.DataFrame(), {}
+
+    lower_is_better = metric == "shd"
+    is_int = metric == "shd"
+    tol = 0.0 if is_int else 0.02
+
+    methods_order = list(dict.fromkeys(long_df["method_label"].tolist()))
+    dtype_map = dict(zip(long_df["method_label"], long_df["data_type"]))
+    # Build lookup (method_label, workspace) -> metric value
+    val_map: Dict[Tuple[str, str], float] = {}
+    for _, r in long_df.iterrows():
+        v = r.get(metric)
+        if pd.notna(v):
+            val_map[(str(r["method_label"]), str(r["workspace"]))] = float(v)
+
+    rows: List[Dict[str, str]] = []
+    tones: Dict[Tuple[int, str], str] = {}
+
+    for row_idx, m_lbl in enumerate(methods_order):
+        rec: Dict[str, str] = {
+            "Method": m_lbl,
+            "Data type": str(dtype_map.get(m_lbl, "any")),
+        }
+        ref_val = val_map.get((m_lbl, ref_ws_name)) if ref_ws_name else None
+
+        for w_name in ws_names:
+            val = val_map.get((m_lbl, w_name))
+            if val is None:
+                rec[w_name] = "—"
+                tones[(row_idx, w_name)] = "empty"
+                continue
+            v_str = f"{val:.0f}" if is_int else fmt_score(val)
+            if ref_ws_name and w_name == ref_ws_name:
+                rec[w_name] = f"{v_str} (ref)"
+                tones[(row_idx, w_name)] = "ref"
+            elif ref_val is not None:
+                d_str, tone = fmt_delta(val - ref_val, lower_is_better=lower_is_better, tol=tol, is_int=is_int)
+                rec[w_name] = f"{v_str} ({d_str})"
+                tones[(row_idx, w_name)] = tone
+            else:
+                rec[w_name] = v_str
+                tones[(row_idx, w_name)] = "neutral"
+        rows.append(rec)
+
+    return pd.DataFrame(rows), tones
 
 # ---------------------------------------------------------------------------
 # 2.1 Workflow Progress Strip Logic
@@ -95,7 +224,7 @@ def format_run_toast(run_timings: Sequence[Tuple[str, float]]) -> str:
     """Format a compact toast message when methods finish, e.g. 'Done: Granger 0.1 s · PCMCI+ 1.5 s'."""
     if not run_timings:
         return "Done."
-    parts = [f"{name} {sec:.1f} s" for name, sec in run_timings]
+    parts = [f"{name} {fmt_runtime(sec)}" for name, sec in run_timings]
     return "Done: " + " · ".join(parts)
 
 

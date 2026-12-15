@@ -33,6 +33,7 @@ from scoring import ScoreSummary, mean_ci95, score_graph
 from simulate import SimResult, simulate, simulate_interventions
 from stamp import build_stamp
 from truth import TrueGraphResult
+from ui_helpers import fmt_pct, fmt_runtime, fmt_score
 
 # ---------------------------------------------------------------------------
 # Sweepable Parameter Registry (Part C1)
@@ -906,8 +907,8 @@ def compute_break_points(
             bf1 = float(first_row["f1_strict_mean"])
             msg = (
                 f"**{method_label(m_name)}:** breaks at `{param_key} = {bv}` — "
-                f"mean F1 drops from **{best_f1:.3f}** (at `{best_val}`) to **{bf1:.3f}** "
-                f"(Δ = {bf1 - best_f1:+.3f})."
+                f"mean F1 drops from **{fmt_score(best_f1)}** (at `{best_val}`) to **{fmt_score(bf1)}** "
+                f"(Δ = {bf1 - best_f1:+.2f})."
             )
             out.append(
                 {
@@ -927,8 +928,8 @@ def compute_break_points(
             bf1 = float(first_row["f1_strict_mean"])
             msg = (
                 f"**{method_label(m_name)}:** fails for low `{param_key}` (first drop > 0.10 at `{param_key} = {bv}`, "
-                f"F1 = **{bf1:.3f}**, broken through `{last_bad['param_value']}`); "
-                f"reaches best F1 = **{best_f1:.3f}** at `{param_key} = {best_val}`."
+                f"F1 = **{fmt_score(bf1)}**, broken through `{last_bad['param_value']}`); "
+                f"reaches best F1 = **{fmt_score(best_f1)}** at `{param_key} = {best_val}`."
             )
             out.append(
                 {
@@ -943,8 +944,8 @@ def compute_break_points(
             )
         else:
             msg = (
-                f"**{method_label(m_name)}:** stays within {drop_threshold:.2f} of its best F1 "
-                f"(**{best_f1:.3f}** at `{param_key} = {best_val}`) across the full tested `{param_lbl}` range."
+                f"**{method_label(m_name)}:** stays within {fmt_score(drop_threshold)} of its best F1 "
+                f"(**{fmt_score(best_f1)}** at `{param_key} = {best_val}`) across the full tested `{param_lbl}` range."
             )
             out.append(
                 {
@@ -1028,7 +1029,7 @@ def compute_stability_summary(
                         "Cause": src,
                         "Effect": dst,
                         "Arrow": f"{src} → {dst}",
-                        "Stability (%)": round(pct, 1),
+                        "Stability (%)": int(round(pct)),
                         "Runs drawn": f"{cnt} / {n_runs}",
                         "Truth status": status_lbl,
                     }

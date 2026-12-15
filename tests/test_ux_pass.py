@@ -1,14 +1,29 @@
-"""Unit tests for UX/UI Pass Parts 2.1 - 2.3 (workflow strip, workspace tabs, method picker, Story mode)."""
+"""Unit tests for UX/UI Pass Parts 2.1 - 2.6 (workflow strip, workspace tabs, method picker,
+Story mode, unified number formatting, Compare deltas, Glossary, and accessible plots)."""
 from __future__ import annotations
 
 import pandas as pd
 
+from config import COLORS
+from glossary import GLOSSARY_ENTRIES, search_glossary, term_badge_html, term_help
 from methods.runner import ALL_DISCOVERY_METHODS, run_method
+from plots import (
+    FOUND_ACCESSIBLE_COLOR,
+    plot_adjacency_matrix,
+    plot_compare_scores_bar,
+    plot_network_view,
+)
+from scoring import build_full_status_matrix
 from simulate import simulate
 from ui_helpers import (
     METHOD_FAMILIES,
     STORY_STEPS,
+    build_compare_delta_table,
     find_story_workspace,
+    fmt_delta,
+    fmt_pct,
+    fmt_runtime,
+    fmt_score,
     format_run_toast,
     method_disabled_reason,
     recommended_methods_for_workspace,
@@ -153,3 +168,116 @@ def test_story_mode_order_most_recent_selection_and_unrun_state():
     wss[ws_newer.ws_id] = ws_newer
     assert find_story_workspace(wss, "4") is ws_newer
     assert find_story_workspace(wss, "3a") is None
+
+
+def test_number_formatting_helpers():
+    """Unified number helpers format scores (2 dp), whole-number %, runtimes, and deltas."""
+    assert fmt_score(0.714) == "0.71"
+    assert fmt_score(1.0) == "1.00"
+    assert fmt_score(None) == "—"
+    assert fmt_score(float("nan")) == "—"
+
+    assert fmt_pct(0.954) == "95 %"
+    assert fmt_pct(95.4, already_pct=True) == "95 %"
+    assert fmt_pct(0.0) == "0 %"
+    assert fmt_pct(None) == "—"
+
+    assert fmt_runtime(0.24) == "0.2 s"
+    assert fmt_runtime(1.52) == "1.5 s"
+    assert fmt_runtime(126.0) == "2.1 min"
+    assert fmt_runtime(-1.0) == "—"
+
+    # Delta thresholds: within ±0.02 is neutral, > +0.02 better (F1), < -0.02 worse (F1)
+    assert fmt_delta(0.06) == ("+0.06", "better")
+    assert fmt_delta(-0.08) == ("-0.08", "worse")
+    assert fmt_delta(0.015) == ("+0.01", "neutral")
+    assert fmt_delta(-0.02) == ("-0.02", "neutral")
+    # SHD: lower is better, integer formatting
+    assert fmt_delta(-2, lower_is_better=True, tol=0.0, is_int=True) == ("-2", "better")
+    assert fmt_delta(3, lower_is_better=True, tol=0.0, is_int=True) == ("+3", "worse")
+    assert fmt_delta(0, lower_is_better=True, tol=0.0, is_int=True) == ("+0", "neutral")
+
+
+def test_compare_delta_table_and_bar_chart():
+    """Compare deltas mark reference, better (green), worse (orange), and within ±0.02 (grey)."""
+    long_df = pd.DataFrame(
+        [
+            {"workspace": "Base", "method_label": "Granger [time series]", "data_type": "time series", "f1_strict": 0.71, "f1_lenient": 0.75, "shd": 4},
+            {"workspace": "Kp=0.2", "method_label": "Granger [time series]", "data_type": "time series", "f1_strict": 0.77, "f1_lenient": 0.76, "shd": 3},
+            {"workspace": "Realistic", "method_label": "Granger [time series]", "data_type": "time series", "f1_strict": 0.50, "f1_lenient": 0.60, "shd": 8},
+            {"workspace": "Base", "method_label": "PCMCI+ [time series]", "data_type": "time series", "f1_strict": 0.80, "f1_lenient": 0.80, "shd": 2},
+            {"workspace": "Kp=0.2", "method_label": "PCMCI+ [time series]", "data_type": "time series", "f1_strict": 0.81, "f1_lenient": 0.81, "shd": 2},
+        ]
+    )
+    ws_names = ["Base", "Kp=0.2", "Realistic"]
+    df_f1, tones_f1 = build_compare_delta_table(long_df, ws_names, "Base", metric="f1_strict")
+    assert df_f1.loc[0, "Base"] == "0.71 (ref)"
+    assert df_f1.loc[0, "Kp=0.2"] == "0.77 (+0.06)"
+    assert df_f1.loc[0, "Realistic"] == "0.50 (-0.21)"
+    assert tones_f1[(0, "Base")] == "ref"
+    assert tones_f1[(0, "Kp=0.2")] == "better"
+    assert tones_f1[(0, "Realistic")] == "worse"
+    # +0.01 is within ±0.02 -> neutral; missing cell -> '—'
+    assert tones_f1[(1, "Kp=0.2")] == "neutral"
+    assert df_f1.loc[1, "Realistic"] == "—"
+    assert tones_f1[(1, "Realistic")] == "empty"
+
+    # Lower-is-better SHD
+    df_shd, tones_shd = build_compare_delta_table(long_df, ws_names, "Base", metric="shd")
+    assert df_shd.loc[0, "Kp=0.2"] == "3 (-1)"
+    assert tones_shd[(0, "Kp=0.2")] == "better"
+    assert tones_shd[(0, "Realistic")] == "worse"
+
+    # Grouped bar chart renders with reference annotations
+    fig = plot_compare_scores_bar(long_df, metric="f1_strict", ref_workspace="Base")
+    assert len(fig.data) == 3
+    assert any("(ref)" in str(t) for t in fig.data[0].text)
+    assert any("+0.06" in str(t) for t in fig.data[1].text)
+
+
+def test_glossary_covers_all_required_terms_and_search():
+    """All 17 required vocabulary terms exist in the glossary with tooltips and live search."""
+    required = [
+        "F1 strict", "F1 lenient", "chain", "undecided", "wrong", "missed",
+        "SHD", "MAP@3", "d-separation", "Jaccard", "bootstrap", "block bootstrap",
+        "placebo", "twin run", "i.i.d.", "time series", "tau_max",
+    ]
+    terms = {e["term"] for e in GLOSSARY_ENTRIES}
+    for req in required:
+        assert req in terms, f"Missing glossary term: {req}"
+        assert len(term_help(req)) > 10
+
+    badge = term_badge_html("d-separation")
+    assert "term-q" in badge and "?" in badge and "d-separation" in badge
+
+    assert len(search_glossary("")) == len(GLOSSARY_ENTRIES)
+    res_boot = search_glossary("bootstrap")
+    assert {e["term"] for e in res_boot} >= {"bootstrap", "block bootstrap"}
+    assert search_glossary("zz_nonexistent_term_xyz") == []
+
+
+def test_accessible_matrix_and_network_symbols_and_subtitles():
+    """Truth has white inner border, Found uses distinct lighter blue, subtitles >= 11px, symbols present."""
+    assert FOUND_ACCESSIBLE_COLOR.lower() != COLORS["truth"].lower()
+
+    ws = create_workspace("2", N=300, seed=42)
+    sim = simulate(ws.switches)
+    res = run_method("Granger", sim)
+
+    # Truth matrix: white inner border shapes + ● annotations + >=11px subtitle
+    st_truth = build_full_status_matrix(sim.truth, is_truth_matrix=True)
+    fig_t = plot_adjacency_matrix(sim.truth, st_truth, ws.switches, "Truth", "5 direct arrows")
+    assert len(fig_t.layout.shapes) == len(sim.truth.direct_edges)
+    assert any("●" in str(a.text) for a in fig_t.layout.annotations)
+    assert "font-size:11.5px" in str(fig_t.layout.title.text)
+
+    # Focus mode enlarges subtitle to 13px
+    fig_t_focus = plot_adjacency_matrix(sim.truth, st_truth, ws.switches, "Truth", "5 direct arrows", height=620, focus=True)
+    assert "font-size:13.0px" in str(fig_t_focus.layout.title.text)
+
+    # Method matrix + network view carry accessible symbols (✓ / × / ⇢ / ○)
+    st_m = build_full_status_matrix(sim.truth, res.adj, res.undecided)
+    fig_m = plot_adjacency_matrix(sim.truth, st_m, ws.switches, "Granger", "found 4 · wrong 0")
+    assert any("✓" in str(a.text) for a in fig_m.layout.annotations)
+    fig_net = plot_network_view(sim.truth, st_m, ws.switches, "Granger", "found 4 · wrong 0")
+    assert any("✓" in str(a.text) for a in fig_net.layout.annotations)

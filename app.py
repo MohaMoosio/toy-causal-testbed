@@ -47,6 +47,7 @@ from csv_loader import (
     parse_truth_graph_csv,
     prepare_csv_dataset,
 )
+from glossary import GLOSSARY_ENTRIES, search_glossary, term_badge_html, term_help
 from methods import METHOD_CARDS, diagnose_broken_assumption
 from methods.event_study import compute_step_responses
 from methods.root_cause import FAULT_TYPES, run_root_cause_study
@@ -63,6 +64,7 @@ from methods.teaching import (
     trace_pcmci_plus,
 )
 from plots import (
+    FOUND_ACCESSIBLE_COLOR,
     export_adjacency_grid_png_bytes,
     export_compare_matrices_png_bytes,
     plot_adjacency_matrix,
@@ -118,7 +120,12 @@ from truth import TrueGraphResult, do_cut_matrix, true_graph
 from ui_helpers import (
     METHOD_FAMILIES,
     STORY_STEPS,
+    build_compare_delta_table,
     find_story_workspace,
+    fmt_delta,
+    fmt_pct,
+    fmt_runtime,
+    fmt_score,
     format_run_toast,
     method_disabled_reason,
     recommended_methods_for_workspace,
@@ -181,10 +188,31 @@ st.markdown(
         header[data-testid="stHeader"] button {{
             pointer-events: auto;
         }}
-        [data-testid="stToolbar"],
+        [data-testid="stToolbar"] {{
+            background: transparent !important;
+            pointer-events: none !important;
+        }}
+        [data-testid="stToolbarActions"],
+        [data-testid="stMainMenu"],
         [data-testid="stDecoration"],
         [data-testid="stAppDeployButton"] {{
             display: none !important;
+        }}
+        [data-testid="stExpandSidebarButton"] {{
+            position: fixed !important;
+            top: 10px !important;
+            left: 10px !important;
+            z-index: 999999 !important;
+            pointer-events: auto !important;
+            background: #FFFFFF !important;
+            border: 1px solid #CBD5E1 !important;
+            border-radius: 6px !important;
+            box-shadow: 0 1px 4px rgba(14, 42, 82, 0.14) !important;
+            color: {COLORS['truth']} !important;
+        }}
+        [data-testid="stExpandSidebarButton"]:hover {{
+            background: #EEF4FC !important;
+            border-color: {COLORS['found']} !important;
         }}
         .block-container {{
             padding-top: 1.35rem !important;
@@ -192,39 +220,31 @@ st.markdown(
             padding-right: 2.25rem !important;
             padding-bottom: 2rem;
         }}
-        section[data-testid="stSidebar"] {{
+        section[data-testid="stSidebar"]:not([data-collapsed="true"]) {{
             min-width: 320px !important;
             width: 320px !important;
+        }}
+        section[data-testid="stSidebar"][data-collapsed="true"] {{
+            min-width: 0 !important;
+            width: 0 !important;
+            overflow: hidden !important;
         }}
         section[data-testid="stSidebar"] > div:first-child {{
             padding-top: 1.1rem !important;
         }}
-        /* Compact single-row horizontally scrolling pill tabs for workspaces */
+        /* Compact wrapping pill tabs for workspaces (grows vertically as workspaces are added) */
         .st-key-ws_pill_strip {{
             display: flex !important;
             flex-direction: row !important;
-            flex-wrap: nowrap !important;
+            flex-wrap: wrap !important;
             align-items: center !important;
             gap: 6px !important;
             background: #F8FAFD;
             border: 1px solid #E2E8F0;
             border-radius: 10px;
-            padding: 5px 8px !important;
-            overflow-x: auto !important;
-            overflow-y: hidden !important;
-            scrollbar-width: thin;
-            scrollbar-color: #CBD5E1 transparent;
+            padding: 6px 8px !important;
+            overflow: visible !important;
             max-width: 100%;
-        }}
-        .st-key-ws_pill_strip::-webkit-scrollbar {{
-            height: 6px;
-        }}
-        .st-key-ws_pill_strip::-webkit-scrollbar-track {{
-            background: transparent;
-        }}
-        .st-key-ws_pill_strip::-webkit-scrollbar-thumb {{
-            background: #CBD5E1;
-            border-radius: 999px;
         }}
         .st-key-ws_pill_strip > div {{
             flex: 0 0 auto !important;
@@ -399,11 +419,56 @@ st.markdown(
             font-weight: 500;
         }}
         .legend-box {{
-            width: 15px;
-            height: 15px;
+            width: 17px;
+            height: 17px;
             border-radius: 3px;
-            display: inline-block;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 11px;
+            font-weight: 800;
+            line-height: 1;
             border: 1px solid #CBD5E1;
+            box-sizing: border-box;
+        }}
+        .term-wrap {{
+            display: inline-flex;
+            align-items: center;
+            gap: 3px;
+            cursor: help;
+        }}
+        .term-q {{
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 14px;
+            height: 14px;
+            border-radius: 999px;
+            background: #E8EFFA;
+            border: 1px solid #B7CBE8;
+            color: {COLORS['truth']};
+            font-size: 10px;
+            font-weight: 700;
+            line-height: 1;
+            cursor: help;
+        }}
+        .glossary-card {{
+            border: 1px solid #E2E8F0;
+            border-left: 4px solid {COLORS['found']};
+            border-radius: 6px;
+            padding: 0.65rem 0.85rem;
+            margin-bottom: 0.55rem;
+            background: #FAFCFF;
+        }}
+        .glossary-card h5 {{
+            margin: 0 0 0.25rem 0;
+            color: {COLORS['truth']};
+            font-size: 1.0rem;
+        }}
+        .glossary-card p {{
+            margin: 0.15rem 0;
+            font-size: 0.9rem;
+            line-height: 1.4;
         }}
         .ws-meta-pill {{
             display: inline-block;
@@ -414,7 +479,7 @@ st.markdown(
             padding: 0.2rem 0.55rem;
             font-size: 0.86rem;
             font-weight: 500;
-            margin-bottom: 0.5rem;
+            margin-bottom: 0.25rem;
         }}
         .nav-bar-box {{
             background: #F8FAFD;
@@ -422,6 +487,27 @@ st.markdown(
             border-radius: 8px;
             padding: 0.55rem 0.8rem 0.35rem 0.8rem;
             margin-bottom: 0.85rem;
+        }}
+        /* Compact ? Glossary & ⓘ Run details trigger pills */
+        .st-key-hdr_controls {{
+            display: flex !important;
+            flex-direction: row !important;
+            align-items: center !important;
+            justify-content: flex-end !important;
+            gap: 10px !important;
+            padding-top: 0.65rem !important;
+        }}
+        .st-key-hdr_controls > div {{
+            flex: 0 0 auto !important;
+            width: auto !important;
+        }}
+        .st-key-hdr_controls button {{
+            border-radius: 999px !important;
+            min-height: 30px !important;
+            height: 30px !important;
+            padding: 0.15rem 0.7rem !important;
+            font-size: 0.84rem !important;
+            white-space: nowrap !important;
         }}
     </style>
     """,
@@ -668,51 +754,124 @@ def _render_equations_latex(
 
 
 def _render_color_legend(has_truth: bool = True) -> None:
+    """Colour- and symbol-accessible legend with '?' tooltips (Parts 2.5 & 2.6)."""
     if has_truth:
+        # (label, bg_hex, fg_hex, symbol, glossary_term_or_None, extra_box_css)
         items = [
-            ("Truth", COLORS["truth"], ""),
-            ("Found (TP)", COLORS["found"], ""),
-            ("Missed (FN)", COLORS["missed"], ""),
-            ("Wrong (FP)", COLORS["wrong"], ""),
-            ("Chain (indirect)", COLORS["chain"], ""),
-            ("Undecided (○)", COLORS["undecided"], "○"),
-            ("Hidden variable", COLORS["hidden"], ""),
+            ("Truth", COLORS["truth"], "#FFFFFF", "●", None, "box-shadow: inset 0 0 0 2px #FFFFFF;"),
+            ("Found (TP)", FOUND_ACCESSIBLE_COLOR, "#FFFFFF", "✓", None, ""),
+            ("Missed (FN)", COLORS["missed"], "#0E2A52", "", "missed", ""),
+            ("Wrong (FP)", COLORS["wrong"], "#0E2A52", "×", "wrong", ""),
+            ("Chain (indirect)", COLORS["chain"], "#0E2A52", "⇢", "chain", ""),
+            ("Undecided", COLORS["undecided"], "#0E2A52", "○", "undecided", ""),
+            ("Hidden var", COLORS["hidden"], "#475569", "", None, ""),
         ]
     else:
         items = [
-            ("Drawn arrow", COLORS["found"], "●"),
-            ("Undecided (○)", COLORS["undecided"], "○"),
+            ("Drawn arrow", FOUND_ACCESSIBLE_COLOR, "#FFFFFF", "●", None, ""),
+            ("Undecided", COLORS["undecided"], "#0E2A52", "○", "undecided", ""),
         ]
-    chips = "".join(
-        f'<span class="legend-chip"><span class="legend-box" style="background:{col};text-align:center;line-height:13px;font-size:10px;color:#FFFFFF;">{mark}</span>{lbl}</span>'
-        for lbl, col, mark in items
+    chips_list: List[str] = []
+    for lbl, col, fg, mark, gterm, extra_css in items:
+        lbl_html = term_badge_html(gterm, lbl) if gterm else lbl
+        chips_list.append(
+            f'<span class="legend-chip">'
+            f'<span class="legend-box" style="background:{col};color:{fg};{extra_css}">{mark}</span>'
+            f"{lbl_html}</span>"
+        )
+    chips_list.append(
+        '<span class="legend-chip" style="margin-left:auto;color:#5B6B82;font-weight:400;">'
+        "Read each matrix as: row = cause → column = effect</span>"
     )
-    chips += '<span class="legend-chip" style="margin-left:auto;color:#5B6B82;font-weight:400;">Read each matrix as: row = cause → column = effect</span>'
-    st.markdown(f'<div class="legend-row">{chips}</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="legend-row">{"".join(chips_list)}</div>', unsafe_allow_html=True)
 
 
 def _render_diff_legend(name_a: str, name_b: str) -> None:
     items = [
-        ("Same in both (=)", COLORS["found"], "="),
-        (f"Only in A: {name_a}", COLORS["wrong"], "A"),
-        (f"Only in B: {name_b}", "#2E8B57", "B"),
-        ("Not observed in both", COLORS["hidden"], ""),
+        ("Same in both (=)", FOUND_ACCESSIBLE_COLOR, "#FFFFFF", "="),
+        (f"Only in A: {name_a}", COLORS["wrong"], "#0E2A52", "A"),
+        (f"Only in B: {name_b}", "#2E8B57", "#FFFFFF", "B"),
+        ("Not observed in both", COLORS["hidden"], "#475569", ""),
     ]
     chips = "".join(
-        f'<span class="legend-chip"><span class="legend-box" style="background:{col};color:#FFFFFF;text-align:center;line-height:14px;font-size:10px;font-weight:700;">{mark}</span>{lbl}</span>'
-        for lbl, col, mark in items
+        f'<span class="legend-chip"><span class="legend-box" style="background:{col};color:{fg};">{mark}</span>{lbl}</span>'
+        for lbl, col, fg, mark in items
     )
     st.markdown(f'<div class="legend-row">{chips}</div>', unsafe_allow_html=True)
 
 
-def _render_run_details_box(ws: Workspace) -> None:
-    """Collapsible reproducibility stamp card (Part B)."""
+@st.dialog("📖 Glossary — plain-language terms", width="large")
+def _show_glossary_dialog() -> None:
+    """Searchable glossary modal accessible from any tab via the header '? Glossary' button (Part 2.5)."""
+    q = st.text_input(
+        "Search terms",
+        placeholder="Type a term or keyword (e.g. F1, chain, d-separation, bootstrap, tau_max)...",
+        key="glossary_search_input",
+    )
+    matches = search_glossary(q)
+    st.caption(f"Showing **{len(matches)}** of **{len(GLOSSARY_ENTRIES)}** terms.")
+    if not matches:
+        st.info("No matching glossary terms. Try a shorter keyword.")
+    else:
+        for entry in matches:
+            st.markdown(
+                f"""
+                <div class="glossary-card">
+                    <h5>{entry['term']}</h5>
+                    <p><b>In short:</b> {entry['short']}</p>
+                    <p>{entry['detail']}</p>
+                    <p style="color:#475569;"><i>Example:</i> {entry['example']}</p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+    if st.button("Close", type="primary", key="glossary_close_btn"):
+        st.rerun()
+
+
+@st.dialog("Enlarged view", width="large")
+def _show_focus_dialog(fig: go.Figure, caption: str = "") -> None:
+    """Full-width focus view modal for any adjacency matrix, network view, or heatmap (Part 2.4)."""
+    if caption:
+        st.caption(caption)
+    st.plotly_chart(fig, width="stretch", key="focus_dialog_chart")
+    if st.button("Close (or press Esc)", type="secondary", key="focus_dialog_close_btn"):
+        st.rerun()
+
+
+def _render_enlargeable_matrix(
+    fig: go.Figure,
+    focus_fig_factory: Any,
+    *,
+    key: str,
+    width: str = "stretch",
+    focus_caption: str = "",
+) -> None:
+    """Render a matrix/heatmap chart with a compact '⤢ Enlarge' button opening the Focus dialog."""
+    _render_chart(fig, width=width, key=key)
+    if st.button(
+        "⤢ Enlarge",
+        type="tertiary",
+        key=f"{key}_enlarge",
+        help="Open this matrix full width with larger labels (Esc or Close returns).",
+    ):
+        _show_focus_dialog(focus_fig_factory(), caption=focus_caption)
+
+
+def _render_run_details_popover(ws: Workspace) -> None:
+    """Compact 'ⓘ Run details' popover button replacing the full-width stamp expander (Part 2.6)."""
     stamp = ws.stamp or ws.refresh_stamp()
     one_line = format_stamp_one_line(stamp)
     git = stamp.get("git", {})
-    with st.expander("Run details (reproducibility stamp)", expanded=False):
+    with st.popover(
+        "ⓘ Run details",
+        type="tertiary",
+        width="content",
+        help="Reproducibility stamp: git commit, Python/package versions, seed, and full settings.",
+    ):
+        st.markdown("**Reproducibility stamp**")
         st.code(one_line, language=None)
-        c1, c2, c3, c4 = st.columns(4)
+        c1, c2 = st.columns(2)
         c1.metric("Git commit", git.get("commit_short", "unknown"), delta=git.get("status_text", ""), delta_color="off")
         c2.metric("Python", stamp.get("python", "?"))
         p_lbl = (
@@ -720,20 +879,18 @@ def _render_run_details_box(ws: Workspace) -> None:
             if ws.kind == "csv"
             else f"Step {stamp.get('preset', '?')} · s={stamp.get('seeds', ['?'])[0]}"
         )
+        c3, c4 = st.columns(2)
         c3.metric("Source / Seed", p_lbl)
         c4.metric("Timestamp", stamp.get("timestamp", ""))
-        col_pkg, col_cfg = st.columns(2)
-        with col_pkg:
-            pkgs = stamp.get("packages", {})
-            st.caption("Installed package versions")
-            st.dataframe(
-                pd.DataFrame({"Package": list(pkgs.keys()), "Version": list(pkgs.values())}),
-                width="stretch",
-                hide_index=True,
-                height=210,
-            )
-        with col_cfg:
-            st.caption("Full settings JSON")
+        pkgs = stamp.get("packages", {})
+        st.caption("Installed package versions")
+        st.dataframe(
+            pd.DataFrame({"Package": list(pkgs.keys()), "Version": list(pkgs.values())}),
+            width="stretch",
+            hide_index=True,
+            height=170,
+        )
+        with st.expander("Full settings JSON", expanded=False):
             st.json(stamp.get("settings", {}), expanded=False)
 
 
@@ -831,11 +988,11 @@ def _render_workspace_tab_bar(workspaces: Dict[str, Workspace], active_id: str) 
     """Compact single-row horizontally scrolling pill tabs + separate right-aligned action toolbar."""
     ws_ids = list(workspaces.keys())
 
-    # Two distinct zones on one compact row: scrollable pill tabs (left) | utility toolbar (right)
-    col_tabs, col_actions = st.columns([3.35, 1.65], gap="small", vertical_alignment="center")
+    # Two distinct zones: wrapping pill tabs (left, grows vertically) | utility toolbar (top-right)
+    col_tabs, col_actions = st.columns([3.35, 1.65], gap="small", vertical_alignment="top")
 
     with col_tabs:
-        with st.container(horizontal=True, wrap=False, gap="small", key="ws_pill_strip"):
+        with st.container(horizontal=True, wrap=True, gap="small", key="ws_pill_strip"):
             for wid in ws_ids:
                 w = workspaces[wid]
                 dot, _, state_lbl = workspace_status_dot(w)
@@ -1035,7 +1192,7 @@ def _render_story_mode(workspaces: Dict[str, Workspace]) -> None:
     talk = story_talking_points(sid)
 
     # Navigation bar: Back | Step X of 9 | Next | Display view | Saved 20-seed toggle
-    sc1, sc2, sc3, sc4, sc5 = st.columns([0.85, 2.35, 0.85, 1.45, 1.65], gap="small")
+    sc1, sc2, sc3, sc4, sc5 = st.columns([0.75, 2.25, 0.75, 1.10, 2.15], gap="small")
     if sc1.button("◀ Back", disabled=(idx <= 0), width="stretch", key="story_back_btn"):
         st.session_state["story_idx"] = max(0, idx - 1)
         st.rerun()
@@ -1074,7 +1231,7 @@ def _render_story_mode(workspaces: Dict[str, Workspace]) -> None:
 
     if matched_ws is None:
         # Never run anything automatically — show System diagram + explicit run button
-        c_warn, c_run = st.columns([2.6, 1.7])
+        c_warn, c_run = st.columns([1.85, 2.45])
         c_warn.warning(
             f"**Run this step first:** no open workspace has cached results for Step {sid} yet."
         )
@@ -1138,7 +1295,7 @@ def _render_story_mode(workspaces: Dict[str, Workspace]) -> None:
                     if m_name in done_map and done_map[m_name].status == "done":
                         res = done_map[m_name]
                         sc = score_graph(res.adj, sim_res.truth, res.undecided)
-                        cap = f"F1={sc.f1_strict:.2f} · found {sc.found} · wrong {sc.wrong} · chain {sc.chain} · missed {sc.missed}"
+                        cap = f"F1={fmt_score(sc.f1_strict)} · found {sc.found} · wrong {sc.wrong} · chain {sc.chain} · missed {sc.missed}"
                         panels.append(
                             {
                                 "title": f"{method_label(m_name)}",
@@ -1163,7 +1320,21 @@ def _render_story_mode(workspaces: Dict[str, Workspace]) -> None:
                                     method_lag_info=panel["lag_info"],
                                     height=380,
                                 )
-                                _render_chart(fig, key=f"story_mat_{sid}_{r0}_{ci}")
+                                _render_enlargeable_matrix(
+                                    fig,
+                                    lambda p=panel: plot_adjacency_matrix(
+                                        sim_res.truth,
+                                        p["status_mat"],
+                                        matched_ws.switches,
+                                        p["title"],
+                                        p["caption"],
+                                        method_lag_info=p["lag_info"],
+                                        height=620,
+                                        focus=True,
+                                    ),
+                                    key=f"story_mat_{sid}_{r0}_{ci}",
+                                    focus_caption=f"Step {sid} — {panel['title']}",
+                                )
 
     if show_saved_20:
         saved_csv = RESULTS_DIR / "summary_20seeds.csv"
@@ -1183,16 +1354,25 @@ def _render_story_mode(workspaces: Dict[str, Workspace]) -> None:
                 disp = pd.DataFrame(
                     {
                         "Method": [method_label(m) for m in step_sub["method"]],
-                        "F1 strict": step_sub["f1_strict_mean"].round(2),
+                        "F1 strict": [fmt_score(v) for v in step_sub["f1_strict_mean"]],
                         "95% CI": [
-                            f"[{lo:.2f}, {hi:.2f}]"
+                            f"[{fmt_score(lo)}, {fmt_score(hi)}]"
                             for lo, hi in zip(step_sub["f1_strict_ci_low"], step_sub["f1_strict_ci_high"])
                         ],
-                        "F1 lenient": step_sub["f1_lenient_mean"].round(2),
+                        "F1 lenient": [fmt_score(v) for v in step_sub["f1_lenient_mean"]],
                         "SHD": step_sub["shd_mean"].round(1),
                     }
                 )
-                st.dataframe(disp, width="stretch", hide_index=True)
+                st.dataframe(
+                    disp,
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "F1 strict": st.column_config.Column(help=term_help("F1 strict")),
+                        "F1 lenient": st.column_config.Column(help=term_help("F1 lenient")),
+                        "SHD": st.column_config.Column(help=term_help("SHD")),
+                    },
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -1210,7 +1390,8 @@ if pres_mode:
         """
         <style>
             section[data-testid="stSidebar"] { display: none !important; }
-            [data-testid="collapsedControl"] { display: none !important; }
+            [data-testid="collapsedControl"],
+            [data-testid="stExpandSidebarButton"] { display: none !important; }
             .block-container { padding-top: 0.75rem !important; max-width: 100% !important; }
             html, body, [class*="css"] { font-size: 1.18rem; }
             h1 { font-size: 2.3rem !important; }
@@ -1399,7 +1580,7 @@ else:
                         elif m_res is None:
                             badge = ""
                         elif m_res.status == "done":
-                            badge = f" :green[✓ {m_res.runtime_sec:.1f} s]"
+                            badge = f" :green[✓ {fmt_runtime(m_res.runtime_sec)}]"
                         elif m_res.status == "not_applicable":
                             badge = " :gray[n/a]"
                         else:
@@ -1408,19 +1589,25 @@ else:
                         rec_mark = " ★" if m_name in rec_set else ""
                         lbl = method_label(m_name)
                         chk_key = _ws_key(active_id, f"chk_{m_name}")
+                        if is_disabled:
+                            m_help = f"Disabled: {dis_reason}."
+                        elif m_name == "Event study (twin, simulator only)":
+                            m_help = term_help("twin run")
+                        elif m_name.startswith("Event study"):
+                            m_help = term_help("placebo")
+                        elif m_dtype == "i.i.d." and not current_switches.static:
+                            m_help = f"{term_help('i.i.d.')} On time-series steps it ignores time order."
+                        elif m_dtype == "i.i.d.":
+                            m_help = term_help("i.i.d.")
+                        elif m_dtype == "time series":
+                            m_help = term_help("time series")
+                        else:
+                            m_help = None
                         checked = st.checkbox(
                             f"{lbl}{rec_mark}{badge}",
                             disabled=is_disabled,
                             key=chk_key,
-                            help=(
-                                f"Disabled: {dis_reason}."
-                                if is_disabled
-                                else (
-                                    "i.i.d. method: if run on time-series data it ignores time order."
-                                    if (m_dtype == "i.i.d." and not current_switches.static)
-                                    else None
-                                )
-                            ),
+                            help=m_help,
                         )
                         if checked and not is_disabled:
                             selected_methods.append(m_name)
@@ -1678,7 +1865,7 @@ if is_csv_ws:
         "adds": "User-loaded CSV dataset.",
         "watch_for": "Inspect the Data, Graphs, Stability, and Verify tabs.",
     }
-    page_title_txt = f"{ws.name} — CSV Dataset ({ws.csv_meta.get('filename', 'custom')})"
+    page_title_txt = ws.name
 else:
     step_info = STEP_METADATA[current_switches.step_id]
     _step_title = f"Step {current_switches.step_id}: {step_info['name']}"
@@ -1723,17 +1910,29 @@ if pres_mode:
     else:
         st.title(page_title_txt)
 else:
-    hdr_title, hdr_pres = st.columns([3.4, 1.15], gap="small")
+    hdr_title, hdr_ctrl = st.columns([3.0, 1.95], gap="small", vertical_alignment="center")
     hdr_title.title(page_title_txt)
-    with hdr_pres:
-        st.write("")
-        st.toggle("🎤 Presentation mode", key="presentation_mode")
+    with hdr_ctrl:
+        with st.container(horizontal=True, wrap=False, horizontal_alignment="right", vertical_alignment="center", gap="small", key="hdr_controls"):
+            if st.button(
+                "? Glossary",
+                type="secondary",
+                width="content",
+                key="header_glossary_btn",
+                help="Search plain-language definitions of F1, chain, SHD, d-separation, bootstrap, tau_max, and more.",
+            ):
+                _show_glossary_dialog()
+            st.toggle("🎤 Presentation mode", key="presentation_mode")
 
-    st.markdown(
+    meta_l, meta_r = st.columns([3.85, 1.05], gap="small", vertical_alignment="center")
+    meta_l.markdown(
         f'<span class="ws-meta-pill">Workspace: {ws.name} · {ws.status_label()}</span> '
         f'<span style="color:#5B6B82;font-size:0.9rem;">{ws.settings_summary()}</span>',
         unsafe_allow_html=True,
     )
+    with meta_r:
+        with st.container(horizontal=True, horizontal_alignment="right"):
+            _render_run_details_popover(ws)
 
     # Top-level 3-group navigation (stacked rows, remembers group & tab across workspace switches)
     with st.container(border=True):
@@ -1766,7 +1965,6 @@ else:
                 "This workspace's old results were cleared; other workspaces are untouched.</div>",
                 unsafe_allow_html=True,
             )
-        _render_run_details_box(ws)
 
 
 # ===========================================================================
@@ -1868,7 +2066,7 @@ elif active_tab == "Data":
             m2.metric(
                 "Var(T) closed loop",
                 f"{var_T_cl:.3f}",
-                delta=f"{100*(var_T_cl/max(var_T_open,1e-9)-1):.1f}%",
+                delta=f"{round(100*(var_T_cl/max(var_T_open,1e-9)-1)):+.0f} %",
                 delta_color="inverse",
             )
             m3.metric("Var(u) open loop", f"{var_u_open:.3f}")
@@ -1878,7 +2076,11 @@ elif active_tab == "Data":
             )
 
         if ws.sim_step_responses is not None:
-            st.subheader("Step 5: Average step response (Stepped − Twin vs Placebo band)")
+            st.markdown(
+                f"### Step 5: Average step response (Stepped − {term_badge_html('twin run', 'Twin')} vs "
+                f"{term_badge_html('placebo', 'Placebo')} band)",
+                unsafe_allow_html=True,
+            )
             sr = ws.sim_step_responses
             tgt = st.selectbox("Intervention target", options=list(sr.keys()), key=_ws_key(active_id, "step_resp_tgt"))
             _render_chart(plot_step_responses(sr, tgt), width="stretch")
@@ -2089,7 +2291,7 @@ elif active_tab == "Why?":
             if ws.has_truth:
                 sc = score_graph(done_map[m_name].adj, ws.sim_result.truth, done_map[m_name].undecided)
                 live_score_str = (
-                    f" — <b>This run:</b> F1 strict = {sc.f1_strict:.2f}, F1 lenient = {sc.f1_lenient:.2f} "
+                    f" — <b>This run:</b> F1 strict = {fmt_score(sc.f1_strict)}, F1 lenient = {fmt_score(sc.f1_lenient)} "
                     f"(F={sc.found}, W={sc.wrong}, C={sc.chain}, M={sc.missed})"
                 )
             else:
@@ -2136,7 +2338,7 @@ elif active_tab == "Bridge":
         else:
             c_a1, c_a2 = st.columns(2)
             with c_a1:
-                _render_chart(
+                _render_enlargeable_matrix(
                     plot_weighted_matrix(
                         var_res.weights,
                         var_res.variables,
@@ -2144,12 +2346,21 @@ elif active_tab == "Bridge":
                         title="VAR Lag-1 Coefficient Matrix",
                         subtitle="Rows = cause (t-1), columns = effect (t)",
                     ),
-                    width="stretch",
+                    lambda: plot_weighted_matrix(
+                        var_res.weights,
+                        var_res.variables,
+                        var_res.variables,
+                        title="VAR Lag-1 Coefficient Matrix",
+                        subtitle="Rows = cause (t-1), columns = effect (t)",
+                        height=600,
+                        focus=True,
+                    ),
+                    key=_ws_key(active_id, "bridge_var_mat"),
                 )
             with c_a2:
                 if ws.has_truth:
                     obs_true = sim_res.truth.submatrix_observed(sim_res.truth.direct_adj).astype(float)
-                    _render_chart(
+                    _render_enlargeable_matrix(
                         plot_weighted_matrix(
                             obs_true,
                             sim_res.truth.observed_vars,
@@ -2157,7 +2368,16 @@ elif active_tab == "Bridge":
                             title="True Direct Adjacency Matrix",
                             subtitle="Rows = cause, columns = effect (1 = direct arrow)",
                         ),
-                        width="stretch",
+                        lambda: plot_weighted_matrix(
+                            obs_true,
+                            sim_res.truth.observed_vars,
+                            sim_res.truth.observed_vars,
+                            title="True Direct Adjacency Matrix",
+                            subtitle="Rows = cause, columns = effect (1 = direct arrow)",
+                            height=600,
+                            focus=True,
+                        ),
+                        key=_ws_key(active_id, "bridge_true_mat"),
                     )
                 else:
                     st.info("No ground-truth graph supplied for this CSV workspace — showing VAR(1) weights only.")
@@ -2182,14 +2402,16 @@ elif active_tab == "Bridge":
         adj_after = do_cut_matrix(current_truth.direct_adj, do_idx).astype(float)
         cb1, cb2 = st.columns(2)
         with cb1:
-            _render_chart(
+            _render_enlargeable_matrix(
                 plot_weighted_matrix(adj_before, current_truth.variables, current_truth.variables, f"Before do({do_var})"),
-                width="stretch",
+                lambda: plot_weighted_matrix(adj_before, current_truth.variables, current_truth.variables, f"Before do({do_var})", height=600, focus=True),
+                key=_ws_key(active_id, f"bridge_do_before_{do_var}"),
             )
         with cb2:
-            _render_chart(
+            _render_enlargeable_matrix(
                 plot_weighted_matrix(adj_after, current_truth.variables, current_truth.variables, f"After do({do_var}) — column '{do_var}' zeroed"),
-                width="stretch",
+                lambda: plot_weighted_matrix(adj_after, current_truth.variables, current_truth.variables, f"After do({do_var}) — column '{do_var}' zeroed", height=600, focus=True),
+                key=_ws_key(active_id, f"bridge_do_after_{do_var}"),
             )
 
         if is_csv_ws:
@@ -2255,7 +2477,7 @@ elif active_tab == "Bridge":
             _render_chart(plot_kalman_recovery(kf_res), width="stretch")
             cm1, cm2 = st.columns(2)
             with cm1:
-                _render_chart(
+                _render_enlargeable_matrix(
                     plot_weighted_matrix(
                         kf_res["A_mat"],
                         kf_res["state_labels"],
@@ -2263,10 +2485,19 @@ elif active_tab == "Bridge":
                         title="State Transition Matrix A",
                         subtitle="Hidden state(t-1) → Hidden state(t) (row=effect, col=cause in x_t = A x_{t-1})",
                     ),
-                    width="stretch",
+                    lambda: plot_weighted_matrix(
+                        kf_res["A_mat"],
+                        kf_res["state_labels"],
+                        kf_res["state_labels"],
+                        title="State Transition Matrix A",
+                        subtitle="Hidden state(t-1) → Hidden state(t) (row=effect, col=cause in x_t = A x_{t-1})",
+                        height=600,
+                        focus=True,
+                    ),
+                    key=_ws_key(active_id, "bridge_kf_A"),
                 )
             with cm2:
-                _render_chart(
+                _render_enlargeable_matrix(
                     plot_weighted_matrix(
                         kf_res["C_mat"],
                         kf_res["obs_labels"],
@@ -2274,7 +2505,16 @@ elif active_tab == "Bridge":
                         title="Measurement Matrix C",
                         subtitle="Hidden state(t) → Recorded observation(t) (y_t = C x_t)",
                     ),
-                    width="stretch",
+                    lambda: plot_weighted_matrix(
+                        kf_res["C_mat"],
+                        kf_res["obs_labels"],
+                        kf_res["state_labels"],
+                        title="Measurement Matrix C",
+                        subtitle="Hidden state(t) → Recorded observation(t) (y_t = C x_t)",
+                        height=600,
+                        focus=True,
+                    ),
+                    key=_ws_key(active_id, "bridge_kf_C"),
                 )
 
         hmm_res = ws.bridge_hmm_result
@@ -2284,7 +2524,7 @@ elif active_tab == "Bridge":
             with ch1:
                 _render_chart(plot_hmm_decoding(hmm_res), width="stretch")
             with ch2:
-                _render_chart(
+                _render_enlargeable_matrix(
                     plot_weighted_matrix(
                         hmm_res["transmat_learned"],
                         hmm_res["state_names"],
@@ -2293,7 +2533,16 @@ elif active_tab == "Bridge":
                         subtitle="P(state t | state t-1) — links states, not variables",
                         height=330,
                     ),
-                    width="stretch",
+                    lambda: plot_weighted_matrix(
+                        hmm_res["transmat_learned"],
+                        hmm_res["state_names"],
+                        hmm_res["state_names"],
+                        title="Learned 2×2 HMM Transition Matrix",
+                        subtitle="P(state t | state t-1) — links states, not variables",
+                        height=580,
+                        focus=True,
+                    ),
+                    key=_ws_key(active_id, "bridge_hmm_T"),
                 )
 
 
@@ -2317,7 +2566,17 @@ elif active_tab == "Graphs":
             if view_mode == "Adjacency matrices"
             else plot_network_view(current_truth, truth_st, current_switches, "Truth", f"{len(current_truth.direct_edges)} direct arrows")
         )
-        _render_chart(fig_t, width="content")
+        _render_enlargeable_matrix(
+            fig_t,
+            lambda: (
+                plot_adjacency_matrix(current_truth, truth_st, current_switches, "Truth", f"{len(current_truth.direct_edges)} direct arrows", height=620, focus=True)
+                if view_mode == "Adjacency matrices"
+                else plot_network_view(current_truth, truth_st, current_switches, "Truth", f"{len(current_truth.direct_edges)} direct arrows", height=620, focus=True)
+            ),
+            key=_ws_key(active_id, f"graphs_truth_empty_{view_mode}"),
+            width="content",
+            focus_caption="Truth — direct causal equations",
+        )
     else:
         sim_res = ws.sim_result
         done_map = ws.method_results
@@ -2355,7 +2614,7 @@ elif active_tab == "Graphs":
                 cap += " · ⚠️ ignores time order"
             panels.append(
                 {
-                    "title": f"{method_label(m_name)} ({res.runtime_sec:.2f}s)",
+                    "title": f"{method_label(m_name)} ({fmt_runtime(res.runtime_sec)})",
                     "status_mat": st_mat,
                     "caption": cap,
                     "lag_info": res.lag_info,
@@ -2390,6 +2649,16 @@ elif active_tab == "Graphs":
                             panel["caption"],
                             method_lag_info=panel["lag_info"],
                         )
+                        focus_fn = lambda p=panel: plot_adjacency_matrix(
+                            sim_res.truth,
+                            p["status_mat"],
+                            current_switches,
+                            p["title"],
+                            p["caption"],
+                            method_lag_info=p["lag_info"],
+                            height=620,
+                            focus=True,
+                        )
                     else:
                         fig = plot_network_view(
                             sim_res.truth,
@@ -2398,7 +2667,22 @@ elif active_tab == "Graphs":
                             panel["title"],
                             panel["caption"],
                         )
-                    _render_chart(fig, width="stretch")
+                        focus_fn = lambda p=panel: plot_network_view(
+                            sim_res.truth,
+                            p["status_mat"],
+                            current_switches,
+                            p["title"],
+                            p["caption"],
+                            height=620,
+                            focus=True,
+                        )
+                    _render_enlargeable_matrix(
+                        fig,
+                        focus_fn,
+                        key=_ws_key(active_id, f"graphs_p_{row_start}_{c_idx}_{view_mode}"),
+                        width="stretch",
+                        focus_caption=f"{ws.name} — {panel['title']}",
+                    )
 
         if len(panels) > min_for_methods:
             stamp_line = format_stamp_one_line(ws.stamp)
@@ -2451,12 +2735,20 @@ elif active_tab == "Scores":
                         "Status": res.status,
                         "Drawn arrows": n_dr,
                         "Undecided": n_un,
-                        "Runtime (s)": round(res.runtime_sec, 3),
+                        "Runtime": fmt_runtime(res.runtime_sec),
                         "Notes": res.notes,
                     }
                 )
             if sum_rows:
-                st.dataframe(pd.DataFrame(sum_rows), width="stretch", hide_index=True)
+                st.dataframe(
+                    pd.DataFrame(sum_rows),
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "Data type": st.column_config.Column(help=f"i.i.d.: {term_help('i.i.d.')} | time series: {term_help('time series')}"),
+                        "Undecided": st.column_config.Column(help=term_help("undecided")),
+                    },
+                )
     elif not data_is_fresh or ws.sim_result is None:
         _render_empty_simulate_cta(ws, "Simulate data and run methods to compute single-run scores.", "scores")
     else:
@@ -2476,9 +2768,9 @@ elif active_tab == "Scores":
                         "Data type": METHOD_DATA_TYPE.get(m_name, "any"),
                         "Status": res.status,
                         "Found": None, "Wrong": None, "Chain": None, "Missed": None, "Undecided": None,
-                        "Precision (strict)": None, "Recall": None, "F1 strict": None, "F1 lenient": None,
-                        "Ancestral F1": None, "SHD": None,
-                        "Runtime (s)": round(res.runtime_sec, 3),
+                        "Precision (strict)": "—", "Recall": "—", "F1 strict": "—", "F1 lenient": "—",
+                        "Ancestral F1": "—", "SHD": None,
+                        "Runtime": fmt_runtime(res.runtime_sec),
                         "Notes": res.notes,
                     }
                 )
@@ -2495,13 +2787,13 @@ elif active_tab == "Scores":
                     "Chain": sc.chain,
                     "Missed": sc.missed,
                     "Undecided": sc.undecided,
-                    "Precision (strict)": round(sc.precision_strict, 3),
-                    "Recall": round(sc.recall_strict, 3),
-                    "F1 strict": round(sc.f1_strict, 3),
-                    "F1 lenient": round(sc.f1_lenient, 3),
-                    "Ancestral F1": round(sc.ancestral_f1, 3),
+                    "Precision (strict)": fmt_score(sc.precision_strict),
+                    "Recall": fmt_score(sc.recall_strict),
+                    "F1 strict": fmt_score(sc.f1_strict),
+                    "F1 lenient": fmt_score(sc.f1_lenient),
+                    "Ancestral F1": fmt_score(sc.ancestral_f1),
                     "SHD": sc.shd,
-                    "Runtime (s)": round(res.runtime_sec, 3),
+                    "Runtime": fmt_runtime(res.runtime_sec),
                     "Notes": res.notes,
                 }
             )
@@ -2525,20 +2817,34 @@ elif active_tab == "Scores":
                             "Chain": bsc.chain,
                             "Missed": bsc.missed,
                             "Undecided": bsc.undecided,
-                            "Precision (strict)": round(bsc.precision_strict, 3),
-                            "Recall": round(bsc.recall_strict, 3),
-                            "F1 strict": round(bsc.f1_strict, 3),
-                            "F1 lenient": round(bsc.f1_lenient, 3),
-                            "Ancestral F1": round(bsc.ancestral_f1, 3),
+                            "Precision (strict)": fmt_score(bsc.precision_strict),
+                            "Recall": fmt_score(bsc.recall_strict),
+                            "F1 strict": fmt_score(bsc.f1_strict),
+                            "F1 lenient": fmt_score(bsc.f1_lenient),
+                            "Ancestral F1": fmt_score(bsc.ancestral_f1),
                             "SHD": bsc.shd,
-                            "Runtime (s)": 0.0,
+                            "Runtime": fmt_runtime(0.0),
                             "Notes": bres.notes,
                         }
                     )
 
             _render_chart(plot_f1_bar_chart(plot_scores), width="stretch")
             scores_df = pd.DataFrame(table_rows)
-            st.dataframe(scores_df, width="stretch", hide_index=True)
+            st.dataframe(
+                scores_df,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "Data type": st.column_config.Column(help=f"i.i.d.: {term_help('i.i.d.')} | time series: {term_help('time series')}"),
+                    "Wrong": st.column_config.Column(help=term_help("wrong")),
+                    "Chain": st.column_config.Column(help=term_help("chain")),
+                    "Missed": st.column_config.Column(help=term_help("missed")),
+                    "Undecided": st.column_config.Column(help=term_help("undecided")),
+                    "F1 strict": st.column_config.Column(help=term_help("F1 strict")),
+                    "F1 lenient": st.column_config.Column(help=term_help("F1 lenient")),
+                    "SHD": st.column_config.Column(help=term_help("SHD")),
+                },
+            )
             st.download_button(
                 "⬇ Download scores CSV (with stamp)",
                 data=dataframe_to_stamped_csv(scores_df, format_stamp_one_line(ws.stamp)),
@@ -2591,22 +2897,36 @@ elif active_tab == "Scores":
                     {
                         "Method": [method_label(m) for m in step_sub["method"]],
                         "Data type": [METHOD_DATA_TYPE.get(m, "any") for m in step_sub["method"]],
-                        "Found": step_sub["found_mean"].round(2),
-                        "Wrong": step_sub["wrong_mean"].round(2),
-                        "Chain": step_sub["chain_mean"].round(2),
-                        "Missed": step_sub["missed_mean"].round(2),
-                        "Undecided": step_sub["undecided_mean"].round(2),
-                        "F1 strict (mean)": step_sub["f1_strict_mean"].round(3),
+                        "Found": [fmt_score(v) for v in step_sub["found_mean"]],
+                        "Wrong": [fmt_score(v) for v in step_sub["wrong_mean"]],
+                        "Chain": [fmt_score(v) for v in step_sub["chain_mean"]],
+                        "Missed": [fmt_score(v) for v in step_sub["missed_mean"]],
+                        "Undecided": [fmt_score(v) for v in step_sub["undecided_mean"]],
+                        "F1 strict (mean)": [fmt_score(v) for v in step_sub["f1_strict_mean"]],
                         "F1 strict 95% CI": [
-                            f"[{lo:.3f}, {hi:.3f}]"
+                            f"[{fmt_score(lo)}, {fmt_score(hi)}]"
                             for lo, hi in zip(step_sub["f1_strict_ci_low"], step_sub["f1_strict_ci_high"])
                         ],
-                        "F1 lenient (mean)": step_sub["f1_lenient_mean"].round(3),
-                        "SHD (mean)": step_sub["shd_mean"].round(2),
-                        "Runtime (s)": step_sub["runtime_sec_mean"].round(2),
+                        "F1 lenient (mean)": [fmt_score(v) for v in step_sub["f1_lenient_mean"]],
+                        "SHD (mean)": [fmt_score(v) for v in step_sub["shd_mean"]],
+                        "Runtime": [fmt_runtime(v) for v in step_sub["runtime_sec_mean"]],
                     }
                 )
-                st.dataframe(disp, width="stretch", hide_index=True)
+                st.dataframe(
+                    disp,
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "Data type": st.column_config.Column(help=f"i.i.d.: {term_help('i.i.d.')} | time series: {term_help('time series')}"),
+                        "Wrong": st.column_config.Column(help=term_help("wrong")),
+                        "Chain": st.column_config.Column(help=term_help("chain")),
+                        "Missed": st.column_config.Column(help=term_help("missed")),
+                        "Undecided": st.column_config.Column(help=term_help("undecided")),
+                        "F1 strict (mean)": st.column_config.Column(help=term_help("F1 strict")),
+                        "F1 lenient (mean)": st.column_config.Column(help=term_help("F1 lenient")),
+                        "SHD (mean)": st.column_config.Column(help=term_help("SHD")),
+                    },
+                )
             else:
                 st.info(f"No saved discovery benchmark table for Step `{current_switches.step_id}` (see Root cause tab for Step 7).")
 
@@ -2625,7 +2945,7 @@ elif active_tab == "Root cause":
         | `roller_wear` (`b_vref_v` drops) | `v` | `{v}` | Yes |
         | `downstream_slip` (`b_uw` drops) | `w` | `{w}` | Yes |
         | `sensor_bias` (`y += +bias`) | `y` | `{y}` | Yes |
-        | `disturbance_burst` (`h` jumps) | `h` (hidden) | `{v, w}` | **No** (max strict exact-root ceiling = **75.0 %**) |
+        | `disturbance_burst` (`h` jumps) | `h` (hidden) | `{v, w}` | **No** (max strict exact-root ceiling = **75 %**) |
         """
     )
 
@@ -2664,13 +2984,13 @@ elif active_tab == "Root cause":
             fp_rows.append(
                 {
                     "Feature set": lbl,
-                    "Overall Top-1": round(d["overall_top1"], 3),
-                    "Overall Top-3": round(d["overall_top3"], 3),
-                    "Small Top-1": round(d["per_size"]["small"]["top1_acc"], 3),
-                    "Medium Top-1": round(d["per_size"]["medium"]["top1_acc"], 3),
-                    "Large Top-1": round(d["per_size"]["large"]["top1_acc"], 3),
-                    "False-alarm rate": round(d["false_alarm_rate"], 3),
-                    "Sensor-bias recall": round(d["sensor_bias_recall"], 3),
+                    "Overall Top-1": fmt_score(d["overall_top1"]),
+                    "Overall Top-3": fmt_score(d["overall_top3"]),
+                    "Small Top-1": fmt_score(d["per_size"]["small"]["top1_acc"]),
+                    "Medium Top-1": fmt_score(d["per_size"]["medium"]["top1_acc"]),
+                    "Large Top-1": fmt_score(d["per_size"]["large"]["top1_acc"]),
+                    "False-alarm rate": fmt_score(d["false_alarm_rate"]),
+                    "Sensor-bias recall": fmt_pct(d["sensor_bias_recall"]),
                 }
             )
         st.dataframe(pd.DataFrame(fp_rows), width="stretch", hide_index=True)
@@ -2687,20 +3007,29 @@ elif active_tab == "Root cause":
                 width="stretch",
             )
 
-        st.markdown("#### Graph-based structural-residual parent ranking (single seed)")
+        st.markdown(
+            f"#### Graph-based structural-residual parent ranking (single seed · includes {term_badge_html('MAP@3')})",
+            unsafe_allow_html=True,
+        )
         gr_rows = []
         for gname, d in rc_live["graph_ranking"].items():
             gr_rows.append(
                 {
                     "Graph": gname,
-                    "Earliest-child Top-1 (max 1.00)": round(d["overall_top1"], 3),
-                    "Earliest-child Top-3": round(d["overall_top3"], 3),
-                    "Strict exact-root Top-1 (max 0.75)": round(d["strict_exact_top1"], 3),
-                    "Observable-3 faults Top-1": round(d["obs3_top1"], 3),
-                    "False-alarm rate": round(d["false_alarm_rate"], 3),
+                    "Earliest-child Top-1 (max 1.00)": fmt_score(d["overall_top1"]),
+                    "Earliest-child Top-3": fmt_score(d["overall_top3"]),
+                    "MAP@3": fmt_score(d.get("overall_map3")),
+                    "Strict exact-root Top-1 (max 0.75)": fmt_score(d["strict_exact_top1"]),
+                    "Observable-3 faults Top-1": fmt_score(d["obs3_top1"]),
+                    "False-alarm rate": fmt_score(d["false_alarm_rate"]),
                 }
             )
-        st.dataframe(pd.DataFrame(gr_rows), width="stretch", hide_index=True)
+        st.dataframe(
+            pd.DataFrame(gr_rows),
+            width="stretch",
+            hide_index=True,
+            column_config={"MAP@3": st.column_config.Column(help=term_help("MAP@3"))},
+        )
 
     if st.session_state["show_saved_rc"]:
         meta_path = RESULTS_DIR / "metadata.json"
@@ -2721,11 +3050,11 @@ elif active_tab == "Root cause":
                 fp20_rows.append(
                     {
                         "Feature set": lbl,
-                        "Overall Top-1": f"{d['top1'][0]:.3f} [{d['top1'][1]:.3f}, {d['top1'][2]:.3f}]",
-                        "Overall Top-3": f"{d['top3'][0]:.3f}",
-                        "Small / Med / Large Top-1": f"{d['small_top1'][0]:.2f} / {d['medium_top1'][0]:.2f} / {d['large_top1'][0]:.2f}",
-                        "FAR": f"{d['far'][0]:.3f}",
-                        "Sensor-bias recall": f"{100*d['sensor_bias_rec'][0]:.1f}%",
+                        "Overall Top-1": f"{fmt_score(d['top1'][0])} [{fmt_score(d['top1'][1])}, {fmt_score(d['top1'][2])}]",
+                        "Overall Top-3": fmt_score(d["top3"][0]),
+                        "Small / Med / Large Top-1": f"{fmt_score(d['small_top1'][0])} / {fmt_score(d['medium_top1'][0])} / {fmt_score(d['large_top1'][0])}",
+                        "FAR": fmt_score(d["far"][0]),
+                        "Sensor-bias recall": fmt_pct(d["sensor_bias_rec"][0]),
                     }
                 )
             st.dataframe(pd.DataFrame(fp20_rows), width="stretch", hide_index=True)
@@ -2735,11 +3064,11 @@ elif active_tab == "Root cause":
                 gr20_rows.append(
                     {
                         "Graph": gname,
-                        "Earliest-child Top-1 (max 1.00)": f"{d['top1'][0]:.3f} [{d['top1'][1]:.3f}, {d['top1'][2]:.3f}]",
-                        "Earliest-child Top-3": f"{d['top3'][0]:.3f}",
-                        "Strict exact-root Top-1 (max 0.75)": f"{d['strict_exact_top1'][0]:.3f}",
-                        "Observable-3 faults Top-1": f"{d['obs3_top1'][0]:.3f}",
-                        "FAR": f"{d['far'][0]:.3f}",
+                        "Earliest-child Top-1 (max 1.00)": f"{fmt_score(d['top1'][0])} [{fmt_score(d['top1'][1])}, {fmt_score(d['top1'][2])}]",
+                        "Earliest-child Top-3": fmt_score(d["top3"][0]),
+                        "Strict exact-root Top-1 (max 0.75)": fmt_score(d["strict_exact_top1"][0]),
+                        "Observable-3 faults Top-1": fmt_score(d["obs3_top1"][0]),
+                        "FAR": fmt_score(d["far"][0]),
                     }
                 )
             st.dataframe(pd.DataFrame(gr20_rows), width="stretch", hide_index=True)
@@ -2779,10 +3108,15 @@ elif active_tab == "Compare":
         if len(sel_ws) < 2:
             st.warning("Select at least **2 workspaces** above.")
         else:
-            # Reproducibility stamps for selected workspaces (Part B; hidden in Presentation mode)
+            # Compact 'ⓘ Run details' popover for compared workspaces (Part B & 2.6; hidden in Presentation mode)
             compare_stamp_line = format_compare_stamp_one_line([w.stamp for w in sel_ws])
             if not pres_mode:
-                with st.expander("Run details (reproducibility stamps for compared workspaces)", expanded=False):
+                with st.popover(
+                    "ⓘ Run details (compared workspaces)",
+                    type="tertiary",
+                    width="content",
+                    help="Reproducibility stamps for all compared workspaces.",
+                ):
                     st.code(compare_stamp_line, language=None)
                     for w in sel_ws:
                         st.caption(f"**{w.name}** — `{format_stamp_one_line(w.stamp)}`")
@@ -2857,9 +3191,19 @@ elif active_tab == "Compare":
                                     if cmp_view == "Adjacency matrices"
                                     else plot_network_view(tg, t_st, w.switches, t_title, t_cap, height=340)
                                 )
+                                _render_enlargeable_matrix(
+                                    fig_t,
+                                    lambda _tg=tg, _st=t_st, _sw=w.switches, _tt=t_title, _tc=t_cap, _cv=cmp_view: (
+                                        plot_adjacency_matrix(_tg, _st, _sw, _tt, _tc, height=620, focus=True)
+                                        if _cv == "Adjacency matrices"
+                                        else plot_network_view(_tg, _st, _sw, _tt, _tc, height=620, focus=True)
+                                    ),
+                                    key=f"cmp_t_{w.ws_id}_{chosen_method}_{cmp_view}",
+                                    focus_caption=t_title,
+                                )
                             else:
                                 fig_t = plot_not_run_placeholder(f"{w.name} — Truth", "No ground truth (real CSV)", height=340)
-                            _render_chart(fig_t, width="stretch", key=f"cmp_t_{w.ws_id}_{chosen_method}_{cmp_view}")
+                                _render_chart(fig_t, width="stretch", key=f"cmp_t_{w.ws_id}_{chosen_method}_{cmp_view}")
 
                     # Method row
                     m_cols = st.columns(n_c)
@@ -2871,7 +3215,7 @@ elif active_tab == "Compare":
                                 if getattr(w, "has_truth", True):
                                     sc = score_graph(m_res.adj, w.sim_result.truth, m_res.undecided)
                                     m_st = build_full_status_matrix(w.sim_result.truth, m_res.adj, m_res.undecided)
-                                    m_cap = f"F1={sc.f1_strict:.2f} · found {sc.found} · wrong {sc.wrong} · chain {sc.chain} · missed {sc.missed}"
+                                    m_cap = f"F1={fmt_score(sc.f1_strict)} · found {sc.found} · wrong {sc.wrong} · chain {sc.chain} · missed {sc.missed}"
                                 else:
                                     m_st = build_drawn_only_status_matrix(w.sim_result.truth.variables, m_res.adj, m_res.undecided)
                                     n_dr = int(np.sum((m_res.adj > 0) & (m_res.undecided == 0)))
@@ -2884,7 +3228,16 @@ elif active_tab == "Compare":
                                     if cmp_view == "Adjacency matrices"
                                     else plot_network_view(w.sim_result.truth, m_st, w.switches, m_title, m_cap, height=360)
                                 )
-                                _render_chart(fig_m, width="stretch", key=f"cmp_m_{w.ws_id}_{chosen_method}_{cmp_view}")
+                                _render_enlargeable_matrix(
+                                    fig_m,
+                                    lambda _tg=w.sim_result.truth, _st=m_st, _sw=w.switches, _mt=m_title, _mc=m_cap, _lg=m_res.lag_info, _cv=cmp_view: (
+                                        plot_adjacency_matrix(_tg, _st, _sw, _mt, _mc, method_lag_info=_lg, height=620, focus=True)
+                                        if _cv == "Adjacency matrices"
+                                        else plot_network_view(_tg, _st, _sw, _mt, _mc, height=620, focus=True)
+                                    ),
+                                    key=f"cmp_m_{w.ws_id}_{chosen_method}_{cmp_view}",
+                                    focus_caption=m_title,
+                                )
                             else:
                                 _render_chart(
                                     plot_not_run_placeholder(w.name, method_label(chosen_method), height=360),
@@ -2900,10 +3253,11 @@ elif active_tab == "Compare":
                         _render_diff_legend(sel_ws[0].name, sel_ws[1].name)
                         d_left, d_right = st.columns([1.15, 1.0])
                         with d_left:
-                            _render_chart(
+                            _render_enlargeable_matrix(
                                 plot_workspace_diff_matrix(diff_info, height=390),
-                                width="stretch",
+                                lambda _di=diff_info: plot_workspace_diff_matrix(_di, height=620, focus=True),
                                 key=f"cmp_diff_{sel_ws[0].ws_id}_{sel_ws[1].ws_id}_{chosen_method}",
+                                focus_caption=f"Difference: {sel_ws[0].name} vs {sel_ws[1].name}",
                             )
                         with d_right:
                             cnt = diff_info["counts"]
@@ -2918,23 +3272,71 @@ elif active_tab == "Compare":
                     else:
                         st.info(diff_info.get("reason", "Run the selected method in both workspaces to view the difference matrix."))
 
-            # --- 4. Scores side by side ---
+            # --- 4. Scores side by side (with reference-workspace deltas — Part 2.4) ---
             st.divider()
             st.markdown("### 4. Scores side by side")
             long_scores, wide_scores = build_compare_scores(sel_ws, include_baselines=True)
             if long_scores.empty:
                 st.info("Simulate and run at least one method in the selected workspaces to compare scores.")
             else:
-                metric_choice = st.radio(
-                    "Chart metric",
+                ws_names_cmp = [w.name for w in sel_ws]
+                ref_opts = ws_names_cmp + ["None (raw values only)"]
+                if st.session_state.get("cmp_ref_ws") not in ref_opts:
+                    st.session_state["cmp_ref_ws"] = ws_names_cmp[0]
+
+                sc_c1, sc_c2 = st.columns([1.35, 1.15])
+                metric_choice = sc_c1.radio(
+                    "Metric",
                     options=["f1_strict", "f1_lenient", "shd"],
                     format_func=lambda m: {"f1_strict": "F1 strict", "f1_lenient": "F1 lenient", "shd": "SHD (lower is better)"}[m],
                     horizontal=True,
                     key="cmp_score_metric",
+                    help=f"F1 strict: {term_help('F1 strict')} | F1 lenient: {term_help('F1 lenient')} | SHD: {term_help('SHD')}",
                 )
-                _render_chart(plot_compare_scores_bar(long_scores, metric=metric_choice), width="stretch")
-                st.caption("Table cells show: `F1 strict / F1 lenient (F=found W=wrong C=chain M=missed)`. Trivial baselines included.")
-                st.dataframe(wide_scores, width="stretch", hide_index=True)
+                ref_choice = sc_c2.selectbox(
+                    "Reference workspace (for deltas)",
+                    options=ref_opts,
+                    key="cmp_ref_ws",
+                    help="Other workspaces show value and change vs this reference: green = better, orange = worse, grey = within ±0.02.",
+                )
+                ref_ws_arg = None if ref_choice == "None (raw values only)" else ref_choice
+
+                _render_chart(
+                    plot_compare_scores_bar(long_scores, metric=metric_choice, ref_workspace=ref_ws_arg),
+                    width="stretch",
+                )
+
+                delta_df, delta_tones = build_compare_delta_table(
+                    long_scores, ws_names_cmp, ref_ws_arg, metric=metric_choice
+                )
+                tone_css = {
+                    "better": "background-color: #E8F5E9; color: #166534; font-weight: 700;",
+                    "worse": "background-color: #FFF4E5; color: #B45309; font-weight: 700;",
+                    "neutral": "background-color: #F8FAFC; color: #475569;",
+                    "ref": "background-color: #EFF6FF; color: #0E2A52; font-weight: 700;",
+                    "empty": "color: #94A3B8;",
+                }
+
+                def _style_delta_table(df_in: pd.DataFrame) -> pd.DataFrame:
+                    styles = pd.DataFrame("", index=df_in.index, columns=df_in.columns)
+                    for r_i in range(len(df_in)):
+                        for w_nm in ws_names_cmp:
+                            if w_nm in df_in.columns:
+                                styles.at[df_in.index[r_i], w_nm] = tone_css.get(delta_tones.get((r_i, w_nm), ""), "")
+                    return styles
+
+                st.caption(
+                    f"Delta table (**{metric_choice.replace('_', ' ').upper()}**"
+                    + (f" vs **{ref_ws_arg}**" if ref_ws_arg else "")
+                    + "): green = better · orange = worse · grey = within ±0.02. Trivial baselines included."
+                )
+                st.dataframe(
+                    delta_df.style.apply(_style_delta_table, axis=None),
+                    width="stretch",
+                    hide_index=True,
+                )
+                with st.expander("Full counts breakdown (F1 strict / lenient / F / W / C / M)", expanded=False):
+                    st.dataframe(wide_scores, width="stretch", hide_index=True)
 
             # --- 5. Data side by side (optional toggle) ---
             st.divider()
@@ -3036,10 +3438,16 @@ elif active_tab == "Sweep":
             options=param_keys,
             format_func=lambda k: SWEEP_PARAMS[k]["label"],
             key=p_key,
-            help="Choose one physical, noise, controller, method, or intervention setting to vary.",
+            help=f"Choose one setting to vary. For max lag (tau_max): {term_help('tau_max')}",
         )
         spec = SWEEP_PARAMS[chosen_param]
-        st.caption(spec["help"])
+        if chosen_param == "max_lag":
+            st.markdown(
+                f"<span style='color:#5B6B82;font-size:0.88rem;'>{spec['help']} &nbsp;({term_badge_html('tau_max')})</span>",
+                unsafe_allow_html=True,
+            )
+        else:
+            st.caption(spec["help"])
 
         # Reset range widgets cleanly when parameter changes
         prev_p_key = _ws_key(active_id, "sweep_prev_param")
@@ -3242,11 +3650,11 @@ elif active_tab == "Sweep":
         if sweep_res.cancelled:
             st.warning(
                 f"Sweep was **cancelled** after {sweep_res.completed_tasks}/{sweep_res.total_tasks} evaluations "
-                f"({sweep_res.runtime_sec:.1f} s). Partial results are shown below."
+                f"({fmt_runtime(sweep_res.runtime_sec)}). Partial results are shown below."
             )
         else:
             st.success(
-                f"Sweep complete in **{sweep_res.runtime_sec:.1f} s** "
+                f"Sweep complete in **{fmt_runtime(sweep_res.runtime_sec)}** "
                 f"({len(sweep_res.values)} points × {len(sweep_res.seeds)} seeds)."
             )
         st.caption(f"Stamp: `{format_stamp_one_line(sweep_res.stamp)}`")
@@ -3288,6 +3696,7 @@ elif active_tab == "Sweep":
                 format_func=lambda k: "F1 strict (chains = wrong)" if k == "f1_strict" else "F1 lenient (chains excluded)",
                 horizontal=True,
                 key=_ws_key(active_id, "sweep_f1_metric"),
+                help=f"F1 strict: {term_help('F1 strict')} | F1 lenient: {term_help('F1 lenient')}",
             )
             _render_chart(
                 plot_sweep_f1_curve(agg_df, sweep_res.param_label, metric=f1_metric, use_log_x=use_log_x),
@@ -3305,6 +3714,7 @@ elif active_tab == "Sweep":
                 }[k],
                 horizontal=True,
                 key=_ws_key(active_id, "sweep_count_metric"),
+                help=f"Wrong: {term_help('wrong')} | Missed: {term_help('missed')} | Chain: {term_help('chain')}",
             )
             _render_chart(
                 plot_sweep_count_curve(agg_df, sweep_res.param_label, count_col=count_choice, use_log_x=use_log_x),
@@ -3330,12 +3740,26 @@ elif active_tab == "Sweep":
                     "chain_mean": "Chain",
                     "missed_mean": "Missed",
                     "undecided_mean": "Undecided",
-                    "runtime_sec_mean": "Runtime (s)",
+                    "runtime_sec_mean": "Runtime",
                 }
             )
-            for col in disp_df.columns[3:]:
-                disp_df[col] = disp_df[col].round(3)
-            st.dataframe(disp_df, width="stretch", hide_index=True)
+            for col in ("F1 strict", "F1 lenient", "SHD", "Found", "Wrong", "Chain", "Missed", "Undecided"):
+                disp_df[col] = [fmt_score(v) for v in disp_df[col]]
+            disp_df["Runtime"] = [fmt_runtime(v) for v in disp_df["Runtime"]]
+            st.dataframe(
+                disp_df,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "F1 strict": st.column_config.Column(help=term_help("F1 strict")),
+                    "F1 lenient": st.column_config.Column(help=term_help("F1 lenient")),
+                    "SHD": st.column_config.Column(help=term_help("SHD")),
+                    "Wrong": st.column_config.Column(help=term_help("wrong")),
+                    "Chain": st.column_config.Column(help=term_help("chain")),
+                    "Missed": st.column_config.Column(help=term_help("missed")),
+                    "Undecided": st.column_config.Column(help=term_help("undecided")),
+                },
+            )
 
             stamp_line = format_stamp_one_line(sweep_res.stamp)
             dl1, dl2 = st.columns(2)
@@ -3360,7 +3784,8 @@ elif active_tab == "Stability":
     st.markdown(
         '<div class="ugent-banner">An arrow found in <strong>95 %</strong> of runs is solid; '
         "one found in <strong>40 %</strong> is a coin flip that a single run could show or hide. "
-        "Rerunning across many seeds or bootstrap resamples exposes both true-but-unstable and false-but-stable arrows.</div>",
+        f"Rerunning across many seeds, {term_badge_html('bootstrap')} resamples, or "
+        f"{term_badge_html('block bootstrap')} exposes both true-but-unstable and false-but-stable arrows.</div>",
         unsafe_allow_html=True,
     )
 
@@ -3401,6 +3826,7 @@ elif active_tab == "Stability":
                 ),
                 horizontal=True,
                 key=mode_k,
+                help=term_help("bootstrap") if current_switches.static else term_help("block bootstrap"),
             )
         runs_k = _ws_key(active_id, "stab_n_runs")
         st.session_state.setdefault(runs_k, DEFAULT_PARAMS["stability_default_runs"])
@@ -3551,7 +3977,7 @@ elif active_tab == "Stability":
         if stab_res.cancelled:
             st.warning(
                 f"Stability check **cancelled** after {stab_res.completed_tasks}/{stab_res.total_tasks} evaluations "
-                f"({stab_res.runtime_sec:.1f} s). Showing completed runs."
+                f"({fmt_runtime(stab_res.runtime_sec)}). Showing completed runs."
             )
         else:
             mode_txt = (
@@ -3563,7 +3989,7 @@ elif active_tab == "Stability":
                     else f"{len(stab_res.seeds)} block-bootstrap resamples (L={stab_res.block_len})"
                 )
             )
-            st.success(f"Stability check complete in **{stab_res.runtime_sec:.1f} s** ({mode_txt}).")
+            st.success(f"Stability check complete in **{fmt_runtime(stab_res.runtime_sec)}** ({mode_txt}).")
         st.caption(f"Stamp: `{format_stamp_one_line(stab_res.stamp)}`")
 
         stab_summary = compute_stability_summary(stab_res, has_truth=ws.has_truth)
@@ -3582,7 +4008,7 @@ elif active_tab == "Stability":
                 for col_i, m_name in enumerate(chunk_m):
                     info = by_m[m_name]
                     with h_cols[col_i]:
-                        _render_chart(
+                        _render_enlargeable_matrix(
                             plot_stability_heatmap(
                                 stab_summary["truth"],
                                 info["freq_full"],
@@ -3591,8 +4017,19 @@ elif active_tab == "Stability":
                                 mode_short,
                                 has_truth=ws.has_truth,
                             ),
+                            lambda _tr=stab_summary["truth"], _in=info: plot_stability_heatmap(
+                                _tr,
+                                _in["freq_full"],
+                                _in["method_label"],
+                                _in["n_runs"],
+                                mode_short,
+                                height=620,
+                                has_truth=ws.has_truth,
+                                focus=True,
+                            ),
                             width="stretch",
                             key=_ws_key(active_id, f"stab_hm_{m_name}"),
+                            focus_caption=f"Stability heatmap — {info['method_label']}",
                         )
 
             # Detailed arrow list & Stability Selection for one chosen method
@@ -3612,7 +4049,18 @@ elif active_tab == "Stability":
             col_tbl, col_sel = st.columns([1.05, 1.25])
             with col_tbl:
                 st.markdown(f"**Arrows sorted by stability — {f_info['method_label']}**")
-                st.dataframe(f_info["arrow_table"], width="stretch", hide_index=True, height=380)
+                st.dataframe(
+                    f_info["arrow_table"],
+                    width="stretch",
+                    hide_index=True,
+                    height=380,
+                    column_config={
+                        "Stability (%)": st.column_config.NumberColumn("Stability", format="%d %%"),
+                        "Truth status": st.column_config.Column(
+                            help=f"true: direct equation arrow | chain: {term_help('chain')} | wrong: {term_help('wrong')}"
+                        ),
+                    },
+                )
                 if not f_info["arrow_table"].empty:
                     st.download_button(
                         "⬇ Download arrow stability CSV (stamped)",
@@ -3642,30 +4090,45 @@ elif active_tab == "Stability":
                     sc_all = score_graph(base_all_adj, stab_summary["truth"])
 
                     m1, m2, m3, m4 = st.columns(4)
-                    m1.metric("Selected F1 strict", f"{sel_sc.f1_strict:.3f}", delta=f"{sel_sc.f1_strict - f_info['mean_f1_strict']:+.3f} vs mean")
-                    m2.metric("Selected F1 lenient", f"{sel_sc.f1_lenient:.3f}")
-                    m3.metric("SHD", str(sel_sc.shd))
-                    m4.metric("Baseline: all F1", f"{sc_all.f1_strict:.3f}", delta="empty = 0.000", delta_color="off")
+                    m1.metric(
+                        "Selected F1 strict",
+                        fmt_score(sel_sc.f1_strict),
+                        delta=f"{sel_sc.f1_strict - f_info['mean_f1_strict']:+.2f} vs mean",
+                        help=term_help("F1 strict"),
+                    )
+                    m2.metric("Selected F1 lenient", fmt_score(sel_sc.f1_lenient), help=term_help("F1 lenient"))
+                    m3.metric("SHD", str(sel_sc.shd), help=term_help("SHD"))
+                    m4.metric("Baseline: all F1", fmt_score(sc_all.f1_strict), delta="empty = 0.00", delta_color="off")
 
                     sel_st = build_full_status_matrix(stab_summary["truth"], sel_adj)
-                    sel_cap = f"≥ {thresh_pct}% · found {sel_sc.found} · wrong {sel_sc.wrong} · chain {sel_sc.chain} · missed {sel_sc.missed}"
+                    sel_cap = f"≥ {thresh_pct} % · found {sel_sc.found} · wrong {sel_sc.wrong} · chain {sel_sc.chain} · missed {sel_sc.missed}"
                 else:
                     n_kept = int(np.sum(sel_adj > 0))
                     st.metric("Arrows kept (≥ threshold)", f"{n_kept}")
                     sel_st = build_drawn_only_status_matrix(stab_summary["truth"].variables, sel_adj)
-                    sel_cap = f"≥ {thresh_pct}% · {n_kept} arrows kept (no ground truth)"
+                    sel_cap = f"≥ {thresh_pct} % · {n_kept} arrows kept (no ground truth)"
 
-                _render_chart(
+                _render_enlargeable_matrix(
                     plot_adjacency_matrix(
                         stab_summary["truth"],
                         sel_st,
                         current_switches,
-                        f"{f_info['method_label']} (stability ≥ {thresh_pct}%)",
+                        f"{f_info['method_label']} (stability ≥ {thresh_pct} %)",
                         sel_cap,
                         height=360,
                     ),
+                    lambda: plot_adjacency_matrix(
+                        stab_summary["truth"],
+                        sel_st,
+                        current_switches,
+                        f"{f_info['method_label']} (stability ≥ {thresh_pct} %)",
+                        sel_cap,
+                        height=620,
+                        focus=True,
+                    ),
                     width="stretch",
                     key=_ws_key(active_id, f"stab_sel_mat_{focus_m}_{thresh_pct}"),
+                    focus_caption=f"Stability selection ≥ {thresh_pct} % — {f_info['method_label']}",
                 )
 
 
@@ -3726,12 +4189,12 @@ elif active_tab == "Verify":
                 st.rerun()
 
         check_meta = [
-            ("implied_indep", "1. Implied independences (d-separation)", "Test conditional independences implied by the graph (unrolled lagged DAG when lags exist)."),
-            ("placebo_times", "2. Placebo (fake intervention times)", "For Event study: rerun with random fake step times on calm runs; arrows should disappear."),
+            ("implied_indep", f"1. Implied independences ({term_badge_html('d-separation')})", f"Test conditional independences implied by the graph (unrolled lagged DAG up to {term_badge_html('tau_max')} when lags exist)."),
+            ("placebo_times", f"2. {term_badge_html('placebo', 'Placebo')} (fake intervention times)", "For Event study: rerun with random fake step times on calm runs; arrows should disappear."),
             ("fake_cause", "3. Random fake cause", "Add pure noise (and slow drifting noise for time series) and rerun; any link to it is false."),
-            ("data_subsets", "4. Data subsets (half-split)", "Split data into two halves and measure arrow agreement (Jaccard) and one-half-only arrows."),
-            ("shuffle_null", "5. Shuffle test (null graph)", "Destroy cross-variable links (circular shifts for time series, permutations for i.i.d.) and rerun."),
-            ("against_truth", "6. Against truth (only possible in a simulator)", "Existing F1 / SHD scores against the true graph, alongside trivial baselines."),
+            ("data_subsets", f"4. Data subsets (half-split · {term_badge_html('Jaccard')})", "Split data into two halves and measure arrow agreement and one-half-only arrows."),
+            ("shuffle_null", "5. Shuffle test (null graph)", f"Destroy cross-variable links (circular shifts for {term_badge_html('time series')}, permutations for {term_badge_html('i.i.d.')}) and rerun."),
+            ("against_truth", f"6. Against truth (only possible in a simulator · {term_badge_html('F1 strict')} / {term_badge_html('SHD')})", "Existing F1 / SHD scores against the true graph, alongside trivial baselines."),
         ]
 
         badge_styles = {
@@ -3745,9 +4208,9 @@ elif active_tab == "Verify":
         for cid, ctitle, cdesc in check_meta:
             with st.container(border=True):
                 h1, h2 = st.columns([3.4, 1.0])
-                h1.markdown(f"**{ctitle}**  \n<span style='color:#5B6B82;font-size:0.88rem;'>{cdesc}</span>", unsafe_allow_html=True)
+                h1.markdown(f"<strong>{ctitle}</strong><br><span style='color:#5B6B82;font-size:0.88rem;'>{cdesc}</span>", unsafe_allow_html=True)
                 if h2.button("▶ Run check", width="stretch", key=_ws_key(active_id, f"vbtn_{chosen_vm}_{cid}")):
-                    with st.spinner(f"Running {ctitle}..."):
+                    with st.spinner("Running verification check..."):
                         v_cache[cid] = run_verification_check(
                             cid,
                             sim_res,
@@ -3764,7 +4227,7 @@ elif active_tab == "Verify":
                     st.markdown(
                         f'<span style="background:{bg};color:{fg};padding:0.18rem 0.6rem;border-radius:4px;'
                         f'font-weight:700;font-size:0.85rem;margin-right:8px;">{lbl_txt}</span>'
-                        f'<span style="color:#64748B;font-size:0.86rem;">Runtime: {chk.runtime_sec:.2f} s</span>',
+                        f'<span style="color:#64748B;font-size:0.86rem;">Runtime: {fmt_runtime(chk.runtime_sec)}</span>',
                         unsafe_allow_html=True,
                     )
                     st.markdown(chk.summary)

@@ -31,6 +31,7 @@ from methods.runner import run_method
 from scoring import score_graph
 from simulate import SimResult
 from truth import TrueGraphResult
+from ui_helpers import fmt_pct, fmt_score
 
 
 @dataclass
@@ -460,14 +461,14 @@ def check_implied_independences(
     worst_txt = ""
     if n_viol > 0:
         top_w = det_df.iloc[0]
-        worst_txt = f" Worst: `{top_w['Implied independence']}` (r={top_w['ParCorr r']:+.3f}, q={top_w['BH q-value']:.4g})."
+        worst_txt = f" Worst: `{top_w['Implied independence']}` (r={top_w['ParCorr r']:+.2f}, q={top_w['BH q-value']:.4g})."
 
     return CheckResult(
         check_id="implied_indep",
         title="1. Implied independences (d-separation)",
         status=status,
         summary=(
-            f"{n_viol} / {n_tested} implied independences violated ({100*v_rate:.1f}% at BH-FDR α={alpha}); "
+            f"{n_viol} / {n_tested} implied independences violated ({fmt_pct(v_rate)} at BH-FDR α={alpha}); "
             f"{n_strong} strongly (|r| ≥ {strong_r}), which usually means a missing arrow.{worst_txt}"
         ),
         meaning="A correct causal graph's implied conditional independences should hold in the data.",
@@ -623,7 +624,7 @@ def check_placebo_fake_times(
         check_id="placebo_times",
         title="2. Placebo (fake intervention times)",
         status=status,
-        summary=f"{n_surv} / {n_tot} arrows survived under random fake step times ({100*rate:.1f}% vs nominal {100*alpha:.0f}% FDR).",
+        summary=f"{n_surv} / {n_tot} arrows survived under random fake step times ({fmt_pct(rate)} vs nominal {fmt_pct(alpha)} FDR).",
         meaning="With fake step times where no intervention occurred, almost all detected arrows should disappear.",
         runtime_sec=dt,
         metrics={"surviving": n_surv, "tested": n_tot, "surviving_rate": rate, "surviving_arrows": surviving},
@@ -1047,25 +1048,25 @@ def check_against_truth(
         [
             {
                 "Metric": "Method (" + method_res.name + ")",
-                "F1 strict": round(sc.f1_strict, 3),
-                "F1 lenient": round(sc.f1_lenient, 3),
-                "Ancestral F1": round(sc.ancestral_f1, 3),
+                "F1 strict": fmt_score(sc.f1_strict),
+                "F1 lenient": fmt_score(sc.f1_lenient),
+                "Ancestral F1": fmt_score(sc.ancestral_f1),
                 "SHD": sc.shd,
                 "Found / Wrong / Chain / Missed / Undec": f"{sc.found} / {sc.wrong} / {sc.chain} / {sc.missed} / {sc.undecided}",
             },
             {
                 "Metric": "Baseline: all",
-                "F1 strict": round(sc_all.f1_strict, 3),
-                "F1 lenient": round(sc_all.f1_lenient, 3),
-                "Ancestral F1": round(sc_all.ancestral_f1, 3),
+                "F1 strict": fmt_score(sc_all.f1_strict),
+                "F1 lenient": fmt_score(sc_all.f1_lenient),
+                "Ancestral F1": fmt_score(sc_all.ancestral_f1),
                 "SHD": sc_all.shd,
                 "Found / Wrong / Chain / Missed / Undec": f"{sc_all.found} / {sc_all.wrong} / {sc_all.chain} / {sc_all.missed} / 0",
             },
             {
                 "Metric": "Baseline: empty",
-                "F1 strict": 0.0,
-                "F1 lenient": 0.0,
-                "Ancestral F1": 0.0,
+                "F1 strict": "0.00",
+                "F1 lenient": "0.00",
+                "Ancestral F1": "0.00",
                 "SHD": sc.n_true_direct,
                 "Found / Wrong / Chain / Missed / Undec": f"0 / 0 / 0 / {sc.n_true_direct} / 0",
             },
@@ -1077,8 +1078,8 @@ def check_against_truth(
         title="6. Against truth (only possible in a simulator)",
         status=status,
         summary=(
-            f"F1 strict = **{sc.f1_strict:.3f}** (lenient {sc.f1_lenient:.3f}, SHD {sc.shd}; "
-            f"F={sc.found}, W={sc.wrong}, C={sc.chain}, M={sc.missed}) vs Baseline: all F1 = {sc_all.f1_strict:.3f}."
+            f"F1 strict = **{fmt_score(sc.f1_strict)}** (lenient {fmt_score(sc.f1_lenient)}, SHD {sc.shd}; "
+            f"F={sc.found}, W={sc.wrong}, C={sc.chain}, M={sc.missed}) vs Baseline: all F1 = {fmt_score(sc_all.f1_strict)}."
         ),
         meaning="Only possible in a simulator (or with a known ground truth): directly measures recovery of the true equations.",
         runtime_sec=time.perf_counter() - t0,

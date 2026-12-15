@@ -295,7 +295,7 @@ def _evaluate_graph_ranking(
     per_size: Dict[str, Dict[str, Any]] = {}
     for sz in dataset["sizes"]:
         strict_t1, strict_t3 = [], []
-        obs_child_t1, obs_child_t3 = [], []
+        obs_child_t1, obs_child_t3, obs_child_ap3 = [], [], []
         obs3_t1, obs3_t3 = [], []
 
         for ft in FAULT_TYPES:
@@ -315,6 +315,12 @@ def _evaluate_graph_ranking(
                 # 2. Earliest observable child mapping (h -> {v, w}; max = 1.00)
                 obs_child_t1.append(ranked[0] in obs_roots)
                 obs_child_t3.append(any(nd in obs_roots for nd in ranked[:3]))
+                hits, ap_sum = 0, 0.0
+                for rk, nd in enumerate(ranked[:3], start=1):
+                    if nd in obs_roots:
+                        hits += 1
+                        ap_sum += hits / rk
+                obs_child_ap3.append(ap_sum / max(1, min(len(obs_roots), 3)))
 
                 # 3. Observable-3-faults only (roller_wear, downstream_slip, sensor_bias)
                 if exact_root in variables:
@@ -324,6 +330,7 @@ def _evaluate_graph_ranking(
         per_size[sz] = {
             "top1_acc": float(np.mean(obs_child_t1)),
             "top3_acc": float(np.mean(obs_child_t3)),
+            "map3": float(np.mean(obs_child_ap3)),
             "strict_exact_top1": float(np.mean(strict_t1)),
             "strict_exact_top3": float(np.mean(strict_t3)),
             "obs3_top1": float(np.mean(obs3_t1)),
@@ -336,6 +343,7 @@ def _evaluate_graph_ranking(
         "per_size": per_size,
         "overall_top1": float(np.mean([per_size[s]["top1_acc"] for s in dataset["sizes"]])),
         "overall_top3": float(np.mean([per_size[s]["top3_acc"] for s in dataset["sizes"]])),
+        "overall_map3": float(np.mean([per_size[s]["map3"] for s in dataset["sizes"]])),
         "strict_exact_top1": float(np.mean([per_size[s]["strict_exact_top1"] for s in dataset["sizes"]])),
         "obs3_top1": float(np.mean([per_size[s]["obs3_top1"] for s in dataset["sizes"]])),
         "max_strict_ceiling_h_hidden": 0.75,

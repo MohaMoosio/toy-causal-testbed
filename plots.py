@@ -23,6 +23,7 @@ from config import COLORS, STEP_ORDER, SimSwitches
 from scoring import ScoreSummary
 from simulate import SimResult
 from truth import TrueGraphResult, explain_cell
+from ui_helpers import fmt_delta, fmt_pct, fmt_score
 
 # Fixed production-line coordinates (left to right)
 NODE_POS: Dict[str, Tuple[float, float]] = {
@@ -74,6 +75,10 @@ STATUS_CODES: Dict[str, int] = {
     "truth": 9,
 }
 
+# Accessible lighter blue for Found/Drawn (WCAG AA >= 4.5:1 with white text,
+# visually distinct from dark navy Truth #0E2A52 which also gets a white inner frame).
+FOUND_ACCESSIBLE_COLOR: str = "#2874DF"
+
 STATUS_COLOR_MAP: Dict[str, str] = {
     "empty": "#FFFFFF",
     "diag": "#F4F6FA",
@@ -82,10 +87,37 @@ STATUS_COLOR_MAP: Dict[str, str] = {
     "undecided": COLORS["undecided"],
     "chain": COLORS["chain"],
     "wrong": COLORS["wrong"],
-    "found": COLORS["found"],
-    "drawn": COLORS["found"],
+    "found": FOUND_ACCESSIBLE_COLOR,
+    "drawn": FOUND_ACCESSIBLE_COLOR,
     "truth": COLORS["truth"],
 }
+
+STATUS_SYMBOLS: Dict[str, str] = {
+    "truth": "●",
+    "found": "✓",
+    "drawn": "●",
+    "wrong": "×",
+    "chain": "⇢",
+    "undecided": "○",
+    "missed": "",
+}
+
+STATUS_SYMBOL_COLORS: Dict[str, str] = {
+    "truth": "#FFFFFF",
+    "found": "#FFFFFF",
+    "drawn": "#FFFFFF",
+    "wrong": "#0E2A52",
+    "chain": "#0E2A52",
+    "undecided": "#0E2A52",
+    "missed": "#0E2A52",
+}
+
+
+def _matrix_subtitle_html(caption: str, font_px: float = 11.5) -> str:
+    """Format a readable >=11 px Plotly subtitle under a matrix/network title."""
+    if not caption:
+        return ""
+    return f"<br><span style='font-size:{font_px:.1f}px;font-weight:400;color:#475569'>{caption}</span>"
 
 
 def _discrete_colorscale() -> List[List[Any]]:
@@ -436,13 +468,13 @@ def plot_adjacency_matrix(
     caption: str = "",
     method_lag_info: Optional[Dict[Tuple[str, str], List[int]]] = None,
     height: int = 360,
+    focus: bool = False,
 ) -> go.Figure:
-    """Colour-coded adjacency matrix with hover explanations (Tab 3: Graphs)."""
+    """Colour- and symbol-coded adjacency matrix with hover explanations (Tab 3: Graphs)."""
     vars_list = truth.variables
     n = len(vars_list)
     z = np.zeros((n, n), dtype=float)
     hover_text: List[List[str]] = [["" for _ in range(n)] for _ in range(n)]
-    cell_symbols: List[List[str]] = [["" for _ in range(n)] for _ in range(n)]
 
     for i, src in enumerate(vars_list):
         for j, dst in enumerate(vars_list):
@@ -460,18 +492,6 @@ def plot_adjacency_matrix(
                 f"{lag_str}<br>"
                 f"{reason}"
             )
-            if st == "undecided":
-                cell_symbols[i][j] = "○"
-            elif st == "found":
-                cell_symbols[i][j] = "✓"
-            elif st == "drawn":
-                cell_symbols[i][j] = "●"
-            elif st == "wrong":
-                cell_symbols[i][j] = "✕"
-            elif st == "chain":
-                cell_symbols[i][j] = "⇢"
-            elif st == "truth":
-                cell_symbols[i][j] = "●"
 
     fig = go.Figure(
         data=go.Heatmap(
@@ -482,9 +502,6 @@ def plot_adjacency_matrix(
             zmax=len(STATUS_CODES),
             colorscale=_discrete_colorscale(),
             showscale=False,
-            text=cell_symbols,
-            texttemplate="%{text}",
-            textfont=dict(size=13, color="#0E2A52"),
             hoverinfo="text",
             hovertext=hover_text,
             xgap=2,
@@ -492,15 +509,50 @@ def plot_adjacency_matrix(
         )
     )
 
-    subtitle = f"<br><sup>{caption}</sup>" if caption else ""
-    title_txt = _wrap_plotly_title(title, max_line=28)
+    sym_size = (17 if n <= 7 else 14) if focus else (13.5 if n <= 7 else 11.5)
+    for i, src in enumerate(vars_list):
+        for j, dst in enumerate(vars_list):
+            st = status_matrix[i][j]
+            if st == "truth":
+                # Crisp white inner inset border distinguishes navy Truth from lighter blue Found
+                fig.add_shape(
+                    type="rect",
+                    x0=j - 0.39,
+                    x1=j + 0.39,
+                    y0=i - 0.39,
+                    y1=i + 0.39,
+                    fillcolor="rgba(0,0,0,0)",
+                    line=dict(color="#FFFFFF", width=(2.0 if focus else 1.5)),
+                    layer="above",
+                )
+            sym = STATUS_SYMBOLS.get(st, "")
+            if sym:
+                fig.add_annotation(
+                    x=dst,
+                    y=src,
+                    text=f"<b>{sym}</b>",
+                    showarrow=False,
+                    font=dict(size=sym_size, color=STATUS_SYMBOL_COLORS.get(st, "#0E2A52")),
+                )
+
+    sub_px = 13.0 if focus else 11.5
+    subtitle = _matrix_subtitle_html(caption, font_px=sub_px)
+    title_txt = _wrap_plotly_title(title, max_line=(46 if focus else 28))
+    title_sz = 16.5 if focus else 13.5
+    tick_sz = 14 if focus else 12
+    top_m = (142 if "<br>" in title_txt else 118) if focus else (140 if "<br>" in title_txt else 112)
+    xaxis_cfg: Dict[str, Any] = dict(side="top", tickfont=dict(size=tick_sz))
+    yaxis_cfg: Dict[str, Any] = dict(autorange="reversed", tickfont=dict(size=tick_sz))
+    if focus:
+        xaxis_cfg["constrain"] = "domain"
+        yaxis_cfg.update(scaleanchor="x", scaleratio=1.0, constrain="domain")
     fig.update_layout(
-        title=dict(text=f"<b>{title_txt}</b>{subtitle}", font=dict(size=13.5, color=COLORS["truth"])),
-        xaxis=dict(side="top", tickfont=dict(size=12)),
-        yaxis=dict(autorange="reversed", tickfont=dict(size=12)),
+        title=dict(text=f"<b>{title_txt}</b>{subtitle}", font=dict(size=title_sz, color=COLORS["truth"]), y=0.97, yanchor="top"),
+        xaxis=xaxis_cfg,
+        yaxis=yaxis_cfg,
         plot_bgcolor="#D9E2EC",
         paper_bgcolor="#FFFFFF",
-        margin=dict(l=30, r=16, t=(122 if "<br>" in title_txt else 100), b=16),
+        margin=dict(l=(44 if focus else 30), r=16, t=top_m, b=16),
         height=height,
     )
     return fig
@@ -513,21 +565,22 @@ def plot_network_view(
     title: str,
     caption: str = "",
     height: int = 360,
+    focus: bool = False,
 ) -> go.Figure:
-    """Network view of a learned or true graph using the exact adjacency colour code."""
+    """Network view of a learned or true graph using exact colours AND accessible edge symbols."""
     fig = go.Figure()
     vars_list = truth.variables
     hidden_set = set(truth.hidden_vars)
     pos, is_toy_layout = _get_node_positions(vars_list)
 
     edge_style = {
-        "truth": (COLORS["truth"], "solid", 2.6),
-        "found": (COLORS["found"], "solid", 2.8),
-        "drawn": (COLORS["found"], "solid", 2.8),
-        "missed": (COLORS["missed"], "dash", 2.0),
-        "wrong": (COLORS["wrong"], "solid", 2.4),
-        "chain": (COLORS["chain"], "solid", 2.4),
-        "undecided": (COLORS["undecided"], "dot", 2.2),
+        "truth": (COLORS["truth"], "solid", 2.8 if focus else 2.6),
+        "found": (FOUND_ACCESSIBLE_COLOR, "solid", 3.0 if focus else 2.8),
+        "drawn": (FOUND_ACCESSIBLE_COLOR, "solid", 3.0 if focus else 2.8),
+        "missed": (COLORS["missed"], "dash", 2.2 if focus else 2.0),
+        "wrong": (COLORS["wrong"], "solid", 2.6 if focus else 2.4),
+        "chain": ("#D4A000", "solid", 2.6 if focus else 2.4),
+        "undecided": (COLORS["undecided"], "dot", 2.4 if focus else 2.2),
     }
 
     for i, src in enumerate(vars_list):
@@ -565,9 +618,24 @@ def plot_network_view(
                     ayref="y",
                     showarrow=True,
                     arrowhead=3,
-                    arrowsize=1.15,
-                    arrowwidth=1.9,
+                    arrowsize=1.2 if focus else 1.15,
+                    arrowwidth=2.1 if focus else 1.9,
                     arrowcolor=color,
+                )
+            sym = STATUS_SYMBOLS.get(st, "")
+            if sym:
+                badge_bg = STATUS_COLOR_MAP.get(st, "#FFFFFF")
+                badge_border = "#FFFFFF" if st == "truth" else ("#B45309" if st == "chain" else color)
+                fig.add_annotation(
+                    x=float(xs[10]),
+                    y=float(ys[10]),
+                    text=f"<b>{sym}</b>",
+                    showarrow=False,
+                    font=dict(size=(12 if focus else 10), color=STATUS_SYMBOL_COLORS.get(st, "#0E2A52")),
+                    bgcolor=badge_bg,
+                    bordercolor=badge_border,
+                    borderwidth=1.1,
+                    borderpad=1.5,
                 )
 
     for var in vars_list:
@@ -579,13 +647,13 @@ def plot_network_view(
                 y=[y],
                 mode="markers+text",
                 marker=dict(
-                    size=36,
+                    size=(44 if focus else 36),
                     color=COLORS["hidden"] if is_hid else "#FFFFFF",
                     line=dict(color="#8A99AE" if is_hid else COLORS["truth"], width=2),
                 ),
                 text=[_node_label(var)],
                 textposition="middle center",
-                textfont=dict(size=12, color="#6B7A90" if is_hid else COLORS["truth"]),
+                textfont=dict(size=(14 if focus else 12), color="#6B7A90" if is_hid else COLORS["truth"]),
                 hoverinfo="text",
                 hovertext=var + (" (hidden)" if is_hid else ""),
                 showlegend=False,
@@ -594,15 +662,19 @@ def plot_network_view(
 
     xs_all = [pos[v][0] for v in vars_list]
     ys_all = [pos[v][1] for v in vars_list]
-    subtitle = f"<br><sup>{caption}</sup>" if caption else ""
-    title_txt = _wrap_plotly_title(title, max_line=28)
+    sub_px = 13.0 if focus else 11.5
+    subtitle = _matrix_subtitle_html(caption, font_px=sub_px)
+    title_txt = _wrap_plotly_title(title, max_line=(46 if focus else 28))
     fig.update_layout(
-        title=dict(text=f"<b>{title_txt}</b>{subtitle}", font=dict(size=13.5, color=COLORS["truth"])),
+        title=dict(
+            text=f"<b>{title_txt}</b>{subtitle}",
+            font=dict(size=(16.5 if focus else 13.5), color=COLORS["truth"]),
+        ),
         xaxis=dict(visible=False, range=[min(xs_all) - 0.75, max(xs_all) + 0.75]),
         yaxis=dict(visible=False, range=[min(ys_all) - (1.0 if is_toy_layout else 0.75), max(ys_all) + 0.75], scaleanchor="x", scaleratio=1.0),
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",
-        margin=dict(l=10, r=10, t=(82 if "<br>" in title_txt else 62), b=10),
+        margin=dict(l=10, r=10, t=(94 if "<br>" in title_txt else 72), b=10),
         height=height,
     )
     return fig
@@ -629,7 +701,7 @@ def plot_f1_bar_chart(scores: Dict[str, ScoreSummary]) -> go.Figure:
             x=f1_strict,
             orientation="h",
             marker_color=COLORS["truth"],
-            text=[f"{v:.2f}" for v in f1_strict],
+            text=[fmt_score(v) for v in f1_strict],
             textposition="outside",
             cliponaxis=False,
         )
@@ -640,8 +712,8 @@ def plot_f1_bar_chart(scores: Dict[str, ScoreSummary]) -> go.Figure:
             y=y_labels,
             x=f1_lenient,
             orientation="h",
-            marker_color=COLORS["found"],
-            text=[f"{v:.2f}" for v in f1_lenient],
+            marker_color=FOUND_ACCESSIBLE_COLOR,
+            text=[fmt_score(v) for v in f1_lenient],
             textposition="outside",
             cliponaxis=False,
         )
@@ -651,7 +723,7 @@ def plot_f1_bar_chart(scores: Dict[str, ScoreSummary]) -> go.Figure:
             x=base_all.f1_strict,
             line_dash="dash",
             line_color=COLORS["wrong"],
-            annotation_text=f"Draw every arrow: {base_all.f1_strict:.2f}",
+            annotation_text=f"Draw every arrow: {fmt_score(base_all.f1_strict)}",
             annotation_position="top",
             annotation_font=dict(size=12, color=COLORS["wrong"]),
         )
@@ -659,13 +731,13 @@ def plot_f1_bar_chart(scores: Dict[str, ScoreSummary]) -> go.Figure:
     fig.update_layout(
         barmode="group",
         title=dict(text="Method F1 scores (higher is better)", font=dict(size=16, color=COLORS["truth"])),
-        xaxis=dict(title="F1 score", range=[0, 1.12]),
+        xaxis=dict(title=dict(text="F1 score", standoff=10), range=[0, 1.12]),
         yaxis=dict(autorange="reversed", tickfont=dict(size=13)),
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",
-        height=max(300, 70 * len(methods) + 120),
-        margin=dict(l=10, r=30, t=70, b=90),
-        legend=dict(orientation="h", yanchor="top", y=-0.18, xanchor="left", x=0.0),
+        height=max(320, 70 * len(methods) + 140),
+        margin=dict(l=10, r=30, t=72, b=108),
+        legend=dict(orientation="h", yanchor="top", y=-0.30, xanchor="left", x=0.0),
         bargap=0.25,
     )
     return fig
@@ -743,11 +815,12 @@ def plot_weighted_matrix(
     title: str,
     subtitle: str = "Rows = cause, columns = effect",
     height: int = 340,
+    focus: bool = False,
 ) -> go.Figure:
     """Heatmap for weighted matrices (VAR, A, C, HMM transition, do(X))."""
     vmax = float(np.max(np.abs(mat))) if mat.size else 1.0
     vmax = max(vmax, 1e-6)
-    text_mat = [[f"{mat[i, j]:.2f}" for j in range(mat.shape[1])] for i in range(mat.shape[0])]
+    text_mat = [[fmt_score(mat[i, j]) for j in range(mat.shape[1])] for i in range(mat.shape[0])]
     fig = go.Figure(
         data=go.Heatmap(
             z=mat,
@@ -755,22 +828,28 @@ def plot_weighted_matrix(
             y=row_labels,
             zmin=-vmax,
             zmax=vmax,
-            colorscale=[[0.0, COLORS["wrong"]], [0.5, "#FFFFFF"], [1.0, COLORS["found"]]],
+            colorscale=[[0.0, COLORS["wrong"]], [0.5, "#FFFFFF"], [1.0, FOUND_ACCESSIBLE_COLOR]],
             text=text_mat,
             texttemplate="%{text}",
-            textfont=dict(size=12, color=COLORS["truth"]),
+            textfont=dict(size=(14 if focus else 12), color=COLORS["truth"]),
             xgap=2,
             ygap=2,
         )
     )
+    sub_html = _matrix_subtitle_html(subtitle, font_px=(12.5 if focus else 11.5))
+    x_cfg: Dict[str, Any] = dict(side="top", tickfont=dict(size=(13.5 if focus else 12)))
+    y_cfg: Dict[str, Any] = dict(autorange="reversed", tickfont=dict(size=(13.5 if focus else 12)))
+    if focus and mat.ndim == 2 and mat.shape[0] == mat.shape[1]:
+        x_cfg["constrain"] = "domain"
+        y_cfg.update(scaleanchor="x", scaleratio=1.0, constrain="domain")
     fig.update_layout(
-        title=dict(text=f"<b>{title}</b><br><sup>{subtitle}</sup>", font=dict(size=14, color=COLORS["truth"])),
-        xaxis=dict(side="top"),
-        yaxis=dict(autorange="reversed"),
+        title=dict(text=f"<b>{title}</b>{sub_html}", font=dict(size=(16 if focus else 14), color=COLORS["truth"]), y=0.97, yanchor="top"),
+        xaxis=x_cfg,
+        yaxis=y_cfg,
         plot_bgcolor="#D9E2EC",
         paper_bgcolor="#FFFFFF",
         height=height,
-        margin=dict(l=60, r=20, t=78, b=20),
+        margin=dict(l=60, r=20, t=(104 if focus else 92), b=20),
     )
     return fig
 
@@ -919,7 +998,7 @@ def plot_kalman_recovery(kf_res: Dict[str, Any], max_points: int = 350) -> go.Fi
         title=dict(
             text=(
                 f"Hidden Tension Recovery (Kalman RMSE={kf_res['rmse_kalman']:.4f} vs "
-                f"raw sensor y RMSE={kf_res['rmse_raw_y']:.4f}, 2σ coverage={100*kf_res['coverage_2sigma']:.1f}%)"
+                f"raw sensor y RMSE={kf_res['rmse_raw_y']:.4f}, 2σ coverage={fmt_pct(kf_res['coverage_2sigma'])})"
             ),
             font=dict(size=14, color=COLORS["truth"]),
         ),
@@ -981,7 +1060,7 @@ def plot_hmm_decoding(hmm_res: Dict[str, Any], max_points: int = 800) -> go.Figu
     )
     fig.update_layout(
         title=dict(
-            text=f"Step 6b HMM Decoding (accuracy={100*hmm_res['accuracy']:.1f}%, balanced={100*hmm_res['balanced_accuracy']:.1f}%)",
+            text=f"Step 6b HMM Decoding (accuracy={fmt_pct(hmm_res['accuracy'])}, balanced={fmt_pct(hmm_res['balanced_accuracy'])})",
             font=dict(size=14, color=COLORS["truth"]),
         ),
         plot_bgcolor="#FFFFFF",
@@ -1375,12 +1454,15 @@ def plot_not_run_placeholder(
     )
     t_wrapped = _wrap_plotly_title(ws_name, max_line=26)
     fig.update_layout(
-        title=dict(text=f"<b>{t_wrapped}</b><br><sup>not run</sup>", font=dict(size=13.5, color=COLORS["truth"])),
+        title=dict(
+            text=f"<b>{t_wrapped}</b>{_matrix_subtitle_html('not run', font_px=11.5)}",
+            font=dict(size=13.5, color=COLORS["truth"]),
+        ),
         xaxis=dict(visible=False, range=[0, 1]),
         yaxis=dict(visible=False, range=[0, 1]),
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",
-        margin=dict(l=16, r=16, t=95, b=16),
+        margin=dict(l=16, r=16, t=98, b=16),
         height=height,
     )
     return fig
@@ -1389,6 +1471,7 @@ def plot_not_run_placeholder(
 def plot_workspace_diff_matrix(
     diff_info: Dict[str, Any],
     height: int = 390,
+    focus: bool = False,
 ) -> go.Figure:
     """Difference matrix between two workspaces A and B for one method."""
     vars_list = diff_info["variables"]
@@ -1403,11 +1486,12 @@ def plot_workspace_diff_matrix(
         "empty": "#FFFFFF",
         "diag": "#F4F6FA",
         "unavailable": COLORS["hidden"],
-        "same_both": COLORS["found"],
+        "same_both": FOUND_ACCESSIBLE_COLOR,
         "only_a": COLORS["wrong"],
         "only_b": "#2E8B57",
     }
     sym_map = {"same_both": "=", "only_a": "A", "only_b": "B"}
+    sym_col_map = {"same_both": "#FFFFFF", "only_a": "#0E2A52", "only_b": "#FFFFFF"}
     code_idx = {k: i for i, k in enumerate(code_order)}
 
     scale: List[List[Any]] = []
@@ -1417,13 +1501,11 @@ def plot_workspace_diff_matrix(
         scale.append([(i + 1) / nc, col_map[key]])
 
     z = np.zeros((n, n), dtype=float)
-    text_mat = [["" for _ in range(n)] for _ in range(n)]
     hover_mat = [["" for _ in range(n)] for _ in range(n)]
     for i, src in enumerate(vars_list):
         for j, dst in enumerate(vars_list):
             st = status[i][j]
             z[i, j] = code_idx.get(st, 0) + 0.5
-            text_mat[i][j] = sym_map.get(st, "")
             if st == "same_both":
                 desc = f"Drawn in BOTH A ({name_a}) and B ({name_b})"
             elif st == "only_a":
@@ -1447,30 +1529,48 @@ def plot_workspace_diff_matrix(
             zmax=nc,
             colorscale=scale,
             showscale=False,
-            text=text_mat,
-            texttemplate="%{text}",
-            textfont=dict(size=13, color="#FFFFFF"),
             hoverinfo="text",
             hovertext=hover_mat,
             xgap=2,
             ygap=2,
         )
     )
+    sym_sz = 16 if focus else 13
+    for i, src in enumerate(vars_list):
+        for j, dst in enumerate(vars_list):
+            st = status[i][j]
+            sym = sym_map.get(st, "")
+            if sym:
+                fig.add_annotation(
+                    x=dst,
+                    y=src,
+                    text=f"<b>{sym}</b>",
+                    showarrow=False,
+                    font=dict(size=sym_sz, color=sym_col_map.get(st, "#FFFFFF")),
+                )
+
     cap = (
         f"Same (=): {counts['same_both']} · "
         f"Only in A: {counts['only_a']} · "
         f"Only in B: {counts['only_b']}"
     )
+    dx_cfg: Dict[str, Any] = dict(side="top", tickfont=dict(size=(14 if focus else 12)))
+    dy_cfg: Dict[str, Any] = dict(autorange="reversed", tickfont=dict(size=(14 if focus else 12)))
+    if focus:
+        dx_cfg["constrain"] = "domain"
+        dy_cfg.update(scaleanchor="x", scaleratio=1.0, constrain="domain")
     fig.update_layout(
         title=dict(
-            text=f"<b>Difference Matrix (A vs B)</b><br><sup>{cap}</sup>",
-            font=dict(size=14, color=COLORS["truth"]),
+            text=f"<b>Difference Matrix (A vs B)</b>{_matrix_subtitle_html(cap, font_px=(13.0 if focus else 11.5))}",
+            font=dict(size=(16.5 if focus else 14), color=COLORS["truth"]),
+            y=0.97,
+            yanchor="top",
         ),
-        xaxis=dict(side="top", tickfont=dict(size=12)),
-        yaxis=dict(autorange="reversed", tickfont=dict(size=12)),
+        xaxis=dx_cfg,
+        yaxis=dy_cfg,
         plot_bgcolor="#D9E2EC",
         paper_bgcolor="#FFFFFF",
-        margin=dict(l=35, r=16, t=100, b=16),
+        margin=dict(l=35, r=16, t=(124 if focus else 112), b=16),
         height=height,
     )
     return fig
@@ -1479,17 +1579,18 @@ def plot_workspace_diff_matrix(
 def plot_compare_scores_bar(
     long_df: pd.DataFrame,
     metric: str = "f1_strict",
+    ref_workspace: Optional[str] = None,
 ) -> go.Figure:
-    """Grouped bar chart comparing workspaces per method (Compare tab)."""
+    """Grouped bar chart comparing workspaces per method, with optional reference deltas."""
     metric_meta = {
-        "f1_strict": ("F1 strict (higher is better)", [0.0, 1.12], ".2f"),
-        "f1_lenient": ("F1 lenient (higher is better)", [0.0, 1.12], ".2f"),
-        "shd": ("SHD — Structural Hamming Distance (lower is better)", None, ".0f"),
+        "f1_strict": ("F1 strict (higher is better)", [0.0, 1.22], False, False),
+        "f1_lenient": ("F1 lenient (higher is better)", [0.0, 1.22], False, False),
+        "shd": ("SHD — Structural Hamming Distance (lower is better)", None, True, True),
     }
-    y_title, y_range, fmt = metric_meta.get(metric, ("Score", None, ".2f"))
+    y_title, y_range, lower_is_better, is_int = metric_meta.get(metric, ("Score", None, False, False))
 
     palette = [
-        COLORS["found"],
+        FOUND_ACCESSIBLE_COLOR,
         COLORS["truth"],
         COLORS["wrong"],
         "#2E8B57",
@@ -1498,6 +1599,12 @@ def plot_compare_scores_bar(
         "#D946EF",
         "#64748B",
     ]
+    tone_text_color = {
+        "better": "#166534",
+        "worse": "#C2410C",
+        "neutral": "#475569",
+        "ref": COLORS["truth"],
+    }
     fig = go.Figure()
     if long_df.empty:
         return fig
@@ -1506,31 +1613,71 @@ def plot_compare_scores_bar(
     ws_order = list(dict.fromkeys(long_df["workspace"].tolist()))
     x_wrapped = [_wrap_plotly_title(m, max_line=20) for m in methods_order]
 
+    ref_vals: Dict[str, float] = {}
+    if ref_workspace and ref_workspace in ws_order:
+        sub_ref = long_df[long_df["workspace"] == ref_workspace].set_index("method_label")
+        for m in methods_order:
+            if m in sub_ref.index and pd.notna(sub_ref.loc[m, metric]):
+                ref_vals[m] = float(sub_ref.loc[m, metric])
+
+    sep = "<br>" if len(ws_order) >= 3 else " "
+    tol = 0.0 if is_int else 0.02
+
     for idx, ws_name in enumerate(ws_order):
         sub = long_df[long_df["workspace"] == ws_name].set_index("method_label")
-        ys = [float(sub.loc[m, metric]) if m in sub.index else None for m in methods_order]
-        txt = [f"{v:{fmt}}" if v is not None else "" for v in ys]
+        ys: List[Optional[float]] = []
+        txt: List[str] = []
+        txt_cols: List[str] = []
+        for m in methods_order:
+            v = float(sub.loc[m, metric]) if (m in sub.index and pd.notna(sub.loc[m, metric])) else None
+            ys.append(v)
+            if v is None:
+                txt.append("")
+                txt_cols.append("#475569")
+                continue
+            v_str = f"{v:.0f}" if is_int else fmt_score(v)
+            if ref_workspace and ws_name == ref_workspace:
+                txt.append(f"<b>{v_str}</b>{sep}(ref)")
+                txt_cols.append(tone_text_color["ref"])
+            elif ref_workspace and m in ref_vals:
+                d_str, tone = fmt_delta(v - ref_vals[m], lower_is_better=lower_is_better, tol=tol, is_int=is_int)
+                txt.append(f"<b>{v_str}</b>{sep}({d_str})")
+                txt_cols.append(tone_text_color[tone])
+            else:
+                txt.append(v_str)
+                txt_cols.append("#0E2A52")
+
+        bar_name = f"{ws_name} (ref)" if (ref_workspace and ws_name == ref_workspace) else ws_name
         fig.add_trace(
             go.Bar(
-                name=ws_name,
+                name=bar_name,
                 x=x_wrapped,
                 y=ys,
                 marker_color=palette[idx % len(palette)],
                 text=txt,
                 textposition="outside",
+                textfont=dict(size=11, color=txt_cols),
                 cliponaxis=False,
             )
         )
 
+    title_sub = (
+        _matrix_subtitle_html(
+            f"Reference: {ref_workspace} · Green = better · Orange = worse · Grey = within ±0.02",
+            font_px=11.5,
+        )
+        if ref_workspace
+        else ""
+    )
     fig.update_layout(
         barmode="group",
-        title=dict(text=f"Scores Across Workspaces — {y_title}", font=dict(size=15.5, color=COLORS["truth"])),
+        title=dict(text=f"<b>Scores Across Workspaces — {y_title}</b>{title_sub}", font=dict(size=15, color=COLORS["truth"])),
         xaxis=dict(tickfont=dict(size=11.5)),
         yaxis=dict(title=y_title, range=y_range),
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",
-        height=400,
-        margin=dict(l=55, r=20, t=65, b=85),
+        height=430,
+        margin=dict(l=55, r=20, t=78, b=88),
         legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="left", x=0.0),
         bargap=0.22,
     )
@@ -1788,6 +1935,7 @@ def plot_stability_heatmap(
     mode_lbl: str,
     height: int = 420,
     has_truth: bool = True,
+    focus: bool = False,
 ) -> go.Figure:
     """0-100% arrow stability heatmap with gold outlines around true direct arrows (Part C2)."""
     vars_list = truth.variables
@@ -1795,7 +1943,7 @@ def plot_stability_heatmap(
     n = len(vars_list)
 
     z = np.full((n, n), np.nan, dtype=float)
-    text_mat = [["" for _ in range(n)] for _ in range(n)]
+    cell_labels: List[Tuple[str, str, str, str]] = []
     hover_mat = [["" for _ in range(n)] for _ in range(n)]
 
     for i, src in enumerate(vars_list):
@@ -1809,23 +1957,26 @@ def plot_stability_heatmap(
 
             val = float(freq_full[i, j]) if np.isfinite(freq_full[i, j]) else 0.0
             z[i, j] = val
+            pct_str = fmt_pct(val, already_pct=True)
+            cell_txt = f"{round(val):.0f}%" if (n >= 8 and not focus) else pct_str
+            txt_col = "#FFFFFF" if val >= 55.0 else "#0E2A52"
             if has_truth:
                 is_true = bool(truth.direct_adj[i, j] == 1)
                 is_chain = (not is_true) and bool(truth.ancestral_adj[i, j] == 1)
                 st_txt = "TRUE direct arrow" if is_true else ("Indirect chain" if is_chain else "Wrong (not a cause)")
                 if val > 0.0 or is_true:
-                    text_mat[i][j] = f"{val:.0f}%"
+                    cell_labels.append((dst, src, cell_txt, txt_col))
                 hover_mat[i][j] = (
                     f"<b>{src} → {dst}</b><br>"
-                    f"Drawn in: <b>{val:.1f}%</b> of {n_runs} runs<br>"
+                    f"Drawn in: <b>{pct_str}</b> of {n_runs} runs<br>"
                     f"Status: <b>{st_txt}</b>"
                 )
             else:
                 if val > 0.0:
-                    text_mat[i][j] = f"{val:.0f}%"
+                    cell_labels.append((dst, src, cell_txt, txt_col))
                 hover_mat[i][j] = (
                     f"<b>{src} → {dst}</b><br>"
-                    f"Drawn in: <b>{val:.1f}%</b> of {n_runs} runs<br>"
+                    f"Drawn in: <b>{pct_str}</b> of {n_runs} runs<br>"
                     "Status: no ground truth supplied"
                 )
 
@@ -1840,19 +1991,26 @@ def plot_stability_heatmap(
                 [0.0, "#FFFFFF"],
                 [0.25, "#DCE9FA"],
                 [0.55, "#6BA3E8"],
-                [0.82, COLORS["found"]],
+                [0.82, FOUND_ACCESSIBLE_COLOR],
                 [1.0, COLORS["truth"]],
             ],
-            colorbar=dict(title="% drawn", ticksuffix="%", len=0.82),
-            text=text_mat,
-            texttemplate="%{text}",
-            textfont=dict(size=11.5),
+            colorbar=dict(title="% drawn", ticksuffix=" %", len=0.82),
             hoverinfo="text",
             hovertext=hover_mat,
             xgap=2,
             ygap=2,
         )
     )
+
+    txt_sz = (13.5 if n <= 7 else 11.5) if focus else (11.5 if n <= 7 else 10.0)
+    for dst, src, cell_txt, txt_col in cell_labels:
+        fig.add_annotation(
+            x=dst,
+            y=src,
+            text=f"<b>{cell_txt}</b>",
+            showarrow=False,
+            font=dict(size=txt_sz, color=txt_col),
+        )
 
     # Shade hidden rows/columns and outline EVERY observed true direct arrow in high-contrast gold
     for i, src in enumerate(vars_list):
@@ -1870,23 +2028,29 @@ def plot_stability_heatmap(
                     type="rect",
                     x0=j - 0.47, x1=j + 0.47, y0=i - 0.47, y1=i + 0.47,
                     fillcolor="rgba(0,0,0,0)",
-                    line=dict(color="#F59E0B", width=3.2),
+                    line=dict(color="#F59E0B", width=(3.6 if focus else 3.2)),
                     layer="above",
                 )
 
-    t_wrapped = _wrap_plotly_title(method_lbl, max_line=28)
+    t_wrapped = _wrap_plotly_title(method_lbl, max_line=(46 if focus else 28))
     cap = (
         f"{n_runs} {mode_lbl} · Gold outline = true direct arrow · Rows = cause, cols = effect"
         if has_truth
         else f"{n_runs} {mode_lbl} · No ground truth · Rows = cause, cols = effect"
     )
+    sub_html = _matrix_subtitle_html(cap, font_px=(12.5 if focus else 11.5))
+    sx_cfg: Dict[str, Any] = dict(side="top", tickfont=dict(size=(14 if focus else 12)))
+    sy_cfg: Dict[str, Any] = dict(autorange="reversed", tickfont=dict(size=(14 if focus else 12)))
+    if focus:
+        sx_cfg["constrain"] = "domain"
+        sy_cfg.update(scaleanchor="x", scaleratio=1.0, constrain="domain")
     fig.update_layout(
-        title=dict(text=f"<b>{t_wrapped}</b><br><sup>{cap}</sup>", font=dict(size=13.5, color=COLORS["truth"])),
-        xaxis=dict(side="top", tickfont=dict(size=12)),
-        yaxis=dict(autorange="reversed", tickfont=dict(size=12)),
+        title=dict(text=f"<b>{t_wrapped}</b>{sub_html}", font=dict(size=(16 if focus else 13.5), color=COLORS["truth"]), y=0.97, yanchor="top"),
+        xaxis=sx_cfg,
+        yaxis=sy_cfg,
         plot_bgcolor="#F1F5F9",
         paper_bgcolor="#FFFFFF",
-        margin=dict(l=35, r=16, t=(120 if "<br>" in t_wrapped else 100), b=16),
+        margin=dict(l=(44 if focus else 35), r=16, t=(142 if "<br>" in t_wrapped else 118), b=16),
         height=height,
     )
     return fig
@@ -1907,6 +2071,7 @@ def _draw_mpl_status_matrix(
     from matplotlib.patches import Rectangle
 
     cmap = color_map or STATUS_COLOR_MAP
+    smap = sym_map if sym_map is not None else STATUS_SYMBOLS
     nv = len(vars_list)
     ax.set_xlim(0, nv)
     ax.set_ylim(nv, 0)
@@ -1925,15 +2090,24 @@ def _draw_mpl_status_matrix(
                 hatch=hatch,
             )
             ax.add_patch(rect)
-            if sym_map and st in sym_map:
-                ax.text(
-                    j + 0.5, i + 0.5, sym_map[st],
-                    ha="center", va="center", fontsize=8.5, color="#FFFFFF", fontweight="bold",
+            if st == "truth" and color_map is None:
+                # Crisp white inner border separates Truth from Found
+                inset = Rectangle(
+                    (j + 0.10, i + 0.10), 0.80, 0.80,
+                    facecolor="none",
+                    edgecolor="#FFFFFF",
+                    linewidth=1.2,
                 )
-            elif st == "undecided":
+                ax.add_patch(inset)
+            sym = smap.get(st, "")
+            if sym:
+                if color_map is not None:
+                    scol = "#0E2A52" if st == "only_a" else "#FFFFFF"
+                else:
+                    scol = STATUS_SYMBOL_COLORS.get(st, "#0E2A52")
                 ax.text(
-                    j + 0.5, i + 0.5, "o",
-                    ha="center", va="center", fontsize=8, color=COLORS["truth"], fontweight="bold",
+                    j + 0.5, i + 0.5, sym,
+                    ha="center", va="center", fontsize=(8.5 if nv >= 8 else 9.5), color=scol, fontweight="bold",
                 )
 
     ax.set_xticks(np.arange(nv) + 0.5)
@@ -1945,8 +2119,8 @@ def _draw_mpl_status_matrix(
     ax.set_yticklabels(vars_list, fontsize=8.5)
     ax.xaxis.tick_top()
     ax.tick_params(length=0)
-    ax.set_title(f"{title}\n{caption}" if caption else title, fontsize=9.2, fontweight="bold", color=COLORS["truth"], pad=10)
-    ax.set_xlabel("Effect (columns) · Rows = cause", fontsize=7.5, color="#4A5568")
+    ax.set_title(f"{title}\n{caption}" if caption else title, fontsize=9.5, fontweight="bold", color=COLORS["truth"], pad=11)
+    ax.set_xlabel("Effect (columns) · Rows = cause", fontsize=8.0, color="#4A5568")
 
 
 def _render_adjacency_grid_figure(
@@ -1976,12 +2150,12 @@ def _render_adjacency_grid_figure(
         _draw_mpl_status_matrix(ax, vars_list, st_mat, title, caption)
 
     legend_handles = [
-        Patch(facecolor=COLORS["truth"], label="Truth"),
-        Patch(facecolor=COLORS["found"], label="Found (TP)"),
+        Patch(facecolor=COLORS["truth"], edgecolor="#FFFFFF", linewidth=1.2, label="● Truth"),
+        Patch(facecolor=FOUND_ACCESSIBLE_COLOR, label="✓ Found (TP)"),
         Patch(facecolor=COLORS["missed"], label="Missed (FN)"),
-        Patch(facecolor=COLORS["wrong"], label="Wrong (FP)"),
-        Patch(facecolor=COLORS["chain"], label="Chain (indirect)"),
-        Patch(facecolor=COLORS["undecided"], hatch="///", label="Undecided"),
+        Patch(facecolor=COLORS["wrong"], label="× Wrong (FP)"),
+        Patch(facecolor=COLORS["chain"], label="⇢ Chain (indirect)"),
+        Patch(facecolor=COLORS["undecided"], hatch="///", label="○ Undecided"),
         Patch(facecolor=COLORS["hidden"], label="Hidden var"),
     ]
     fig.suptitle(suptitle + "  (Rows = cause, columns = effect)", fontsize=12.5, fontweight="bold", color=COLORS["truth"], y=0.985)
@@ -2087,7 +2261,7 @@ def export_compare_matrices_png_bytes(
                     if getattr(ws, "has_truth", True):
                         sc = score_graph(res.adj, ws.sim_result.truth, res.undecided)
                         m_st = build_full_status_matrix(ws.sim_result.truth, res.adj, res.undecided)
-                        cap = f"F1={sc.f1_strict:.2f} · F={sc.found} W={sc.wrong} C={sc.chain} M={sc.missed}"
+                        cap = f"F1={fmt_score(sc.f1_strict)} · F={sc.found} W={sc.wrong} C={sc.chain} M={sc.missed}"
                     else:
                         from scoring import build_drawn_only_status_matrix
                         m_st = build_drawn_only_status_matrix(ws.sim_result.truth.variables, res.adj, res.undecided)
@@ -2127,12 +2301,12 @@ def export_compare_matrices_png_bytes(
                 ax_m.axis("off")
 
     legend_handles = [
-        Patch(facecolor=COLORS["truth"], label="Truth"),
-        Patch(facecolor=COLORS["found"], label="Found / Same (=)"),
+        Patch(facecolor=COLORS["truth"], edgecolor="#FFFFFF", linewidth=1.2, label="● Truth"),
+        Patch(facecolor=FOUND_ACCESSIBLE_COLOR, label="✓ Found / Same (=)"),
         Patch(facecolor=COLORS["missed"], label="Missed"),
-        Patch(facecolor=COLORS["wrong"], label="Wrong / Only A"),
-        Patch(facecolor=COLORS["chain"], label="Chain"),
-        Patch(facecolor=COLORS["undecided"], hatch="///", label="Undecided"),
+        Patch(facecolor=COLORS["wrong"], label="× Wrong / Only A"),
+        Patch(facecolor=COLORS["chain"], label="⇢ Chain"),
+        Patch(facecolor=COLORS["undecided"], hatch="///", label="○ Undecided"),
         Patch(facecolor=COLORS["hidden"], label="Hidden"),
     ]
     if include_diff:
@@ -2187,11 +2361,11 @@ def save_scores_bar_png(
         (sub["f1_lenient_ci_high"] - sub["f1_lenient_mean"]).clip(lower=0).to_numpy(),
     ]
     ax.bar(x - w / 2, sub["f1_strict_mean"], w, yerr=err_s, capsize=3, color=COLORS["truth"], label="F1 strict (chains = FP)")
-    ax.bar(x + w / 2, sub["f1_lenient_mean"], w, yerr=err_l, capsize=3, color=COLORS["found"], label="F1 lenient (chains excluded)")
+    ax.bar(x + w / 2, sub["f1_lenient_mean"], w, yerr=err_l, capsize=3, color=FOUND_ACCESSIBLE_COLOR, label="F1 lenient (chains excluded)")
 
     if not base_all.empty:
         ba = float(base_all["f1_strict_mean"].iloc[0])
-        ax.axhline(ba, linestyle="--", color=COLORS["wrong"], linewidth=1.6, label=f"Baseline: all (F1={ba:.2f})")
+        ax.axhline(ba, linestyle="--", color=COLORS["wrong"], linewidth=1.6, label=f"Baseline: all (F1={fmt_score(ba)})")
     ax.axhline(0.0, linestyle=":", color="#94A3B8", linewidth=1.2, label="Baseline: empty (F1=0.00)")
 
     ax.set_xticks(x)
