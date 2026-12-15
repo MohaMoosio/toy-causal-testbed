@@ -126,6 +126,8 @@ class Workspace:
     name: str
     switches: SimSwitches
     kind: str = "toy"  # "toy" | "csv" (Part E)
+    has_truth: bool = True
+    csv_meta: Dict[str, Any] = field(default_factory=dict)
     created_at: str = field(default_factory=lambda: dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     method_overrides: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
@@ -159,15 +161,28 @@ class Workspace:
 
     def refresh_stamp(self, seeds: Optional[Sequence[int]] = None) -> Dict[str, Any]:
         """Update reproducibility stamp from current settings and git/env state."""
+        extra = {"source": "csv", **self.csv_meta} if self.kind == "csv" else None
         self.stamp = build_stamp(
             workspace_name=self.name,
             switches=self.switches,
             method_overrides=self.method_overrides,
             seeds=seeds,
+            extra=extra,
         )
         return self.stamp
 
     def settings_summary(self) -> str:
+        if self.kind == "csv":
+            fname = self.csv_meta.get("filename", "uploaded.csv")
+            n_rows = len(self.sim_result.data_obs) if self.sim_result is not None else self.switches.N
+            n_vars = len(self.sim_result.data_obs.columns) if self.sim_result is not None else 0
+            kind_txt = "i.i.d." if self.switches.static else "time series"
+            truth_txt = "with truth" if self.has_truth else "no truth"
+            parts = [f"CSV ({fname})", f"{n_rows} rows × {n_vars} vars", kind_txt, truth_txt]
+            n_ev = int(self.csv_meta.get("n_events", 0))
+            if n_ev > 0:
+                parts.append(f"{n_ev} logged events")
+            return " · ".join(parts)
         return summarize_switches(self.switches, self.method_overrides)
 
     def current_truth(self) -> TrueGraphResult:
@@ -176,6 +191,8 @@ class Workspace:
         return true_graph(self.switches)
 
     def data_is_fresh(self) -> bool:
+        if self.kind == "csv":
+            return self.sim_result is not None
         return (
             self.sim_result is not None
             and self.sim_signature == self.switches.signature()
@@ -191,7 +208,7 @@ class Workspace:
             return "empty"
         n_done = len(self.done_methods())
         if n_done == 0:
-            return "simulated"
+            return "CSV loaded" if self.kind == "csv" else "simulated"
         return f"{n_done} method run" if n_done == 1 else f"{n_done} methods run"
 
     def clear_results(self, mark_settings_changed: bool = False) -> None:
@@ -241,7 +258,7 @@ class Workspace:
 
     def score_for_method(self, method_name: str) -> Optional[ScoreSummary]:
         """Compute ScoreSummary for a completed method in this workspace."""
-        if not self.data_is_fresh() or self.sim_result is None:
+        if (not self.has_truth) or (not self.data_is_fresh()) or self.sim_result is None:
             return None
         res = self.method_results.get(method_name)
         if res is None or res.status != "done":
@@ -250,7 +267,7 @@ class Workspace:
 
 
 # ---------------------------------------------------------------------------
-# Workspace Collection Operations (New / Duplicate / Rename / Delete)
+# Workspace Collection Operations (New / Duplicate / Rename / Delete / CSV)
 # ---------------------------------------------------------------------------
 def create_workspace(
     step_id: str = "2",
@@ -266,17 +283,86 @@ def create_workspace(
     return Workspace(ws_id=ws_id, name=final_name, switches=sw)
 
 
+def create_csv_workspace(
+    name: str,
+    clean_df: pd.DataFrame,
+    *,
+    is_static: bool = False,
+    truth: Optional[TrueGraphResult] = None,
+    has_truth: bool = False,
+    events: Optional[List[Dict[str, Any]]] = None,
+    csv_meta: Optional[Dict[str, Any]] = None,
+    existing_names: Iterable[str] = (),
+) -> Workspace:
+    """Create a ready-to-run Workspace backed by a cleaned user CSV dataset (Part E)."""
+    from csv_loader import build_empty_truth_for_csv
+
+    vars_list = list(clean_df.columns)
+    truth_obj = truth if (has_truth and truth is not None) else build_empty_truth_for_csv(vars_list)
+    meta_clean = dict(csv_meta or {})
+    meta_clean.setdefault("n_events", len(events or []))
+    meta_clean["has_truth"] = bool(has_truth and truth is not None)
+    meta_clean["variables"] = vars_list
+    meta_clean["n_rows"] = len(clean_df)
+    meta_clean["is_static"] = bool(is_static)
+
+    sw = SimSwitches(
+        step_id="csv",
+        static=bool(is_static),
+        controller_closed=False,
+        N=len(clean_df),
+        seed=42,
+    )
+    sim_res = SimResult(
+        data_full=clean_df,
+        data_obs=clean_df,
+        truth=truth_obj,
+        switches=sw,
+        meta={
+            "source": "csv",
+            "has_truth": bool(has_truth and truth is not None),
+            "csv_events": list(events or []),
+            **meta_clean,
+        },
+    )
+    final_name = unique_name(name or "CSV dataset", existing_names)
+    ws_id = f"ws_{uuid.uuid4().hex[:8]}"
+    return Workspace(
+        ws_id=ws_id,
+        name=final_name,
+        switches=sw,
+        kind="csv",
+        has_truth=bool(has_truth and truth is not None),
+        csv_meta=meta_clean,
+        sim_result=sim_res,
+        sim_signature=sw.signature(),
+    )
+
+
 def duplicate_workspace(ws: Workspace, existing_names: Iterable[str] = ()) -> Workspace:
-    """Duplicate a workspace: copies settings only (NO data or results)."""
+    """Duplicate a workspace: copies settings only (NO results; CSV shares its immutable DataFrame reference)."""
     copy_name = unique_name(f"{ws.name} (copy)", existing_names)
     ws_id = f"ws_{uuid.uuid4().hex[:8]}"
     new_sw = SimSwitches(**ws.switches.to_dict())
     new_ov = copy.deepcopy(ws.method_overrides)
+    if ws.kind == "csv":
+        return Workspace(
+            ws_id=ws_id,
+            name=copy_name,
+            switches=new_sw,
+            kind="csv",
+            has_truth=ws.has_truth,
+            csv_meta=copy.deepcopy(ws.csv_meta),
+            method_overrides=new_ov,
+            sim_result=ws.sim_result,
+            sim_signature=ws.sim_signature,
+        )
     return Workspace(
         ws_id=ws_id,
         name=copy_name,
         switches=new_sw,
         kind=ws.kind,
+        has_truth=ws.has_truth,
         method_overrides=new_ov,
     )
 
@@ -397,6 +483,20 @@ def build_settings_diff_table(
     rows: List[Dict[str, Any]] = []
     diff_labels: List[str] = []
 
+    if any(ws.kind == "csv" for ws in workspaces):
+        src_vals = [
+            f"CSV ({ws.csv_meta.get('filename', 'uploaded')})" if ws.kind == "csv" else f"Toy Step {ws.switches.step_id}"
+            for ws in workspaces
+        ]
+        differs = len(set(src_vals)) > 1
+        if differs:
+            diff_labels.append("Data source")
+        if show_all or differs:
+            row_src: Dict[str, Any] = {"Setting": "Data source"}
+            for ws, v in zip(workspaces, src_vals):
+                row_src[ws.name] = v
+            rows.append(row_src)
+
     for k in keys:
         vals = [d.get(k) for d in all_dicts]
         differs = len({repr(v) for v in vals}) > 1
@@ -467,6 +567,9 @@ def build_compare_scores(
         }
         for ws in workspaces:
             sc: Optional[ScoreSummary] = None
+            if not getattr(ws, "has_truth", True):
+                wide_rec[ws.name] = "no truth (CSV)"
+                continue
             if ws.data_is_fresh() and ws.sim_result is not None:
                 if m_name in ws.method_results and ws.method_results[m_name].status == "done":
                     sc = ws.score_for_method(m_name)
@@ -620,6 +723,8 @@ def save_workspaces(
             "ws_id": ws.ws_id,
             "name": ws.name,
             "kind": ws.kind,
+            "has_truth": bool(ws.has_truth),
+            "csv_meta": ws.csv_meta,
             "created_at": ws.created_at,
             "settings_summary": ws.settings_summary(),
             "switches": ws.switches.to_dict(),
@@ -734,6 +839,8 @@ def load_workspaces(
             name=restored_name,
             switches=sw,
             kind=settings.get("kind", "toy"),
+            has_truth=bool(settings.get("has_truth", True)),
+            csv_meta=dict(settings.get("csv_meta", {})),
             created_at=settings.get("created_at", ""),
             method_overrides=settings.get("method_overrides", {}),
             sim_result=state.get("sim_result"),

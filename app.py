@@ -28,6 +28,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from config import (
     ALL_VARS,
     COLORS,
+    DATA_DIR,
     DEFAULT_PARAMS,
     FEATURE_TOOLTIPS,
     METHOD_DATA_TYPE,
@@ -37,6 +38,14 @@ from config import (
     SimSwitches,
     get_preset_switches,
     method_label,
+)
+from csv_loader import (
+    find_companion_files,
+    inspect_csv_dataframe,
+    list_data_csv_files,
+    parse_interventions_csv,
+    parse_truth_graph_csv,
+    prepare_csv_dataset,
 )
 from methods import METHOD_CARDS, diagnose_broken_assumption
 from methods.event_study import compute_step_responses
@@ -81,7 +90,7 @@ from plots import (
     plot_weighted_matrix,
     plot_workspace_diff_matrix,
 )
-from scoring import ScoreSummary, build_full_status_matrix, score_graph
+from scoring import ScoreSummary, build_drawn_only_status_matrix, build_full_status_matrix, score_graph
 from simulate import (
     compute_f4_kf,
     get_effective_dynamics,
@@ -111,6 +120,7 @@ from workspace import (
     build_compare_scores,
     build_settings_diff_table,
     compute_two_workspace_diff,
+    create_csv_workspace,
     create_workspace,
     delete_workspace,
     duplicate_workspace,
@@ -322,6 +332,7 @@ def _init_state() -> None:
         "confirm_delete_ws": None,
         "rename_mode_ws": None,
         "eq_align": "Left",
+        "csv_wizard_open": False,
     }
     for k, v in ui_defaults.items():
         if k not in st.session_state:
@@ -472,18 +483,24 @@ def _render_equations_latex(
     return r"\begin{aligned}" + r" \\ ".join(lines) + r"\end{aligned}"
 
 
-def _render_color_legend() -> None:
-    items = [
-        ("Truth", COLORS["truth"], ""),
-        ("Found (TP)", COLORS["found"], ""),
-        ("Missed (FN)", COLORS["missed"], ""),
-        ("Wrong (FP)", COLORS["wrong"], ""),
-        ("Chain (indirect)", COLORS["chain"], ""),
-        ("Undecided (○)", COLORS["undecided"], "○"),
-        ("Hidden variable", COLORS["hidden"], ""),
-    ]
+def _render_color_legend(has_truth: bool = True) -> None:
+    if has_truth:
+        items = [
+            ("Truth", COLORS["truth"], ""),
+            ("Found (TP)", COLORS["found"], ""),
+            ("Missed (FN)", COLORS["missed"], ""),
+            ("Wrong (FP)", COLORS["wrong"], ""),
+            ("Chain (indirect)", COLORS["chain"], ""),
+            ("Undecided (○)", COLORS["undecided"], "○"),
+            ("Hidden variable", COLORS["hidden"], ""),
+        ]
+    else:
+        items = [
+            ("Drawn arrow", COLORS["found"], "●"),
+            ("Undecided (○)", COLORS["undecided"], "○"),
+        ]
     chips = "".join(
-        f'<span class="legend-chip"><span class="legend-box" style="background:{col};text-align:center;line-height:13px;font-size:10px;">{mark}</span>{lbl}</span>'
+        f'<span class="legend-chip"><span class="legend-box" style="background:{col};text-align:center;line-height:13px;font-size:10px;color:#FFFFFF;">{mark}</span>{lbl}</span>'
         for lbl, col, mark in items
     )
     chips += '<span class="legend-chip" style="margin-left:auto;color:#5B6B82;font-weight:400;">Read each matrix as: row = cause → column = effect</span>'
@@ -514,7 +531,12 @@ def _render_run_details_box(ws: Workspace) -> None:
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Git commit", git.get("commit_short", "unknown"), delta=git.get("status_text", ""), delta_color="off")
         c2.metric("Python", stamp.get("python", "?"))
-        c3.metric("Preset / Seed", f"Step {stamp.get('preset', '?')} · s={stamp.get('seeds', ['?'])[0]}")
+        p_lbl = (
+            f"CSV · {ws.csv_meta.get('filename', 'custom')}"
+            if ws.kind == "csv"
+            else f"Step {stamp.get('preset', '?')} · s={stamp.get('seeds', ['?'])[0]}"
+        )
+        c3.metric("Source / Seed", p_lbl)
         c4.metric("Timestamp", stamp.get("timestamp", ""))
         col_pkg, col_cfg = st.columns(2)
         with col_pkg:
@@ -592,6 +614,14 @@ with st.sidebar:
         st.session_state["rename_mode_ws"] = None
         st.rerun()
 
+    if st.button(
+        "📄 From CSV (real data)",
+        width="stretch",
+        help="Load a CSV dataset (from upload or data/) into a new workspace",
+    ):
+        st.session_state["csv_wizard_open"] = not bool(st.session_state.get("csv_wizard_open", False))
+        st.rerun()
+
     # Inline Rename form
     if st.session_state.get("rename_mode_ws") == active_id:
         new_name_val = st.text_input("Workspace name", value=ws.name, key=_ws_key(active_id, "rename_input"))
@@ -649,103 +679,131 @@ with st.sidebar:
 
     st.divider()
 
-    # --- Active Workspace Preset & Switches ---
-    st.markdown("## ⚙️ Controls (active workspace)")
-    preset_labels = {s: f"Step {s} — {STEP_METADATA[s]['name']}" for s in STEP_ORDER}
-    preset_key = _ws_key(active_id, "preset_sel")
-    selected_step = st.selectbox(
-        "Step preset",
-        options=STEP_ORDER,
-        format_func=lambda s: preset_labels[s],
-        key=preset_key,
-        help="Choosing a preset updates all switches in THIS workspace only. Press 'Simulate' to generate data.",
-    )
-    if selected_step != ws.switches.step_id:
-        new_preset_sw = get_preset_switches(selected_step)
-        ws.update_switches(new_preset_sw)
-        _sync_widget_keys_from_workspace(ws, overwrite=True, include_preset=False)
-        st.rerun()
+    # --- Active Workspace Preset & Switches (Toy vs CSV) ---
+    is_csv_ws = (ws.kind == "csv")
+    if is_csv_ws:
+        st.markdown("## 📄 CSV workspace")
+        cm = ws.csv_meta
+        st.info(
+            f"**File:** `{cm.get('filename', 'uploaded.csv')}`  \n"
+            f"**Rows × Vars:** {cm.get('n_rows', len(ws.sim_result.data_obs) if ws.sim_result else 0)} × "
+            f"{len(cm.get('variables', []))} (`{'i.i.d.' if ws.switches.static else 'time series'}`)  \n"
+            f"**True graph:** {'supplied' if ws.has_truth else 'none (scores hidden)'}  \n"
+            f"**Logged events:** {cm.get('n_events', 0)}"
+        )
+        current_switches = ws.switches
+        current_truth = ws.current_truth()
+        data_is_fresh = ws.data_is_fresh()
+        settings_changed = False
+    else:
+        st.markdown("## ⚙️ Controls (active workspace)")
+        preset_labels = {s: f"Step {s} — {STEP_METADATA[s]['name']}" for s in STEP_ORDER}
+        preset_key = _ws_key(active_id, "preset_sel")
+        selected_step = st.selectbox(
+            "Step preset",
+            options=STEP_ORDER,
+            format_func=lambda s: preset_labels[s],
+            key=preset_key,
+            help="Choosing a preset updates all switches in THIS workspace only. Press 'Simulate' to generate data.",
+        )
+        if selected_step != ws.switches.step_id:
+            new_preset_sw = get_preset_switches(selected_step)
+            ws.update_switches(new_preset_sw)
+            _sync_widget_keys_from_workspace(ws, overwrite=True, include_preset=False)
+            st.rerun()
 
-    with st.expander("Advanced switches & parameters", expanded=False):
-        st.caption("Core structure")
-        st.checkbox("Static version (no time lags)", key=_ws_key(active_id, "sw_static"))
-        st.checkbox("Controller closed (PI feedback loop)", key=_ws_key(active_id, "sw_controller_closed"))
-        st.checkbox("Hidden disturbance h on", key=_ws_key(active_id, "sw_disturbance_on"))
-        st.checkbox("Hide h (unobserved)", key=_ws_key(active_id, "sw_hide_h"))
-        st.checkbox("Hide v (hidden mediator)", key=_ws_key(active_id, "sw_hide_v"))
-        st.checkbox("Hide w (downstream speed)", key=_ws_key(active_id, "sw_hide_w"))
-        st.checkbox("Hide u (controller output)", key=_ws_key(active_id, "sw_hide_u"))
-        st.checkbox("Hide T (latent state)", key=_ws_key(active_id, "sw_hide_T"))
-        st.checkbox("Interventions on (Step 5)", key=_ws_key(active_id, "sw_interventions_on"))
-        st.checkbox("Faults on (Step 7)", key=_ws_key(active_id, "sw_faults_on"))
-        st.checkbox("2-state HMM roller wear (6b, EXPLORATORY)", key=_ws_key(active_id, "sw_hmm_wear_on"))
+        with st.expander("Advanced switches & parameters", expanded=False):
+            st.caption("Core structure")
+            st.checkbox("Static version (no time lags)", key=_ws_key(active_id, "sw_static"))
+            st.checkbox("Controller closed (PI feedback loop)", key=_ws_key(active_id, "sw_controller_closed"))
+            st.checkbox("Hidden disturbance h on", key=_ws_key(active_id, "sw_disturbance_on"))
+            st.checkbox("Hide h (unobserved)", key=_ws_key(active_id, "sw_hide_h"))
+            st.checkbox("Hide v (hidden mediator)", key=_ws_key(active_id, "sw_hide_v"))
+            st.checkbox("Hide w (downstream speed)", key=_ws_key(active_id, "sw_hide_w"))
+            st.checkbox("Hide u (controller output)", key=_ws_key(active_id, "sw_hide_u"))
+            st.checkbox("Hide T (latent state)", key=_ws_key(active_id, "sw_hide_T"))
+            st.checkbox("Interventions on (Step 5)", key=_ws_key(active_id, "sw_interventions_on"))
+            st.checkbox("Faults on (Step 7)", key=_ws_key(active_id, "sw_faults_on"))
+            st.checkbox("2-state HMM roller wear (6b, EXPLORATORY)", key=_ws_key(active_id, "sw_hmm_wear_on"))
 
-        st.divider()
-        st.caption("Extra switches")
-        st.selectbox("Sampling factor k", options=[1, 2, 5, 10], key=_ws_key(active_id, "sw_sampling_factor"))
-        st.checkbox("Speed sensor noise on v, w", key=_ws_key(active_id, "sw_speed_sensor_noise"))
-        if st.session_state[_ws_key(active_id, "sw_speed_sensor_noise")]:
-            st.number_input("Speed noise sigma_m", min_value=0.0, max_value=1.0, step=0.05, format="%.3f", key=_ws_key(active_id, "sw_sigma_m"))
-        st.checkbox("Nonlinear tension tanh (EXPLORATORY)", key=_ws_key(active_id, "sw_nonlinear_tension"))
+            st.divider()
+            st.caption("Extra switches")
+            st.selectbox("Sampling factor k", options=[1, 2, 5, 10], key=_ws_key(active_id, "sw_sampling_factor"))
+            st.checkbox("Speed sensor noise on v, w", key=_ws_key(active_id, "sw_speed_sensor_noise"))
+            if st.session_state[_ws_key(active_id, "sw_speed_sensor_noise")]:
+                st.number_input("Speed noise sigma_m", min_value=0.0, max_value=1.0, step=0.05, format="%.3f", key=_ws_key(active_id, "sw_sigma_m"))
+            st.checkbox("Nonlinear tension tanh (EXPLORATORY)", key=_ws_key(active_id, "sw_nonlinear_tension"))
 
-        st.divider()
-        st.caption("Harder dependency features (F1–F10)")
-        st.checkbox("F1: Transport delay", key=_ws_key(active_id, "sw_F1_transport_delay"), help=FEATURE_TOOLTIPS["F1_transport_delay"])
-        if st.session_state[_ws_key(active_id, "sw_F1_transport_delay")]:
-            st.slider("Delay d (samples)", 1, 8, key=_ws_key(active_id, "sw_delay_d"))
-        st.checkbox("F2: Strong self-dependence", key=_ws_key(active_id, "sw_F2_strong_self_dep"), help=FEATURE_TOOLTIPS["F2_strong_self_dep"])
-        st.checkbox("F3: Observed common driver (s)", key=_ws_key(active_id, "sw_F3_common_driver"), help=FEATURE_TOOLTIPS["F3_common_driver"])
-        if st.session_state[_ws_key(active_id, "sw_F3_common_driver")]:
-            st.checkbox("Hide s (creates false v_ref–u link)", key=_ws_key(active_id, "sw_hide_s"))
-        st.checkbox("F4: Cancelling feedforward", key=_ws_key(active_id, "sw_F4_cancelling_ff"), help=FEATURE_TOOLTIPS["F4_cancelling_ff"])
-        st.checkbox("F5: Weak frame link (v_ref→w)", key=_ws_key(active_id, "sw_F5_weak_link"), help=FEATURE_TOOLTIPS["F5_weak_link"])
-        st.checkbox("F6: Near-deterministic sensor", key=_ws_key(active_id, "sw_F6_near_det_sensor"), help=FEATURE_TOOLTIPS["F6_near_det_sensor"])
-        st.checkbox("F7: Second sensor (proxy y2)", key=_ws_key(active_id, "sw_F7_second_sensor"), help=FEATURE_TOOLTIPS["F7_second_sensor"])
-        st.checkbox("F8: On/off PLC alarm (a)", key=_ws_key(active_id, "sw_F8_alarm_logic"), help=FEATURE_TOOLTIPS["F8_alarm_logic"])
-        st.checkbox("F9: Multiplicative nonlinearity", key=_ws_key(active_id, "sw_F9_mult_nonlin"), help=FEATURE_TOOLTIPS["F9_mult_nonlin"])
-        st.checkbox("F10: Non-stationary start-up ramp", key=_ws_key(active_id, "sw_F10_nonstationary"), help=FEATURE_TOOLTIPS["F10_nonstationary"])
+            st.divider()
+            st.caption("Harder dependency features (F1–F10)")
+            st.checkbox("F1: Transport delay", key=_ws_key(active_id, "sw_F1_transport_delay"), help=FEATURE_TOOLTIPS["F1_transport_delay"])
+            if st.session_state[_ws_key(active_id, "sw_F1_transport_delay")]:
+                st.slider("Delay d (samples)", 1, 8, key=_ws_key(active_id, "sw_delay_d"))
+            st.checkbox("F2: Strong self-dependence", key=_ws_key(active_id, "sw_F2_strong_self_dep"), help=FEATURE_TOOLTIPS["F2_strong_self_dep"])
+            st.checkbox("F3: Observed common driver (s)", key=_ws_key(active_id, "sw_F3_common_driver"), help=FEATURE_TOOLTIPS["F3_common_driver"])
+            if st.session_state[_ws_key(active_id, "sw_F3_common_driver")]:
+                st.checkbox("Hide s (creates false v_ref–u link)", key=_ws_key(active_id, "sw_hide_s"))
+            st.checkbox("F4: Cancelling feedforward", key=_ws_key(active_id, "sw_F4_cancelling_ff"), help=FEATURE_TOOLTIPS["F4_cancelling_ff"])
+            st.checkbox("F5: Weak frame link (v_ref→w)", key=_ws_key(active_id, "sw_F5_weak_link"), help=FEATURE_TOOLTIPS["F5_weak_link"])
+            st.checkbox("F6: Near-deterministic sensor", key=_ws_key(active_id, "sw_F6_near_det_sensor"), help=FEATURE_TOOLTIPS["F6_near_det_sensor"])
+            st.checkbox("F7: Second sensor (proxy y2)", key=_ws_key(active_id, "sw_F7_second_sensor"), help=FEATURE_TOOLTIPS["F7_second_sensor"])
+            st.checkbox("F8: On/off PLC alarm (a)", key=_ws_key(active_id, "sw_F8_alarm_logic"), help=FEATURE_TOOLTIPS["F8_alarm_logic"])
+            st.checkbox("F9: Multiplicative nonlinearity", key=_ws_key(active_id, "sw_F9_mult_nonlin"), help=FEATURE_TOOLTIPS["F9_mult_nonlin"])
+            st.checkbox("F10: Non-stationary start-up ramp", key=_ws_key(active_id, "sw_F10_nonstationary"), help=FEATURE_TOOLTIPS["F10_nonstationary"])
 
-        st.divider()
-        st.caption("Numeric parameters")
-        c1, c2 = st.columns(2)
-        c1.number_input("Kp", min_value=0.0, max_value=2.0, step=0.05, format="%.3f", key=_ws_key(active_id, "sw_Kp"))
-        c2.number_input("Ki", min_value=0.0, max_value=0.5, step=0.005, format="%.4f", key=_ws_key(active_id, "sw_Ki"))
-        c3, c4 = st.columns(2)
-        c3.number_input("g (disturbance)", min_value=0.0, max_value=3.0, step=0.1, format="%.2f", key=_ws_key(active_id, "sw_g"))
-        c4.number_input("a_h (h persistence)", min_value=0.1, max_value=0.99, step=0.05, format="%.2f", key=_ws_key(active_id, "sw_a_h"))
-        c3b, c4b = st.columns(2)
-        c3b.number_input("Noise sigma", min_value=0.0, max_value=1.0, step=0.02, format="%.3f", key=_ws_key(active_id, "sw_sigma"))
-        c4b.number_input("Actuator sigma_u", min_value=0.0, max_value=0.5, step=0.01, format="%.3f", key=_ws_key(active_id, "sw_sigma_u"))
-        st.selectbox("Noise distribution", options=["gaussian", "uniform", "laplace"], key=_ws_key(active_id, "sw_noise_type"))
-        c5, c6 = st.columns(2)
-        c5.number_input("N samples", min_value=200, max_value=20000, step=500, key=_ws_key(active_id, "sw_N"))
-        c6.number_input("Seed", min_value=0, max_value=99999, step=1, key=_ws_key(active_id, "sw_seed"))
+            st.divider()
+            st.caption("Numeric parameters")
+            c1, c2 = st.columns(2)
+            c1.number_input("Kp", min_value=0.0, max_value=2.0, step=0.05, format="%.3f", key=_ws_key(active_id, "sw_Kp"))
+            c2.number_input("Ki", min_value=0.0, max_value=0.5, step=0.005, format="%.4f", key=_ws_key(active_id, "sw_Ki"))
+            c3, c4 = st.columns(2)
+            c3.number_input("g (disturbance)", min_value=0.0, max_value=3.0, step=0.1, format="%.2f", key=_ws_key(active_id, "sw_g"))
+            c4.number_input("a_h (h persistence)", min_value=0.1, max_value=0.99, step=0.05, format="%.2f", key=_ws_key(active_id, "sw_a_h"))
+            c3b, c4b = st.columns(2)
+            c3b.number_input("Noise sigma", min_value=0.0, max_value=1.0, step=0.02, format="%.3f", key=_ws_key(active_id, "sw_sigma"))
+            c4b.number_input("Actuator sigma_u", min_value=0.0, max_value=0.5, step=0.01, format="%.3f", key=_ws_key(active_id, "sw_sigma_u"))
+            st.selectbox("Noise distribution", options=["gaussian", "uniform", "laplace"], key=_ws_key(active_id, "sw_noise_type"))
+            c5, c6 = st.columns(2)
+            c5.number_input("N samples", min_value=200, max_value=20000, step=500, key=_ws_key(active_id, "sw_N"))
+            c6.number_input("Seed", min_value=0, max_value=99999, step=1, key=_ws_key(active_id, "sw_seed"))
 
-    # Sync any edited switch/parameter into ONLY the active workspace
-    edited_switches = _build_switches_from_ws_widgets(ws)
-    ws.update_switches(edited_switches)
-    current_switches = ws.switches
-    current_truth = ws.current_truth()
-    data_is_fresh = ws.data_is_fresh()
-    settings_changed = ws.settings_changed_notice
+        # Sync any edited switch/parameter into ONLY the active workspace
+        edited_switches = _build_switches_from_ws_widgets(ws)
+        ws.update_switches(edited_switches)
+        current_switches = ws.switches
+        current_truth = ws.current_truth()
+        data_is_fresh = ws.data_is_fresh()
+        settings_changed = ws.settings_changed_notice
 
-    if settings_changed:
-        st.warning("Settings changed — click **Simulate** again so results match the new system.")
+        if settings_changed:
+            st.warning("Settings changed — click **Simulate** again so results match the new system.")
 
-    # Stage 1 button: Simulate
-    st.markdown("### 1. Simulate data")
-    if st.button("▶ Simulate", type="primary", width="stretch", key=_ws_key(active_id, "sim_btn")):
-        with st.spinner("Simulating mini web-tension line..."):
-            sim_res = simulate(current_switches)
-            interv_data = None
-            step_resp = None
-            if current_switches.interventions_on and not current_switches.static:
-                interv_data = simulate_interventions(current_switches)
-                step_resp = compute_step_responses(interv_data)
-            ws.set_simulation(sim_res, interv_data=interv_data, step_responses=step_resp)
-        st.rerun()
+        # Stage 1 button: Simulate
+        st.markdown("### 1. Simulate data")
+        if st.button("▶ Simulate", type="primary", width="stretch", key=_ws_key(active_id, "sim_btn")):
+            with st.spinner("Simulating mini web-tension line..."):
+                sim_res = simulate(current_switches)
+                interv_data = None
+                step_resp = None
+                if current_switches.interventions_on and not current_switches.static:
+                    interv_data = simulate_interventions(current_switches)
+                    step_resp = compute_step_responses(interv_data)
+                ws.set_simulation(sim_res, interv_data=interv_data, step_responses=step_resp)
+            st.rerun()
 
     # Stage 2 controls: Select & run methods (NONE ticked by default!)
+    csv_has_events = bool(is_csv_ws and ws.sim_result is not None and ws.sim_result.meta.get("csv_events"))
+
+    def _method_disabled_reason(m_name: str) -> str:
+        m_dtype = METHOD_DATA_TYPE.get(m_name, "any")
+        if m_dtype == "time series" and current_switches.static:
+            return "needs time series"
+        if is_csv_ws and m_name == "Event study (twin, simulator only)":
+            return "simulator only"
+        if is_csv_ws and m_name.startswith("Event study") and not csv_has_events:
+            return "needs interventions CSV"
+        return ""
+
     sel_iid_key = _ws_key(active_id, "sel_all_iid")
     sel_ts_key = _ws_key(active_id, "sel_all_ts")
     sel_rm_key = _ws_key(active_id, "sel_remove_all")
@@ -753,7 +811,7 @@ with st.sidebar:
     def _on_select_all_iid() -> None:
         val = bool(st.session_state.get(sel_iid_key, False))
         for m in ALL_DISCOVERY_METHODS:
-            if METHOD_DATA_TYPE.get(m) == "i.i.d.":
+            if METHOD_DATA_TYPE.get(m) == "i.i.d." and not _method_disabled_reason(m):
                 st.session_state[_ws_key(active_id, f"chk_{m}")] = val
         if val:
             st.session_state[sel_rm_key] = False
@@ -761,7 +819,7 @@ with st.sidebar:
     def _on_select_all_ts() -> None:
         val = bool(st.session_state.get(sel_ts_key, False))
         for m in ALL_DISCOVERY_METHODS:
-            if METHOD_DATA_TYPE.get(m) == "time series":
+            if METHOD_DATA_TYPE.get(m) == "time series" and not _method_disabled_reason(m):
                 st.session_state[_ws_key(active_id, f"chk_{m}")] = val
         if val:
             st.session_state[sel_rm_key] = False
@@ -785,21 +843,22 @@ with st.sidebar:
             key=sel_ts_key,
             disabled=current_switches.static,
             on_change=_on_select_all_ts,
-            help="Disabled on static i.i.d. steps.",
+            help="Disabled on static i.i.d. datasets.",
         )
         st.checkbox("Remove all", key=sel_rm_key, on_change=_on_remove_all)
 
     done_map = ws.method_results if data_is_fresh else {}
-    recommended = set(STEP_METADATA[current_switches.step_id]["default_methods"])
+    recommended = set() if is_csv_ws else set(STEP_METADATA[current_switches.step_id]["default_methods"])
     selected_methods: List[str] = []
     mismatched_iid: List[str] = []
 
     for m_name in ALL_DISCOVERY_METHODS:
         m_dtype = METHOD_DATA_TYPE.get(m_name, "any")
-        ts_disabled = (m_dtype == "time series") and current_switches.static
+        dis_reason = _method_disabled_reason(m_name)
+        is_disabled = bool(dis_reason)
         m_res = done_map.get(m_name)
-        if ts_disabled:
-            badge = " :gray[· needs time series]"
+        if is_disabled:
+            badge = f" :gray[· {dis_reason}]"
         elif m_res is None:
             badge = ""
         elif m_res.status == "done":
@@ -815,11 +874,11 @@ with st.sidebar:
         st.session_state.setdefault(chk_key, False)
         checked = st.checkbox(
             f"{lbl}{rec_mark}{badge}",
-            disabled=ts_disabled,
+            disabled=is_disabled,
             key=chk_key,
             help=(
-                "Requires time-series data; disabled on static i.i.d. step."
-                if ts_disabled
+                f"Disabled: {dis_reason}."
+                if is_disabled
                 else (
                     "i.i.d. method: if run on time-series data it ignores time order."
                     if (m_dtype == "i.i.d." and not current_switches.static)
@@ -827,7 +886,7 @@ with st.sidebar:
                 )
             ),
         )
-        if checked and not ts_disabled:
+        if checked and not is_disabled:
             selected_methods.append(m_name)
             if m_dtype == "i.i.d." and (not current_switches.static) and not (
                 m_name == "FCI" and current_switches.step_id in ("3b", "3b-strong")
@@ -870,10 +929,229 @@ with st.sidebar:
 
 
 # ===========================================================================
+# CSV IMPORT WIZARD (Part E — opened from sidebar "From CSV" button)
+# ===========================================================================
+if st.session_state.get("csv_wizard_open", False):
+    with st.container(border=True):
+        wh1, wh2 = st.columns([4.0, 0.8])
+        wh1.subheader("📄 Load Real Data from CSV (New Workspace)")
+        if wh2.button("✕ Close", width="stretch", key="csv_wiz_close"):
+            st.session_state["csv_wizard_open"] = False
+            st.rerun()
+
+        src_mode = st.radio(
+            "CSV source",
+            options=["Choose from data/ folder", "Upload a CSV file"],
+            horizontal=True,
+            key="csv_wiz_src_mode",
+        )
+
+        df_raw_csv: pd.DataFrame | None = None
+        chosen_csv_path: Path | None = None
+        csv_filename = ""
+        companions: Dict[str, Any] = {"truth": None, "interventions": None}
+
+        if src_mode == "Choose from data/ folder":
+            avail_files = list_data_csv_files(DATA_DIR)
+            if not avail_files:
+                st.warning(f"No primary CSV files found in `{DATA_DIR}`.")
+            else:
+                sel_path = st.selectbox(
+                    "Available CSV files in data/",
+                    options=avail_files,
+                    format_func=lambda p: str(p.relative_to(DATA_DIR)).replace("\\", "/"),
+                    key="csv_wiz_folder_sel",
+                )
+                chosen_csv_path = sel_path
+                csv_filename = sel_path.name
+                companions = find_companion_files(sel_path)
+                try:
+                    df_raw_csv = pd.read_csv(sel_path)
+                except Exception as exc:
+                    st.error(f"Could not read CSV: {exc}")
+        else:
+            up_file = st.file_uploader("Upload primary data CSV", type=["csv"], key="csv_wiz_upload")
+            if up_file is not None:
+                csv_filename = up_file.name
+                try:
+                    df_raw_csv = pd.read_csv(up_file)
+                except Exception as exc:
+                    st.error(f"Could not read uploaded CSV: {exc}")
+
+        if df_raw_csv is not None and len(df_raw_csv.columns) > 0:
+            cols_raw = list(df_raw_csv.columns)
+            default_t_idx = 0
+            for idx_c, cname in enumerate(cols_raw, start=1):
+                if str(cname).strip().lower() in ("time", "t", "timestamp", "datetime", "sample"):
+                    default_t_idx = idx_c
+                    break
+
+            c_meta1, c_meta2 = st.columns([1.3, 1.3])
+            ws_name_in = c_meta1.text_input(
+                "Workspace name",
+                value=Path(csv_filename).stem if csv_filename else "CSV dataset",
+                key=f"csv_wiz_name_{csv_filename}",
+            )
+            t_opts = ["None (i.i.d. data)"] + cols_raw
+            chosen_t_lbl = c_meta2.selectbox(
+                "Time column",
+                options=t_opts,
+                index=default_t_idx,
+                key=f"csv_wiz_tcol_{csv_filename}",
+                help="Select a time column for time-series methods, or 'None (i.i.d. data)' for independent samples.",
+            )
+            time_col_val = None if chosen_t_lbl == "None (i.i.d. data)" else chosen_t_lbl
+            is_static_csv = time_col_val is None
+
+            pre_info = inspect_csv_dataframe(df_raw_csv, time_col=time_col_val)
+            num_cols = pre_info["numeric_cols"]
+            sel_vars_csv = st.multiselect(
+                "Variables to include",
+                options=num_cols,
+                default=num_cols,
+                key=f"csv_wiz_vars_{csv_filename}_{chosen_t_lbl}",
+            )
+
+            qc_info = inspect_csv_dataframe(df_raw_csv, time_col=time_col_val, selected_vars=sel_vars_csv)
+
+            # Cleaning & optional resampling
+            cl1, cl2 = st.columns(2)
+            miss_strat = cl1.selectbox(
+                "Missing values",
+                options=["drop", "ffill"],
+                format_func=lambda x: "Drop rows with missing values" if x == "drop" else "Forward fill (then drop leading NaNs)",
+                key="csv_wiz_miss",
+            )
+            resample_in = cl2.text_input(
+                "Optional resampling interval",
+                value="",
+                placeholder="blank = none, e.g. 2 or 5 (every k-th row) or 1s (datetime)",
+                key="csv_wiz_resample",
+            )
+
+            # Data-quality check summary shown BEFORE accepting
+            st.markdown("**Data checks (before loading)**")
+            qm1, qm2, qm3, qm4 = st.columns(4)
+            qm1.metric("Raw rows", str(qc_info["n_rows"]))
+            qm2.metric("Selected numeric vars", str(len(sel_vars_csv)))
+            qm3.metric("Rows with NaN", str(qc_info["total_rows_with_na"]))
+            qm4.metric("Constant cols (dropped)", str(len(qc_info["constant_cols"])))
+            if qc_info["warnings"]:
+                for w_msg in qc_info["warnings"]:
+                    st.warning(w_msg)
+            else:
+                dt_info = qc_info["sampling_info"]
+                dt_txt = f" · median dt = {dt_info['median_dt']:g}" if "median_dt" in dt_info else ""
+                st.success(f"All data checks passed ({len(sel_vars_csv)} numeric variables{dt_txt}).")
+
+            # Optional Ground-Truth Graph & Known Interventions
+            opt1, opt2 = st.columns(2)
+            with opt1:
+                st.markdown("**Optional: True graph CSV**")
+                use_comp_truth = False
+                if companions["truth"] is not None:
+                    use_comp_truth = st.checkbox(
+                        f"Use matching companion `{companions['truth'].name}`",
+                        value=True,
+                        key=f"csv_wiz_use_comp_truth_{csv_filename}",
+                    )
+                up_truth = st.file_uploader(
+                    "Or upload adjacency matrix / edge-list CSV (cause,effect,lag)",
+                    type=["csv"],
+                    key="csv_wiz_truth_up",
+                )
+            with opt2:
+                st.markdown("**Optional: Known interventions CSV**")
+                use_comp_int = False
+                if companions["interventions"] is not None:
+                    use_comp_int = st.checkbox(
+                        f"Use matching companion `{companions['interventions'].name}`",
+                        value=True,
+                        key=f"csv_wiz_use_comp_int_{csv_filename}",
+                    )
+                up_int = st.file_uploader(
+                    "Or upload interventions CSV (time,variable,new_value)",
+                    type=["csv"],
+                    key="csv_wiz_int_up",
+                )
+
+            if st.button(
+                "✓ Create CSV workspace",
+                type="primary",
+                disabled=(len(sel_vars_csv) < 2),
+                key="csv_wiz_create_btn",
+            ):
+                try:
+                    clean_df, clean_time, prep_report = prepare_csv_dataset(
+                        df_raw_csv,
+                        time_col=time_col_val,
+                        selected_vars=sel_vars_csv,
+                        missing_strategy=miss_strat,
+                        resample_rule=resample_in,
+                    )
+                    truth_obj = None
+                    has_truth_flag = False
+                    truth_src_name = None
+                    if up_truth is not None:
+                        truth_obj = parse_truth_graph_csv(pd.read_csv(up_truth), clean_df.columns)
+                        has_truth_flag = True
+                        truth_src_name = up_truth.name
+                    elif use_comp_truth and companions["truth"] is not None:
+                        truth_obj = parse_truth_graph_csv(pd.read_csv(companions["truth"]), clean_df.columns)
+                        has_truth_flag = True
+                        truth_src_name = companions["truth"].name
+
+                    events_list: List[Dict[str, Any]] = []
+                    int_src_name = None
+                    if up_int is not None:
+                        events_list = parse_interventions_csv(pd.read_csv(up_int), clean_time, clean_df.columns, len(clean_df))
+                        int_src_name = up_int.name
+                    elif use_comp_int and companions["interventions"] is not None:
+                        events_list = parse_interventions_csv(pd.read_csv(companions["interventions"]), clean_time, clean_df.columns, len(clean_df))
+                        int_src_name = companions["interventions"].name
+
+                    csv_meta = {
+                        "filename": csv_filename,
+                        "time_col": time_col_val,
+                        "missing_strategy": miss_strat,
+                        "resample_rule": prep_report["resample_rule"],
+                        "dropped_constants": prep_report["dropped_constants"],
+                        "warnings": prep_report["warnings"],
+                        "truth_file": truth_src_name,
+                        "interventions_file": int_src_name,
+                        "n_events": len(events_list),
+                    }
+                    new_csv_ws = create_csv_workspace(
+                        name=ws_name_in or Path(csv_filename).stem,
+                        clean_df=clean_df,
+                        is_static=is_static_csv,
+                        truth=truth_obj,
+                        has_truth=has_truth_flag,
+                        events=events_list,
+                        csv_meta=csv_meta,
+                        existing_names=[w.name for w in workspaces.values()],
+                    )
+                    workspaces[new_csv_ws.ws_id] = new_csv_ws
+                    st.session_state["csv_wizard_open"] = False
+                    _request_active_workspace(new_csv_ws.ws_id)
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Failed to load CSV workspace: {exc}")
+
+
+# ===========================================================================
 # MAIN AREA HEADER & 3-GROUP PERSISTENT NAVIGATION
 # ===========================================================================
-step_info = STEP_METADATA[current_switches.step_id]
-st.title(f"{ws.name} — Step {current_switches.step_id}: {step_info['name']}")
+if is_csv_ws:
+    step_info = {
+        "name": f"CSV ({ws.csv_meta.get('filename', 'custom')})",
+        "adds": "User-loaded CSV dataset.",
+        "watch_for": "Inspect the Data, Graphs, Stability, and Verify tabs.",
+    }
+    st.title(f"{ws.name} — CSV Dataset ({ws.csv_meta.get('filename', 'custom')})")
+else:
+    step_info = STEP_METADATA[current_switches.step_id]
+    st.title(f"{ws.name} — Step {current_switches.step_id}: {step_info['name']}")
 st.markdown(
     f'<span class="ws-meta-pill">Workspace: {ws.name} · {ws.status_label()}</span> '
     f'<span style="color:#5B6B82;font-size:0.9rem;">{ws.settings_summary()}</span>',
@@ -922,49 +1200,66 @@ if active_tab != "Compare":
 # GROUP 1 — UNDERSTAND
 # ===========================================================================
 if active_tab == "System":
-    col_diag, col_info = st.columns([1.7, 1.0])
-    with col_diag:
-        st.plotly_chart(plot_true_graph_diagram(current_truth, current_switches), width="stretch")
-    with col_info:
-        st.subheader("What this step adds")
-        st.write(step_info["adds"])
-        st.subheader("What to watch for")
-        st.write(step_info["watch_for"])
-
-        if current_switches.F4_cancelling_ff and current_switches.controller_closed:
-            st.warning(
-                "**F4 (Cancelling feedforward):** F4 cancels the total effect of `v` on `T`; "
-                "multivariate time-series methods can still see the direct lag-1 arrow."
-            )
-        if current_switches.F6_near_det_sensor:
-            st.warning(
-                "**F6 (Near-deterministic sensor):** The arrow `T → y` is **real**, "
-                "but `sigma_y = 0.001` makes `y ≈ T`, so conditioning on `y` hides `T`'s links in the data."
-            )
-
-        st.caption(
-            f"Observed ({len(current_truth.observed_vars)}): `{', '.join(current_truth.observed_vars)}` · "
-            f"Hidden ({len(current_truth.hidden_vars)}): `{', '.join(current_truth.hidden_vars) or 'none'}` · "
-            f"Direct arrows: **{len(current_truth.direct_edges)}**"
+    if is_csv_ws:
+        st.info(
+            "**Toy-only feature:** the physical web-tension line diagram and differential/difference equations apply only "
+            "to simulated toy workspaces. Below is a summary of your loaded CSV dataset"
+            + (" and its supplied ground-truth graph." if ws.has_truth else ".")
         )
+        if ws.has_truth:
+            st.plotly_chart(plot_true_graph_diagram(current_truth, current_switches), width="stretch")
+        if ws.sim_result is not None:
+            st.markdown("### Dataset summary")
+            desc_df = ws.sim_result.data_obs.describe().T[["count", "mean", "std", "min", "max"]].round(4)
+            st.dataframe(desc_df, width="stretch")
+            evs_csv = ws.sim_result.meta.get("csv_events") or []
+            if evs_csv:
+                st.markdown(f"### Loaded known interventions ({len(evs_csv)} events)")
+                st.dataframe(pd.DataFrame(evs_csv), width="stretch", hide_index=True)
+    else:
+        col_diag, col_info = st.columns([1.7, 1.0])
+        with col_diag:
+            st.plotly_chart(plot_true_graph_diagram(current_truth, current_switches), width="stretch")
+        with col_info:
+            st.subheader("What this step adds")
+            st.write(step_info["adds"])
+            st.subheader("What to watch for")
+            st.write(step_info["watch_for"])
 
-    eq_hdr, eq_ctl = st.columns([2.2, 1.0])
-    with eq_hdr:
-        st.subheader("Equations of the current step (hidden variables greyed)")
-    with eq_ctl:
-        eq_align = st.radio(
-            "Equation alignment",
-            options=["Left", "Middle", "Right"],
-            horizontal=True,
-            key="eq_align",
-            label_visibility="collapsed",
+            if current_switches.F4_cancelling_ff and current_switches.controller_closed:
+                st.warning(
+                    "**F4 (Cancelling feedforward):** F4 cancels the total effect of `v` on `T`; "
+                    "multivariate time-series methods can still see the direct lag-1 arrow."
+                )
+            if current_switches.F6_near_det_sensor:
+                st.warning(
+                    "**F6 (Near-deterministic sensor):** The arrow `T → y` is **real**, "
+                    "but `sigma_y = 0.001` makes `y ≈ T`, so conditioning on `y` hides `T`'s links in the data."
+                )
+
+            st.caption(
+                f"Observed ({len(current_truth.observed_vars)}): `{', '.join(current_truth.observed_vars)}` · "
+                f"Hidden ({len(current_truth.hidden_vars)}): `{', '.join(current_truth.hidden_vars) or 'none'}` · "
+                f"Direct arrows: **{len(current_truth.direct_edges)}**"
+            )
+
+        eq_hdr, eq_ctl = st.columns([2.2, 1.0])
+        with eq_hdr:
+            st.subheader("Equations of the current step (hidden variables greyed)")
+        with eq_ctl:
+            eq_align = st.radio(
+                "Equation alignment",
+                options=["Left", "Middle", "Right"],
+                horizontal=True,
+                key="eq_align",
+                label_visibility="collapsed",
+            )
+        css_align = {"Left": "left", "Middle": "center", "Right": "right"}[eq_align]
+        st.markdown(
+            f"<style>.stLatex .katex-display {{ text-align: {css_align} !important; }}</style>",
+            unsafe_allow_html=True,
         )
-    css_align = {"Left": "left", "Middle": "center", "Right": "right"}[eq_align]
-    st.markdown(
-        f"<style>.stLatex .katex-display {{ text-align: {css_align} !important; }}</style>",
-        unsafe_allow_html=True,
-    )
-    st.latex(_render_equations_latex(current_switches, current_truth, align=eq_align))
+        st.latex(_render_equations_latex(current_switches, current_truth, align=eq_align))
 
 
 elif active_tab == "Data":
@@ -972,17 +1267,22 @@ elif active_tab == "Data":
         st.info("No data for the current settings yet. Press **Simulate** in the sidebar.")
     else:
         sim_res = ws.sim_result
+        max_slider = max(100, min(2500, len(sim_res.data_full)))
         n_show = st.slider(
             "Samples to display",
-            min_value=100,
-            max_value=min(2000, len(sim_res.data_full)),
-            value=min(600, len(sim_res.data_full)),
-            step=100,
+            min_value=min(50, len(sim_res.data_full)),
+            max_value=max_slider,
+            value=min(600, max_slider),
+            step=50,
             key=_ws_key(active_id, "data_n_show"),
         )
-        st.plotly_chart(plot_timeseries(sim_res, max_points=n_show), width="stretch")
+        csv_vlines = None
+        if is_csv_ws:
+            evs_csv = sim_res.meta.get("csv_events") or []
+            csv_vlines = [int(e["index"]) for e in evs_csv if int(e["index"]) < n_show]
+        st.plotly_chart(plot_timeseries(sim_res, max_points=n_show, vlines=csv_vlines), width="stretch")
 
-        if current_switches.controller_closed and not current_switches.static:
+        if (not is_csv_ws) and current_switches.controller_closed and not current_switches.static:
             st.subheader("Controller hiding effect (open loop vs closed loop)")
             sw_open_ref = SimSwitches(**{**current_switches.to_dict(), "controller_closed": False})
             sim_open_ref = simulate(sw_open_ref)
@@ -1019,15 +1319,21 @@ elif active_tab == "How it works":
         sim_res = ws.sim_result
         obs_vars = sim_res.truth.observed_vars
 
-        teaching_options = [
-            "PC",
-            "Granger",
-            "Event study (placebo)",
-            "Event study (actuators only, placebo)",
-            "PCMCI+",
-            "DirectLiNGAM",
-            "Kalman filter",
-        ]
+        teaching_options = (
+            ["PC", "Granger", "PCMCI+", "DirectLiNGAM"]
+            if is_csv_ws
+            else [
+                "PC",
+                "Granger",
+                "Event study (placebo)",
+                "Event study (actuators only, placebo)",
+                "PCMCI+",
+                "DirectLiNGAM",
+                "Kalman filter",
+            ]
+        )
+        if is_csv_ws:
+            st.caption("Note: Simulator-only walkthroughs (Event study twin/placebo & Kalman filter) are hidden for CSV workspaces.")
         col_sel, col_opt, col_go = st.columns([1.4, 1.4, 1.0])
         with col_sel:
             chosen_algo = st.selectbox(
@@ -1185,22 +1491,37 @@ elif active_tab == "How it works":
 
 
 elif active_tab == "Why?":
-    st.subheader(f"Why each method works or fails on Step {current_switches.step_id}")
-    st.caption("Each card summarizes the method in 4 lines, followed by a live diagnosis for this workspace's switches.")
+    hdr_why = f"Why each method works or fails — {ws.name}" if is_csv_ws else f"Why each method works or fails on Step {current_switches.step_id}"
+    st.subheader(hdr_why)
+    st.caption("Each card summarizes the method in 4 lines, followed by a live diagnosis for this workspace.")
     done_map = ws.method_results if data_is_fresh else {}
 
     card_methods = [m for m in ALL_DISCOVERY_METHODS if m in METHOD_CARDS]
     cols_why = st.columns(2)
     for idx, m_name in enumerate(card_methods):
         card = METHOD_CARDS[m_name]
-        diag = diagnose_broken_assumption(m_name, current_switches)
+        if is_csv_ws:
+            diag = (
+                "Real CSV dataset — check the Verify and Stability tabs to inspect empirical assumptions."
+                if not (METHOD_DATA_TYPE.get(m_name) == "i.i.d." and not current_switches.static)
+                else "Data-type warning: this i.i.d. method ignores time order on time-series CSV data."
+            )
+            diag_lbl = "CSV workspace note:"
+        else:
+            diag = diagnose_broken_assumption(m_name, current_switches)
+            diag_lbl = f"Step {current_switches.step_id} diagnosis:"
+
         live_score_str = ""
         if m_name in done_map and done_map[m_name].status == "done" and data_is_fresh and ws.sim_result is not None:
-            sc = score_graph(done_map[m_name].adj, ws.sim_result.truth, done_map[m_name].undecided)
-            live_score_str = (
-                f" — <b>This run:</b> F1 strict = {sc.f1_strict:.2f}, F1 lenient = {sc.f1_lenient:.2f} "
-                f"(F={sc.found}, W={sc.wrong}, C={sc.chain}, M={sc.missed})"
-            )
+            if ws.has_truth:
+                sc = score_graph(done_map[m_name].adj, ws.sim_result.truth, done_map[m_name].undecided)
+                live_score_str = (
+                    f" — <b>This run:</b> F1 strict = {sc.f1_strict:.2f}, F1 lenient = {sc.f1_lenient:.2f} "
+                    f"(F={sc.found}, W={sc.wrong}, C={sc.chain}, M={sc.missed})"
+                )
+            else:
+                n_dr = int(np.sum((done_map[m_name].adj > 0) & (done_map[m_name].undecided == 0)))
+                live_score_str = f" — <b>This run:</b> {n_dr} drawn arrows (no ground truth)"
 
         with cols_why[idx % 2]:
             st.markdown(
@@ -1212,7 +1533,7 @@ elif active_tab == "Why?":
                     <p><b>Outputs:</b> {card['outputs']}</p>
                     <p><b>Main weakness:</b> {card['weakness']}</p>
                     <p style="margin-top:0.5rem;padding-top:0.4rem;border-top:1px solid #EEF2F7;color:{COLORS['found']};">
-                        <b>Step {current_switches.step_id} diagnosis:</b> {diag}{live_score_str}
+                        <b>{diag_lbl}</b> {diag}{live_score_str}
                     </p>
                 </div>
                 """,
@@ -1229,7 +1550,7 @@ elif active_tab == "Bridge":
         "Comparing its magnitudes side-by-side with the binary true adjacency matrix shows how regression weights encode causal structure (and where lag-0 or feedback links leak)."
     )
     if not data_is_fresh or current_switches.static or ws.sim_result is None:
-        st.info("Simulate any time-series step (Steps 2–8) to compare the VAR(1) matrix with the true adjacency matrix.")
+        st.info("Load or simulate a time-series workspace to compute the VAR(1) coefficient matrix.")
     else:
         sim_res = ws.sim_result
         var_res = ws.method_results.get("Granger") or ws.bridge_var_result
@@ -1251,17 +1572,20 @@ elif active_tab == "Bridge":
                     width="stretch",
                 )
             with c_a2:
-                obs_true = sim_res.truth.submatrix_observed(sim_res.truth.direct_adj).astype(float)
-                st.plotly_chart(
-                    plot_weighted_matrix(
-                        obs_true,
-                        sim_res.truth.observed_vars,
-                        sim_res.truth.observed_vars,
-                        title="True Direct Adjacency Matrix",
-                        subtitle="Rows = cause, columns = effect (1 = direct arrow)",
-                    ),
-                    width="stretch",
-                )
+                if ws.has_truth:
+                    obs_true = sim_res.truth.submatrix_observed(sim_res.truth.direct_adj).astype(float)
+                    st.plotly_chart(
+                        plot_weighted_matrix(
+                            obs_true,
+                            sim_res.truth.observed_vars,
+                            sim_res.truth.observed_vars,
+                            title="True Direct Adjacency Matrix",
+                            subtitle="Rows = cause, columns = effect (1 = direct arrow)",
+                        ),
+                        width="stretch",
+                    )
+                else:
+                    st.info("No ground-truth graph supplied for this CSV workspace — showing VAR(1) weights only.")
 
     st.divider()
     st.markdown("### Panel B — Graph Surgery Demo: `do(X)` Cuts All Incoming Arrows")
@@ -1269,47 +1593,52 @@ elif active_tab == "Bridge":
         "Setting a variable by intervention `do(X = x)` replaces its physical equation, which zeros column `X` of the adjacency matrix. "
         "**An intervention cuts all arrows into X**, severing any upstream confounding or feedback into `X` while preserving its downstream effects."
     )
-    do_var = st.selectbox(
-        "Pick a variable X for do(X)",
-        options=current_truth.variables,
-        index=current_truth.variables.index("u") if "u" in current_truth.variables else 0,
-        key=_ws_key(active_id, "bridge_do_var"),
-    )
-    do_idx = current_truth.idx(do_var)
-    adj_before = current_truth.direct_adj.astype(float)
-    adj_after = do_cut_matrix(current_truth.direct_adj, do_idx).astype(float)
-    cb1, cb2 = st.columns(2)
-    with cb1:
-        st.plotly_chart(
-            plot_weighted_matrix(adj_before, current_truth.variables, current_truth.variables, f"Before do({do_var})"),
-            width="stretch",
+    if is_csv_ws and not ws.has_truth:
+        st.info("Toy-only / known-graph feature: graph surgery requires a known adjacency matrix and simulator equations.")
+    else:
+        do_var = st.selectbox(
+            "Pick a variable X for do(X)",
+            options=current_truth.variables,
+            index=current_truth.variables.index("u") if "u" in current_truth.variables else 0,
+            key=_ws_key(active_id, "bridge_do_var"),
         )
-    with cb2:
-        st.plotly_chart(
-            plot_weighted_matrix(adj_after, current_truth.variables, current_truth.variables, f"After do({do_var}) — column '{do_var}' zeroed"),
-            width="stretch",
-        )
+        do_idx = current_truth.idx(do_var)
+        adj_before = current_truth.direct_adj.astype(float)
+        adj_after = do_cut_matrix(current_truth.direct_adj, do_idx).astype(float)
+        cb1, cb2 = st.columns(2)
+        with cb1:
+            st.plotly_chart(
+                plot_weighted_matrix(adj_before, current_truth.variables, current_truth.variables, f"Before do({do_var})"),
+                width="stretch",
+            )
+        with cb2:
+            st.plotly_chart(
+                plot_weighted_matrix(adj_after, current_truth.variables, current_truth.variables, f"After do({do_var}) — column '{do_var}' zeroed"),
+                width="stretch",
+            )
 
-    if st.button(f"Simulate do({do_var} = +1.0) at t = 150 vs baseline", key=_ws_key(active_id, "bridge_do_btn")):
-        sw_demo = SimSwitches(**{**current_switches.to_dict(), "N": 300, "static": False})
-        r_base = simulate(sw_demo)
-        r_do = simulate(sw_demo, do_interventions={do_var: (150, 1.0)})
-        fig_do = go.Figure()
-        t_ax = np.arange(300)
-        for v_plot in ["v", "w", "T", "u"]:
-            if v_plot in r_base.data_full.columns:
-                diff = r_do.data_full[v_plot].to_numpy() - r_base.data_full[v_plot].to_numpy()
-                fig_do.add_trace(go.Scatter(x=t_ax, y=diff, mode="lines", name=f"Δ {v_plot}"))
-        fig_do.add_vline(x=150, line_dash="dash", line_color=COLORS["wrong"])
-        fig_do.update_layout(
-            title=f"Effect of do({do_var} = +1.0) at t = 150 (Intervened minus Twin Baseline)",
-            xaxis_title="Sample index t",
-            yaxis_title="Change relative to twin",
-            plot_bgcolor="#FFFFFF",
-            paper_bgcolor="#FFFFFF",
-            height=300,
-        )
-        st.plotly_chart(fig_do, width="stretch")
+        if is_csv_ws:
+            st.caption("Toy-only: simulating a counterfactual `do(X)` time series requires the physical simulator equations.")
+        elif st.button(f"Simulate do({do_var} = +1.0) at t = 150 vs baseline", key=_ws_key(active_id, "bridge_do_btn")):
+            sw_demo = SimSwitches(**{**current_switches.to_dict(), "N": 300, "static": False})
+            r_base = simulate(sw_demo)
+            r_do = simulate(sw_demo, do_interventions={do_var: (150, 1.0)})
+            fig_do = go.Figure()
+            t_ax = np.arange(300)
+            for v_plot in ["v", "w", "T", "u"]:
+                if v_plot in r_base.data_full.columns:
+                    diff = r_do.data_full[v_plot].to_numpy() - r_base.data_full[v_plot].to_numpy()
+                    fig_do.add_trace(go.Scatter(x=t_ax, y=diff, mode="lines", name=f"Δ {v_plot}"))
+            fig_do.add_vline(x=150, line_dash="dash", line_color=COLORS["wrong"])
+            fig_do.update_layout(
+                title=f"Effect of do({do_var} = +1.0) at t = 150 (Intervened minus Twin Baseline)",
+                xaxis_title="Sample index t",
+                yaxis_title="Change relative to twin",
+                plot_bgcolor="#FFFFFF",
+                paper_bgcolor="#FFFFFF",
+                height=300,
+            )
+            st.plotly_chart(fig_do, width="stretch")
 
     st.divider()
     st.markdown("### Panel C — Unrolled Dynamic Bayesian Network (Two Time Slices)")
@@ -1317,7 +1646,10 @@ elif active_tab == "Bridge":
         "Unrolling a time-series system across slices `t − 1 → t` turns any cyclic feedback summary graph (`T → y → u → w → T`) into an acyclic Dynamic Bayesian Network. "
         "Lag-0 mechanisms (`T → y`, `y → u`) act vertically within slice `t`, while lag-1/lag-d dynamics cross cleanly from `t − 1` to `t`."
     )
-    st.plotly_chart(plot_dbn_unrolled(current_truth, current_switches), width="stretch")
+    if is_csv_ws and not ws.has_truth:
+        st.info("Requires a known ground-truth lagged graph (supply a truth edge-list CSV to view the unrolled DBN).")
+    else:
+        st.plotly_chart(plot_dbn_unrolled(current_truth, current_switches), width="stretch")
 
     st.divider()
     st.markdown("### Panel D — Hidden State (Kalman Filter) & Discrete Mode (Step 6b HMM)")
@@ -1325,7 +1657,9 @@ elif active_tab == "Bridge":
         "When web tension `T` is unmeasured, the state-transition matrix `A` (hidden → next hidden) and measurement matrix `C` (hidden → sensor) are the weighted adjacency matrices of a linear-Gaussian state-space DBN. "
         "In contrast, a Hidden Markov Model's 2×2 transition matrix links discrete latent *states* (healthy vs worn), not physical *variables*, so it is not a causal graph by itself."
     )
-    if not data_is_fresh or current_switches.static or ws.sim_result is None:
+    if is_csv_ws:
+        st.info("Toy-only feature: the state-space Kalman tension filter and Step 6b roller-wear HMM use the known web-tension plant equations.")
+    elif not data_is_fresh or current_switches.static or ws.sim_result is None:
         st.info("Simulate any time-series step (especially Step 6) to run the Kalman state-space recovery and optional Step 6b HMM.")
     else:
         sim_res = ws.sim_result
@@ -1388,7 +1722,7 @@ elif active_tab == "Bridge":
 # GROUP 2 — RESULTS
 # ===========================================================================
 elif active_tab == "Graphs":
-    _render_color_legend()
+    _render_color_legend(has_truth=ws.has_truth)
     view_mode = st.radio(
         "Display mode",
         options=["Adjacency matrices", "Network view"],
@@ -1409,24 +1743,33 @@ elif active_tab == "Graphs":
         sim_res = ws.sim_result
         done_map = ws.method_results
 
-        panels: List[Dict[str, Any]] = [
-            {
-                "title": "Truth",
-                "status_mat": build_full_status_matrix(sim_res.truth, is_truth_matrix=True),
-                "caption": f"{len(sim_res.truth.direct_edges)} direct arrows",
-                "lag_info": None,
-            }
-        ]
+        panels: List[Dict[str, Any]] = []
+        if ws.has_truth:
+            panels.append(
+                {
+                    "title": "Truth",
+                    "status_mat": build_full_status_matrix(sim_res.truth, is_truth_matrix=True),
+                    "caption": f"{len(sim_res.truth.direct_edges)} direct arrows",
+                    "lag_info": None,
+                }
+            )
         for m_name in ALL_DISCOVERY_METHODS:
             if m_name not in done_map:
                 continue
             res = done_map[m_name]
             if res.status != "done":
                 continue
-            sc = score_graph(res.adj, sim_res.truth, res.undecided)
-            cap = f"found {sc.found} · wrong {sc.wrong} · chain {sc.chain} · missed {sc.missed}"
-            if sc.undecided > 0:
-                cap += f" · undec {sc.undecided}"
+            if ws.has_truth:
+                sc = score_graph(res.adj, sim_res.truth, res.undecided)
+                cap = f"found {sc.found} · wrong {sc.wrong} · chain {sc.chain} · missed {sc.missed}"
+                if sc.undecided > 0:
+                    cap += f" · undec {sc.undecided}"
+                st_mat = build_full_status_matrix(sim_res.truth, res.adj, res.undecided)
+            else:
+                n_dr = int(np.sum((res.adj > 0) & (res.undecided == 0)))
+                n_un = int(np.sum(res.undecided > 0))
+                cap = f"{n_dr} drawn" + (f" · {n_un} undecided" if n_un > 0 else "") + " (no ground truth)"
+                st_mat = build_drawn_only_status_matrix(sim_res.truth.variables, res.adj, res.undecided)
             if METHOD_DATA_TYPE.get(m_name) == "i.i.d." and not current_switches.static and not (
                 m_name == "FCI" and current_switches.step_id in ("3b", "3b-strong")
             ):
@@ -1434,13 +1777,14 @@ elif active_tab == "Graphs":
             panels.append(
                 {
                     "title": f"{method_label(m_name)} ({res.runtime_sec:.2f}s)",
-                    "status_mat": build_full_status_matrix(sim_res.truth, res.adj, res.undecided),
+                    "status_mat": st_mat,
                     "caption": cap,
                     "lag_info": res.lag_info,
                 }
             )
 
-        if len(panels) == 1:
+        min_for_methods = 1 if ws.has_truth else 0
+        if len(panels) <= min_for_methods:
             st.info("No methods have been run in this workspace yet. Tick methods in the sidebar and click **Run selected methods**.")
 
         ncols = 3
@@ -1467,12 +1811,16 @@ elif active_tab == "Graphs":
                         )
                     st.plotly_chart(fig, width="stretch")
 
-        if len(panels) > 1:
+        if len(panels) > min_for_methods:
             stamp_line = format_stamp_one_line(ws.stamp)
             png_bytes = export_adjacency_grid_png_bytes(
                 sim_res.truth,
                 [(p["title"], p["status_mat"], p["caption"]) for p in panels],
-                suptitle=f"{ws.name} (Step {current_switches.step_id}, Seed {current_switches.seed})",
+                suptitle=(
+                    f"{ws.name} (CSV)"
+                    if is_csv_ws
+                    else f"{ws.name} (Step {current_switches.step_id}, Seed {current_switches.seed})"
+                ),
                 stamp_line=stamp_line,
             )
             st.download_button(
@@ -1491,8 +1839,36 @@ elif active_tab == "Graphs":
 
 
 elif active_tab == "Scores":
-    st.subheader(f"Current single-run scores — {ws.name} (seed {current_switches.seed})")
-    if not data_is_fresh or ws.sim_result is None:
+    st.subheader(
+        f"Scores — {ws.name}" + ("" if is_csv_ws else f" (seed {current_switches.seed})")
+    )
+    if is_csv_ws and not ws.has_truth:
+        st.info(
+            "**Scores hidden:** no ground-truth causal graph was supplied for this CSV workspace. "
+            "Use the **Graphs**, **Stability**, and **Verify** tabs to inspect drawn arrows, bootstrap stability, and data-only RR3 checks."
+        )
+        if ws.sim_result is not None and ws.method_results:
+            sum_rows = []
+            for m_name in ALL_DISCOVERY_METHODS:
+                if m_name not in ws.method_results:
+                    continue
+                res = ws.method_results[m_name]
+                n_dr = int(np.sum((res.adj > 0) & (res.undecided == 0))) if res.status == "done" else None
+                n_un = int(np.sum(res.undecided > 0)) if res.status == "done" else None
+                sum_rows.append(
+                    {
+                        "Method": method_label(m_name),
+                        "Data type": METHOD_DATA_TYPE.get(m_name, "any"),
+                        "Status": res.status,
+                        "Drawn arrows": n_dr,
+                        "Undecided": n_un,
+                        "Runtime (s)": round(res.runtime_sec, 3),
+                        "Notes": res.notes,
+                    }
+                )
+            if sum_rows:
+                st.dataframe(pd.DataFrame(sum_rows), width="stretch", hide_index=True)
+    elif not data_is_fresh or ws.sim_result is None:
         st.info("Press **Simulate** and **Run selected methods** to compute single-run scores.")
     else:
         sim_res = ws.sim_result
@@ -1648,6 +2024,11 @@ elif active_tab == "Scores":
 
 elif active_tab == "Root cause":
     st.subheader("Step 7 — Root-Cause Analysis (Fingerprints vs Kalman-T vs Structural-Residual Graph RCA)")
+    if is_csv_ws:
+        st.info(
+            "**Toy-only feature:** Step 7 injects synthetic physical faults (roller wear, slip, sensor bias, hidden burst) "
+            "into the simulated closed-loop web-tension plant. Switch to a toy workspace to run it live, or inspect saved 20-seed reference results below."
+        )
     st.markdown(
         """
         | Injected Fault | Exact Physical Root | Earliest Observable Child(ren) | Observable when `h` is hidden? |
@@ -1660,7 +2041,12 @@ elif active_tab == "Root cause":
     )
 
     rc_b1, rc_b2 = st.columns(2)
-    if rc_b1.button("▶ Run Step 7 root-cause study (this workspace seed)", width="stretch", key=_ws_key(active_id, "rc_run_btn")):
+    if rc_b1.button(
+        "▶ Run Step 7 root-cause study (this workspace seed)",
+        disabled=is_csv_ws,
+        width="stretch",
+        key=_ws_key(active_id, "rc_run_btn"),
+    ):
         with st.spinner("Simulating 4 faults × 3 sizes × 30 runs + 50 no-fault runs and scoring..."):
             sw4_s = get_preset_switches("4", seed=current_switches.seed)
             sim4_s = simulate(sw4_s)
@@ -1867,15 +2253,22 @@ elif active_tab == "Compare":
                     t_cols = st.columns(n_c)
                     for idx, w in enumerate(chunk):
                         tg = w.current_truth()
-                        t_st = build_full_status_matrix(tg, is_truth_matrix=True)
-                        t_title = f"{w.name} — Truth"
-                        t_cap = f"Step {w.switches.step_id} · {len(tg.direct_edges)} direct edges"
                         with t_cols[idx]:
-                            fig_t = (
-                                plot_adjacency_matrix(tg, t_st, w.switches, t_title, t_cap, height=340)
-                                if cmp_view == "Adjacency matrices"
-                                else plot_network_view(tg, t_st, w.switches, t_title, t_cap, height=340)
-                            )
+                            if getattr(w, "has_truth", True):
+                                t_st = build_full_status_matrix(tg, is_truth_matrix=True)
+                                t_title = f"{w.name} — Truth"
+                                t_cap = (
+                                    f"CSV truth · {len(tg.direct_edges)} edges"
+                                    if w.kind == "csv"
+                                    else f"Step {w.switches.step_id} · {len(tg.direct_edges)} direct edges"
+                                )
+                                fig_t = (
+                                    plot_adjacency_matrix(tg, t_st, w.switches, t_title, t_cap, height=340)
+                                    if cmp_view == "Adjacency matrices"
+                                    else plot_network_view(tg, t_st, w.switches, t_title, t_cap, height=340)
+                                )
+                            else:
+                                fig_t = plot_not_run_placeholder(f"{w.name} — Truth", "No ground truth (real CSV)", height=340)
                             st.plotly_chart(fig_t, width="stretch", key=f"cmp_t_{w.ws_id}_{chosen_method}_{cmp_view}")
 
                     # Method row
@@ -1884,10 +2277,15 @@ elif active_tab == "Compare":
                         m_res = w.method_results.get(chosen_method) if w.data_is_fresh() else None
                         with m_cols[idx]:
                             if m_res is not None and m_res.status == "done" and w.sim_result is not None:
-                                sc = score_graph(m_res.adj, w.sim_result.truth, m_res.undecided)
-                                m_st = build_full_status_matrix(w.sim_result.truth, m_res.adj, m_res.undecided)
                                 m_title = f"{w.name} — {method_label(chosen_method)}"
-                                m_cap = f"F1={sc.f1_strict:.2f} · found {sc.found} · wrong {sc.wrong} · chain {sc.chain} · missed {sc.missed}"
+                                if getattr(w, "has_truth", True):
+                                    sc = score_graph(m_res.adj, w.sim_result.truth, m_res.undecided)
+                                    m_st = build_full_status_matrix(w.sim_result.truth, m_res.adj, m_res.undecided)
+                                    m_cap = f"F1={sc.f1_strict:.2f} · found {sc.found} · wrong {sc.wrong} · chain {sc.chain} · missed {sc.missed}"
+                                else:
+                                    m_st = build_drawn_only_status_matrix(w.sim_result.truth.variables, m_res.adj, m_res.undecided)
+                                    n_dr = int(np.sum((m_res.adj > 0) & (m_res.undecided == 0)))
+                                    m_cap = f"{n_dr} drawn arrows (no ground truth)"
                                 fig_m = (
                                     plot_adjacency_matrix(
                                         w.sim_result.truth, m_st, w.switches, m_title, m_cap,
@@ -1956,11 +2354,20 @@ elif active_tab == "Compare":
                 if not sim_ws:
                     st.info("No simulated data in the selected workspaces yet.")
                 else:
-                    all_avail = [
+                    seen_cols = [
                         v
                         for v in ALL_VARS
                         if any(v in w.sim_result.data_full.columns for w in sim_ws)
                     ]
+                    extra_cols = sorted(
+                        {
+                            c
+                            for w in sim_ws
+                            for c in w.sim_result.data_full.columns
+                            if c not in seen_cols
+                        }
+                    )
+                    all_avail = seen_cols + extra_cols
                     dc1, dc2 = st.columns([1.0, 2.0])
                     cmp_var = dc1.selectbox(
                         "Variable to plot",
@@ -2015,6 +2422,8 @@ elif active_tab == "Sweep":
     )
 
     non_base_methods = [m for m in ALL_DISCOVERY_METHODS if not m.startswith("Baseline:")]
+    if is_csv_ws:
+        non_base_methods = [m for m in non_base_methods if not _method_disabled_reason(m)]
     if current_switches.static:
         avail_sweep_methods = [m for m in non_base_methods if METHOD_DATA_TYPE.get(m) == "i.i.d."]
         default_sweep_methods = [m for m in ("PC", "DirectLiNGAM") if m in avail_sweep_methods]
@@ -2024,9 +2433,14 @@ elif active_tab == "Sweep":
 
     # Sweep configuration panel
     with st.container(border=True):
-        param_keys = list(SWEEP_PARAMS.keys())
+        if is_csv_ws:
+            param_keys = ["alpha", "max_lag"]
+            st.caption("CSV workspace: only method parameters (`alpha`, `max_lag`) can be swept on fixed real data.")
+        else:
+            param_keys = list(SWEEP_PARAMS.keys())
         p_key = _ws_key(active_id, "sweep_param")
-        st.session_state.setdefault(p_key, "max_lag" if not current_switches.static else "N")
+        if st.session_state.get(p_key) not in param_keys:
+            st.session_state[p_key] = "max_lag" if (not current_switches.static and "max_lag" in param_keys) else param_keys[0]
         chosen_param = st.selectbox(
             "Setting to vary",
             options=param_keys,
@@ -2088,8 +2502,12 @@ elif active_tab == "Sweep":
         sw_pts = sc3.number_input("Points", min_value=2, max_value=15, step=1, key=pts_k)
         sw_spacing = sc4.selectbox("Spacing", options=["linear", "log"], key=sp_k)
         seeds_k = _ws_key(active_id, "sweep_n_seeds")
-        st.session_state.setdefault(seeds_k, DEFAULT_PARAMS["sweep_default_seeds"])
-        sw_n_seeds = sc5.number_input("Seeds", min_value=2, max_value=50, step=1, key=seeds_k)
+        st.session_state.setdefault(seeds_k, 1 if is_csv_ws else DEFAULT_PARAMS["sweep_default_seeds"])
+        if is_csv_ws:
+            sw_n_seeds = 1
+            sc5.caption("Fixed CSV\n(1 run / pt)")
+        else:
+            sw_n_seeds = sc5.number_input("Seeds", min_value=2, max_value=50, step=1, key=seeds_k)
 
         grid_vals = generate_sweep_values(chosen_param, sw_start, sw_stop, int(sw_pts), spacing=str(sw_spacing))
         st.caption(f"Grid ({len(grid_vals)} points): `{', '.join(str(v) for v in grid_vals)}`")
@@ -2108,6 +2526,7 @@ elif active_tab == "Sweep":
 
         # Estimate runtime before starting + >2 min confirmation gate
         obs_rt = {m: r.runtime_sec for m, r in ws.method_results.items() if r.status == "done"}
+        n_vars_ov = len(ws.sim_result.data_obs.columns) if (is_csv_ws and ws.sim_result is not None) else None
         est = estimate_runtime_sec(
             current_switches,
             sweep_methods,
@@ -2116,6 +2535,7 @@ elif active_tab == "Sweep":
             observed_runtimes=obs_rt,
             param_key=chosen_param,
             values=grid_vals,
+            n_vars_override=n_vars_ov,
         )
         st.caption(
             f"Estimated runtime: **{est['label']}** "
@@ -2154,9 +2574,10 @@ elif active_tab == "Sweep":
                     "values": list(grid_vals),
                     "seeds": seed_list,
                     "workspace_name": ws.name,
-                    "resampling": "seeds",
+                    "resampling": "fixed" if is_csv_ws else "seeds",
+                    "base_sim_result": ws.sim_result if is_csv_ws else None,
                     "base_method_overrides": ws.method_overrides,
-                    "include_baselines": True,
+                    "include_baselines": bool(ws.has_truth),
                 }
             )
             ws.sweep_results["_job"] = job
@@ -2205,6 +2626,25 @@ elif active_tab == "Sweep":
         agg_df = aggregate_sweep_results(sweep_res)
         if agg_df.empty:
             st.warning("No completed runs to display.")
+        elif not ws.has_truth:
+            st.info("No ground-truth graph supplied — showing drawn arrow counts and runtimes across the swept setting.")
+            sw_tbl = sweep_res.table.copy()
+            sw_tbl["Drawn arrows"] = [
+                int(np.sum((a > 0) & (u == 0))) if (a is not None and u is not None) else None
+                for a, u in zip(sw_tbl["drawn_adj"], sw_tbl["undecided_mask"])
+            ]
+            st.dataframe(
+                sw_tbl[["param_value", "method_label", "status", "Drawn arrows", "undecided", "runtime_sec"]],
+                width="stretch",
+                hide_index=True,
+            )
+            stamp_line = format_stamp_one_line(sweep_res.stamp)
+            st.download_button(
+                "⬇ Download sweep table (CSV, stamped)",
+                data=dataframe_to_stamped_csv(sweep_res.export_df(), stamp_line),
+                file_name=f"sweep_{sweep_res.param_key}_csv.csv",
+                mime="text/csv",
+            )
         else:
             # Plain-language computed break points
             bps = compute_break_points(agg_df, sweep_res.param_key or "")
@@ -2297,6 +2737,12 @@ elif active_tab == "Stability":
     )
 
     non_base_methods = [m for m in ALL_DISCOVERY_METHODS if not m.startswith("Baseline:")]
+    if is_csv_ws:
+        # Exclude simulator-only Event study twin & non-bootstrap CSV Event study if no events
+        non_base_methods = [
+            m for m in non_base_methods
+            if not _method_disabled_reason(m) and not m.startswith("Event study")
+        ]
     if current_switches.static:
         avail_stab_methods = [m for m in non_base_methods if METHOD_DATA_TYPE.get(m) == "i.i.d."]
         default_stab_methods = [m for m in ("PC", "DirectLiNGAM") if m in avail_stab_methods]
@@ -2307,18 +2753,27 @@ elif active_tab == "Stability":
     with st.container(border=True):
         st1, st2, st3 = st.columns([1.4, 0.9, 1.0])
         mode_k = _ws_key(active_id, "stab_mode")
-        st.session_state.setdefault(mode_k, "seeds")
-        stab_mode = st1.radio(
-            "Resampling mode",
-            options=["seeds", "bootstrap"],
-            format_func=lambda x: (
-                "Many seeds (independent simulations)"
-                if x == "seeds"
-                else ("Plain bootstrap (i.i.d. resamples)" if current_switches.static else "Block bootstrap (resamples of current data)")
-            ),
-            horizontal=True,
-            key=mode_k,
-        )
+        if is_csv_ws:
+            st.session_state[mode_k] = "bootstrap"
+            stab_mode = "bootstrap"
+            st1.info(
+                "Real CSV data uses **"
+                + ("plain bootstrap (i.i.d.)" if current_switches.static else "moving-block bootstrap")
+                + "** resampling."
+            )
+        else:
+            st.session_state.setdefault(mode_k, "seeds")
+            stab_mode = st1.radio(
+                "Resampling mode",
+                options=["seeds", "bootstrap"],
+                format_func=lambda x: (
+                    "Many seeds (independent simulations)"
+                    if x == "seeds"
+                    else ("Plain bootstrap (i.i.d. resamples)" if current_switches.static else "Block bootstrap (resamples of current data)")
+                ),
+                horizontal=True,
+                key=mode_k,
+            )
         runs_k = _ws_key(active_id, "stab_n_runs")
         st.session_state.setdefault(runs_k, DEFAULT_PARAMS["stability_default_runs"])
         stab_n_runs = st2.number_input("Number of runs", min_value=5, max_value=50, step=5, key=runs_k)
@@ -2354,12 +2809,14 @@ elif active_tab == "Stability":
             st.info("Bootstrap mode resamples this workspace's simulated data — press **Simulate** in the sidebar first (or it will simulate seed " + str(current_switches.seed) + " automatically on Run).")
 
         obs_rt = {m: r.runtime_sec for m, r in ws.method_results.items() if r.status == "done"}
+        n_vars_ov = len(ws.sim_result.data_obs.columns) if (is_csv_ws and ws.sim_result is not None) else None
         est_s = estimate_runtime_sec(
             current_switches,
             stab_methods,
             1,
             int(stab_n_runs),
             observed_runtimes=obs_rt,
+            n_vars_override=n_vars_ov,
         )
         st.caption(f"Estimated runtime: **{est_s['label']}** ({int(stab_n_runs)} runs × {len(stab_methods)} method(s)).")
 
@@ -2399,7 +2856,7 @@ elif active_tab == "Stability":
                     "base_interv_data": base_iv,
                     "block_len": int(stab_block_len),
                     "base_method_overrides": ws.method_overrides,
-                    "include_baselines": True,
+                    "include_baselines": bool(ws.has_truth),
                 }
             )
             ws.stability_results["_job"] = job
@@ -2449,7 +2906,7 @@ elif active_tab == "Stability":
             st.success(f"Stability check complete in **{stab_res.runtime_sec:.1f} s** ({mode_txt}).")
         st.caption(f"Stamp: `{format_stamp_one_line(stab_res.stamp)}`")
 
-        stab_summary = compute_stability_summary(stab_res)
+        stab_summary = compute_stability_summary(stab_res, has_truth=ws.has_truth)
         by_m = stab_summary["by_method"]
         if not by_m:
             st.warning("No completed method runs to summarize.")
@@ -2457,7 +2914,7 @@ elif active_tab == "Stability":
             mode_short = "seeds" if stab_res.resampling == "seeds" else f"bootstrap (L={stab_res.block_len})"
             m_list = list(by_m.keys())
 
-            # Stability heatmaps (2 per row, gold outlines around true direct arrows)
+            # Stability heatmaps (2 per row, gold outlines around true direct arrows when truth exists)
             st.markdown("### 1. Arrow stability heatmaps (0–100 %)")
             for row_i in range(0, len(m_list), 2):
                 chunk_m = m_list[row_i : row_i + 2]
@@ -2472,6 +2929,7 @@ elif active_tab == "Stability":
                                 info["method_label"],
                                 info["n_runs"],
                                 mode_short,
+                                has_truth=ws.has_truth,
                             ),
                             width="stretch",
                             key=_ws_key(active_id, f"stab_hm_{m_name}"),
@@ -2516,20 +2974,27 @@ elif active_tab == "Stability":
                 )
                 sel_adj, sel_sc = evaluate_stability_selection(f_info["freq_obs"], stab_summary["truth"], thresh_pct)
 
-                # Trivial baselines for reference
-                n_obs_s = len(stab_summary["truth"].observed_vars)
-                base_all_adj = np.ones((n_obs_s, n_obs_s), dtype=int)
-                np.fill_diagonal(base_all_adj, 0)
-                sc_all = score_graph(base_all_adj, stab_summary["truth"])
+                if ws.has_truth:
+                    # Trivial baselines for reference
+                    n_obs_s = len(stab_summary["truth"].observed_vars)
+                    base_all_adj = np.ones((n_obs_s, n_obs_s), dtype=int)
+                    np.fill_diagonal(base_all_adj, 0)
+                    sc_all = score_graph(base_all_adj, stab_summary["truth"])
 
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Selected F1 strict", f"{sel_sc.f1_strict:.3f}", delta=f"{sel_sc.f1_strict - f_info['mean_f1_strict']:+.3f} vs mean")
-                m2.metric("Selected F1 lenient", f"{sel_sc.f1_lenient:.3f}")
-                m3.metric("SHD", str(sel_sc.shd))
-                m4.metric("Baseline: all F1", f"{sc_all.f1_strict:.3f}", delta="empty = 0.000", delta_color="off")
+                    m1, m2, m3, m4 = st.columns(4)
+                    m1.metric("Selected F1 strict", f"{sel_sc.f1_strict:.3f}", delta=f"{sel_sc.f1_strict - f_info['mean_f1_strict']:+.3f} vs mean")
+                    m2.metric("Selected F1 lenient", f"{sel_sc.f1_lenient:.3f}")
+                    m3.metric("SHD", str(sel_sc.shd))
+                    m4.metric("Baseline: all F1", f"{sc_all.f1_strict:.3f}", delta="empty = 0.000", delta_color="off")
 
-                sel_st = build_full_status_matrix(stab_summary["truth"], sel_adj)
-                sel_cap = f"≥ {thresh_pct}% · found {sel_sc.found} · wrong {sel_sc.wrong} · chain {sel_sc.chain} · missed {sel_sc.missed}"
+                    sel_st = build_full_status_matrix(stab_summary["truth"], sel_adj)
+                    sel_cap = f"≥ {thresh_pct}% · found {sel_sc.found} · wrong {sel_sc.wrong} · chain {sel_sc.chain} · missed {sel_sc.missed}"
+                else:
+                    n_kept = int(np.sum(sel_adj > 0))
+                    st.metric("Arrows kept (≥ threshold)", f"{n_kept}")
+                    sel_st = build_drawn_only_status_matrix(stab_summary["truth"].variables, sel_adj)
+                    sel_cap = f"≥ {thresh_pct}% · {n_kept} arrows kept (no ground truth)"
+
                 st.plotly_chart(
                     plot_adjacency_matrix(
                         stab_summary["truth"],
@@ -2554,10 +3019,10 @@ elif active_tab == "Verify":
 
     done_for_verify = ws.done_methods()
     if not data_is_fresh or ws.sim_result is None or not done_for_verify:
-        st.info("Simulate this workspace and run at least one method in the sidebar first, then return here to verify its graph.")
+        st.info("Simulate (or load CSV) and run at least one method in the sidebar first, then return here to verify its graph.")
     else:
         sim_res = ws.sim_result
-        has_truth = bool(ws.kind == "toy" or getattr(ws, "has_truth", True))
+        has_truth = bool(getattr(ws, "has_truth", True))
         vm_key = _ws_key(active_id, "verify_method")
         if st.session_state.get(vm_key) not in done_for_verify:
             st.session_state[vm_key] = done_for_verify[0]

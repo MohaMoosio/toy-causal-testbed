@@ -201,6 +201,13 @@ def format_stamp_one_line(stamp: Dict[str, Any]) -> str:
     sig = sw.get("sigma", "?")
     ts = stamp.get("timestamp", "")
     ws_name = stamp.get("workspace_name", "")
+    if str(preset) == "csv":
+        extra = stamp.get("extra", {})
+        fname = extra.get("filename", "csv")
+        return (
+            f"CausAICA Test Bed | ws='{ws_name}' | CSV ({fname}) | N={n_val} | "
+            f"git={c_short}{dirty_tag} | Py {py_ver} | {ts}"
+        )
     return (
         f"CausAICA Toy Test Bed | ws='{ws_name}' | Step {preset} | {seed_txt} | "
         f"N={n_val}, Kp={kp}, Ki={ki}, sigma={sig} | "

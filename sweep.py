@@ -327,11 +327,12 @@ def estimate_runtime_sec(
     observed_runtimes: Optional[Dict[str, float]] = None,
     param_key: Optional[str] = None,
     values: Optional[Sequence[Any]] = None,
+    n_vars_override: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Estimate total runtime before launching a sweep or stability run."""
     from truth import true_graph
 
-    n_vars = len(true_graph(switches).observed_vars)
+    n_vars = int(n_vars_override) if n_vars_override is not None else len(true_graph(switches).observed_vars)
     var_scale = max(0.7, (n_vars / 6.0) ** 1.4)
     avg_n = float(np.mean(values)) if (param_key == "N" and values) else float(switches.N)
     n_scale = max(0.25, avg_n / 5000.0)
@@ -485,10 +486,17 @@ def run_sweep_engine(
     cancelled = False
 
     # Prepare base simulation if bootstrap mode is requested
+    is_csv = bool(base_sim_result is not None and base_sim_result.meta.get("source") == "csv")
+    has_truth = bool(base_sim_result.meta.get("has_truth", True)) if is_csv else True
     if resampling == "bootstrap":
         if base_sim_result is None:
             base_sim_result = simulate(base_switches)
-        if base_interv_data is None and any(m.startswith("Event study") for m in method_list) and not base_switches.static:
+        if (
+            (not is_csv)
+            and base_interv_data is None
+            and any(m.startswith("Event study") for m in method_list)
+            and not base_switches.static
+        ):
             from methods.event_study import _ensure_full_interventions
             base_interv_data = _ensure_full_interventions(base_switches)
 
@@ -529,6 +537,15 @@ def run_sweep_engine(
                     )
                     if base_interv_data is not None:
                         interv_cache = bootstrap_interv_data(base_interv_data, rng_b)
+                elif is_csv and base_sim_result is not None:
+                    # Method-parameter sweep on fixed real CSV dataset
+                    sim_run = SimResult(
+                        data_full=base_sim_result.data_full,
+                        data_obs=base_sim_result.data_obs,
+                        truth=base_sim_result.truth,
+                        switches=sw_run,
+                        meta=dict(base_sim_result.meta),
+                    )
                 else:
                     sim_run = simulate(sw_run)
                     # Guard against numerical blow-up (e.g. extreme Kp/Ki/delay_d)
@@ -593,17 +610,9 @@ def run_sweep_engine(
                         interv_cache = res.extra["interv_data"]
 
                 if res.status == "done":
-                    sc = score_graph(res.adj, sim_run.truth, res.undecided)
-                    rows.append(
-                        {
-                            "param_name": param_key or "fixed",
-                            "param_value": val,
-                            "seed": int(sd),
-                            "run_idx": run_idx,
-                            "method": m_name,
-                            "method_label": method_label(m_name),
-                            "data_type": METHOD_DATA_TYPE.get(m_name, "any"),
-                            "status": "done",
+                    if has_truth:
+                        sc = score_graph(res.adj, sim_run.truth, res.undecided)
+                        sc_fields = {
                             "found": sc.found,
                             "wrong": sc.wrong,
                             "chain": sc.chain,
@@ -617,6 +626,26 @@ def run_sweep_engine(
                             "f1_lenient": sc.f1_lenient,
                             "ancestral_f1": sc.ancestral_f1,
                             "shd": sc.shd,
+                        }
+                    else:
+                        sc_fields = {
+                            "found": np.nan, "wrong": np.nan, "chain": np.nan, "missed": np.nan,
+                            "undecided": int(np.sum(res.undecided > 0)),
+                            "precision_strict": np.nan, "recall_strict": np.nan, "f1_strict": np.nan,
+                            "precision_lenient": np.nan, "recall_lenient": np.nan, "f1_lenient": np.nan,
+                            "ancestral_f1": np.nan, "shd": np.nan,
+                        }
+                    rows.append(
+                        {
+                            "param_name": param_key or "fixed",
+                            "param_value": val,
+                            "seed": int(sd),
+                            "run_idx": run_idx,
+                            "method": m_name,
+                            "method_label": method_label(m_name),
+                            "data_type": METHOD_DATA_TYPE.get(m_name, "any"),
+                            "status": "done",
+                            **sc_fields,
                             "runtime_sec": res.runtime_sec,
                             "notes": res.notes,
                             "drawn_adj": res.adj.copy(),
@@ -895,7 +924,10 @@ def compute_break_points(
 # ---------------------------------------------------------------------------
 # Arrow Stability & Stability Selection (Part C2)
 # ---------------------------------------------------------------------------
-def compute_stability_summary(sweep_res: SweepResult) -> Dict[str, Any]:
+def compute_stability_summary(
+    sweep_res: SweepResult,
+    has_truth: bool = True,
+) -> Dict[str, Any]:
     """Aggregate drawn adjacency matrices into 0-100% stability heatmaps & arrow lists."""
     df = sweep_res.table
     truth = sweep_res.truth
@@ -942,11 +974,16 @@ def compute_stability_summary(sweep_res: SweepResult) -> Dict[str, Any]:
                     continue
                 cnt = int(counts_obs[oi, oj])
                 pct = float(freq_obs[oi, oj])
-                is_true = bool(true_direct_obs[oi, oj] == 1)
-                is_chain = (not is_true) and bool(true_anc_obs[oi, oj] == 1)
-                if cnt == 0 and not is_true:
-                    continue
-                status_lbl = "true" if is_true else ("chain" if is_chain else "wrong")
+                if has_truth:
+                    is_true = bool(true_direct_obs[oi, oj] == 1)
+                    is_chain = (not is_true) and bool(true_anc_obs[oi, oj] == 1)
+                    if cnt == 0 and not is_true:
+                        continue
+                    status_lbl = "true" if is_true else ("chain" if is_chain else "wrong")
+                else:
+                    if cnt == 0:
+                        continue
+                    status_lbl = "unknown (no truth)"
                 arrow_rows.append(
                     {
                         "Cause": src,
@@ -980,6 +1017,7 @@ def compute_stability_summary(sweep_res: SweepResult) -> Dict[str, Any]:
 
     return {
         "truth": truth,
+        "has_truth": has_truth,
         "resampling": sweep_res.resampling,
         "block_len": sweep_res.block_len,
         "by_method": by_method,

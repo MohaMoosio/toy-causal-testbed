@@ -125,21 +125,35 @@ def run_method(
                     notes="Not run: LPCMCI [time series] requires time-series data.",
                 )
             return run_lpcmci(df_obs, cfg_override=cfg_override)
-        if method_name == "Event study (actuators only, placebo)":
+        if method_name in ("Event study (actuators only, placebo)", "Event study (placebo)"):
             if sw.static:
                 return empty_method_result(
                     method_name, variables, status="not_applicable",
                     notes="Not run: Event study [time series] requires time-series step interventions.",
                 )
-            return run_event_study(sw, mode="actuators_only", interv_data=interv_data, cfg_override=cfg_override)
-        if method_name == "Event study (placebo)":
-            if sw.static:
-                return empty_method_result(
-                    method_name, variables, status="not_applicable",
-                    notes="Not run: Event study [time series] requires time-series step interventions.",
+            if sim_res.meta.get("source") == "csv":
+                csv_events = sim_res.meta.get("csv_events") or []
+                if not csv_events:
+                    return empty_method_result(
+                        method_name, variables, status="not_applicable",
+                        notes="Not run: No known interventions CSV was provided for this workspace.",
+                    )
+                from csv_loader import run_csv_event_study
+                return run_csv_event_study(
+                    df_obs,
+                    csv_events,
+                    method_name=method_name,
+                    cfg_override=cfg_override,
+                    seed=int(sw.seed),
                 )
-            return run_event_study(sw, mode="placebo", interv_data=interv_data, cfg_override=cfg_override)
+            mode = "actuators_only" if method_name == "Event study (actuators only, placebo)" else "placebo"
+            return run_event_study(sw, mode=mode, interv_data=interv_data, cfg_override=cfg_override)
         if method_name == "Event study (twin, simulator only)":
+            if sim_res.meta.get("source") == "csv":
+                return empty_method_result(
+                    method_name, variables, status="not_applicable",
+                    notes="Not run: Twin event study is simulator-only and unavailable for real CSV data.",
+                )
             if sw.static:
                 return empty_method_result(
                     method_name, variables, status="not_applicable",

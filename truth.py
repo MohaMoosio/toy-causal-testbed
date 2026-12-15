@@ -240,11 +240,26 @@ def explain_cell(
     lags = truth.lagged_edges.get((src, dst), [])
     path = truth.shortest_path(src, dst)
 
+    if status == "drawn":
+        return "Arrow drawn by this method (no ground-truth graph supplied)."
+
     if status == "truth":
-        return f"True direct arrow (lag {lags})."
+        return f"True direct arrow (lag {lags})." if lags else "True direct arrow."
 
     if status == "found":
-        return f"Correctly recovered direct arrow (lag {lags})."
+        return f"Correctly recovered direct arrow (lag {lags})." if lags else "Correctly recovered direct arrow."
+
+    if switches.step_id == "csv":
+        if status == "missed":
+            return f"True direct arrow (lag {lags}) not drawn by this method." if lags else "True direct arrow not drawn by this method."
+        if status == "chain":
+            via = " -> ".join(path) if path else f"{src} -> ... -> {dst}"
+            return f"Real indirect chain ({via})."
+        if status == "undecided":
+            return "Method marked this pair as uncertain/undirected."
+        if status == "wrong":
+            return "False arrow (no directed causal path in the supplied ground truth)."
+        return "No arrow drawn and none in supplied ground truth."
 
     if status == "missed":
         if src == "v" and dst == "T" and switches.F4_cancelling_ff and switches.controller_closed:

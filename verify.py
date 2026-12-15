@@ -494,60 +494,99 @@ def check_placebo_fake_times(
     as_ = int(cfg["after_start"])
     ae = int(cfg["after_end"])
     alpha = float(cfg["fdr_alpha"])
-
-    iv = interv_data or method_res.extra.get("interv_data")
-    if iv is None:
-        from methods.event_study import _ensure_full_interventions
-        iv = _ensure_full_interventions(sim_res.switches)
-
-    placebos = iv.get("placebos", [])
     vars_list = list(method_res.variables)
-    n = len(vars_list)
-    if len(placebos) < 10:
-        return CheckResult(
-            check_id="placebo_times",
-            title="2. Placebo (fake intervention times)",
-            status="NOT_TESTABLE",
-            summary="Too few calm placebo runs available to split for fake-time test.",
-            meaning="Needs at least 10 calm runs to form fake-intervention vs reference placebo groups.",
-            runtime_sec=time.perf_counter() - t0,
-        )
-
-    # Split calm placebo runs into fake-stepped vs reference calm with fresh random fake times
     rng = np.random.default_rng(int(sim_res.switches.seed) + 91000)
-    n_p = len(placebos)
-    half = n_p // 2
-    tested_vars = method_res.extra.get("tested_vars", vars_list)
 
-    pairs: List[Tuple[str, str]] = []
-    pvals: List[float] = []
-    diffs: List[float] = []
-
-    for src in tested_vars:
-        if src not in vars_list:
-            continue
-        perm = rng.permutation(n_p)
-        fake_grp = [placebos[int(k)] for k in perm[:half]]
-        ref_grp = [placebos[int(k)] for k in perm[half:]]
-        for dst in vars_list:
-            if src == dst:
+    if sim_res.meta.get("source") == "csv":
+        # Real CSV: split calm windows (> full_win from any logged event) into fake-step vs reference calm
+        full_win = bw + ae
+        N = len(sim_res.data_obs)
+        events = sim_res.meta.get("csv_events") or []
+        all_ev = [int(e["index"]) for e in events]
+        calm_all = [t for t in range(bw, N - ae) if all(abs(t - ev_t) > full_win for ev_t in all_ev)]
+        if len(calm_all) < 10:
+            return CheckResult(
+                check_id="placebo_times",
+                title="2. Placebo (fake intervention times)",
+                status="NOT_TESTABLE",
+                summary=f"Only {len(calm_all)} calm positions available in CSV (need >= 10).",
+                meaning="Needs at least 10 calm windows far from logged events to test fake intervention times.",
+                runtime_sec=time.perf_counter() - t0,
+            )
+        tested_vars = method_res.extra.get("tested_vars") or vars_list
+        n_pool = min(len(calm_all), 60)
+        pool = [calm_all[int(k)] for k in np.sort(rng.choice(len(calm_all), size=n_pool, replace=False))]
+        half = n_pool // 2
+        pairs: List[Tuple[str, str]] = []
+        pvals: List[float] = []
+        diffs: List[float] = []
+        for src in tested_vars:
+            if src not in vars_list:
                 continue
-            s_fake = []
-            for r in fake_grp:
-                arr = r["data_obs"][dst].to_numpy(dtype=float)
-                t_fake = int(rng.integers(bw + 5, max(bw + 6, len(arr) - ae - 5)))
-                s_fake.append(_window_shift(arr, t_fake, bw, as_, ae))
-            s_ref = []
-            for r in ref_grp:
-                arr = r["data_obs"][dst].to_numpy(dtype=float)
-                t_ref = int(rng.integers(bw + 5, max(bw + 6, len(arr) - ae - 5)))
-                s_ref.append(_window_shift(arr, t_ref, bw, as_, ae))
-            a_f = np.asarray(s_fake, dtype=float)
-            a_r = np.asarray(s_ref, dtype=float)
-            _, pv = stats.ttest_ind(a_f, a_r, equal_var=False)
-            pairs.append((src, dst))
-            pvals.append(float(pv) if np.isfinite(pv) else 1.0)
-            diffs.append(float(np.mean(a_f) - np.mean(a_r)))
+            perm = rng.permutation(n_pool)
+            fake_t = [pool[int(k)] for k in perm[:half]]
+            ref_t = [pool[int(k)] for k in perm[half:]]
+            for dst in vars_list:
+                if src == dst:
+                    continue
+                arr = sim_res.data_obs[dst].to_numpy(dtype=float)
+                a_f = np.asarray([_window_shift(arr, tc, bw, as_, ae) for tc in fake_t], dtype=float)
+                a_r = np.asarray([_window_shift(arr, tc, bw, as_, ae) for tc in ref_t], dtype=float)
+                _, pv = stats.ttest_ind(a_f, a_r, equal_var=False)
+                pairs.append((src, dst))
+                pvals.append(float(pv) if np.isfinite(pv) else 1.0)
+                diffs.append(float(np.mean(a_f) - np.mean(a_r)))
+    else:
+        iv = interv_data or method_res.extra.get("interv_data")
+        if iv is None:
+            from methods.event_study import _ensure_full_interventions
+            iv = _ensure_full_interventions(sim_res.switches)
+
+        placebos = iv.get("placebos", [])
+        if len(placebos) < 10:
+            return CheckResult(
+                check_id="placebo_times",
+                title="2. Placebo (fake intervention times)",
+                status="NOT_TESTABLE",
+                summary="Too few calm placebo runs available to split for fake-time test.",
+                meaning="Needs at least 10 calm runs to form fake-intervention vs reference placebo groups.",
+                runtime_sec=time.perf_counter() - t0,
+            )
+
+        # Split calm placebo runs into fake-stepped vs reference calm with fresh random fake times
+        n_p = len(placebos)
+        half = n_p // 2
+        tested_vars = method_res.extra.get("tested_vars", vars_list)
+
+        pairs = []
+        pvals = []
+        diffs = []
+
+        for src in tested_vars:
+            if src not in vars_list:
+                continue
+            perm = rng.permutation(n_p)
+            fake_grp = [placebos[int(k)] for k in perm[:half]]
+            ref_grp = [placebos[int(k)] for k in perm[half:]]
+            for dst in vars_list:
+                if src == dst:
+                    continue
+                s_fake = []
+                for r in fake_grp:
+                    arr = r["data_obs"][dst].to_numpy(dtype=float)
+                    t_fake = int(rng.integers(bw + 5, max(bw + 6, len(arr) - ae - 5)))
+                    s_fake.append(_window_shift(arr, t_fake, bw, as_, ae))
+                s_ref = []
+                for r in ref_grp:
+                    arr = r["data_obs"][dst].to_numpy(dtype=float)
+                    t_ref = int(rng.integers(bw + 5, max(bw + 6, len(arr) - ae - 5)))
+                    s_ref.append(_window_shift(arr, t_ref, bw, as_, ae))
+                a_f = np.asarray(s_fake, dtype=float)
+                a_r = np.asarray(s_ref, dtype=float)
+                _, pv = stats.ttest_ind(a_f, a_r, equal_var=False)
+                pairs.append((src, dst))
+                pvals.append(float(pv) if np.isfinite(pv) else 1.0)
+                diffs.append(float(np.mean(a_f) - np.mean(a_r)))
 
     reject, qvals, _, _ = multipletests(pvals, alpha=alpha, method="fdr_bh") if pairs else ([], [], 0, 0)
     surviving = [f"{s} → {d}" for (s, d), rj in zip(pairs, reject) if rj]
@@ -622,7 +661,7 @@ def check_random_fake_cause(
     )
 
     aug_iv = None
-    if m_name.startswith("Event study"):
+    if m_name.startswith("Event study") and sim_res.meta.get("source") != "csv":
         iv = interv_data or method_res.extra.get("interv_data")
         if iv is None:
             from methods.event_study import _ensure_full_interventions
@@ -742,23 +781,48 @@ def check_data_subsets(
     N = len(df_obs)
 
     if m_name.startswith("Event study"):
-        iv = interv_data or method_res.extra.get("interv_data")
-        if iv is None:
-            from methods.event_study import _ensure_full_interventions
-            iv = _ensure_full_interventions(sw)
-        iv1 = {
-            **iv,
-            "by_target": {k: v[: len(v) // 2] for k, v in iv["by_target"].items()},
-            "placebos": iv["placebos"][: len(iv["placebos"]) // 2],
-        }
-        iv2 = {
-            **iv,
-            "by_target": {k: v[len(v) // 2 :] for k, v in iv["by_target"].items()},
-            "placebos": iv["placebos"][len(iv["placebos"]) // 2 :],
-        }
-        r1 = run_method(m_name, sim_res, interv_data=iv1)
-        r2 = run_method(m_name, sim_res, interv_data=iv2)
-        split_desc = "first vs second half of intervention repeats"
+        if sim_res.meta.get("source") == "csv":
+            from csv_loader import run_csv_event_study
+            events = sim_res.meta.get("csv_events") or []
+            by_v: Dict[str, List[Dict[str, Any]]] = {}
+            for e in events:
+                by_v.setdefault(str(e["variable"]), []).append(e)
+            ev1, ev2 = [], []
+            for v_k, lst in by_v.items():
+                if len(lst) >= 6:
+                    mid_e = len(lst) // 2
+                    ev1.extend(lst[:mid_e])
+                    ev2.extend(lst[mid_e:])
+            if not ev1 or not ev2:
+                return CheckResult(
+                    check_id="data_subsets",
+                    title="4. Data subsets (half-split)",
+                    status="NOT_TESTABLE",
+                    summary="Need at least 6 logged events for a variable to split into two halves.",
+                    meaning="Half-split agreement compares arrows detected in the first vs second half of logged events.",
+                    runtime_sec=time.perf_counter() - t0,
+                )
+            r1 = run_csv_event_study(df_obs, ev1, method_name=m_name, min_events=3, seed=int(sw.seed))
+            r2 = run_csv_event_study(df_obs, ev2, method_name=m_name, min_events=3, seed=int(sw.seed) + 1)
+            split_desc = "first vs second half of logged CSV events"
+        else:
+            iv = interv_data or method_res.extra.get("interv_data")
+            if iv is None:
+                from methods.event_study import _ensure_full_interventions
+                iv = _ensure_full_interventions(sw)
+            iv1 = {
+                **iv,
+                "by_target": {k: v[: len(v) // 2] for k, v in iv["by_target"].items()},
+                "placebos": iv["placebos"][: len(iv["placebos"]) // 2],
+            }
+            iv2 = {
+                **iv,
+                "by_target": {k: v[len(v) // 2 :] for k, v in iv["by_target"].items()},
+                "placebos": iv["placebos"][len(iv["placebos"]) // 2 :],
+            }
+            r1 = run_method(m_name, sim_res, interv_data=iv1)
+            r2 = run_method(m_name, sim_res, interv_data=iv2)
+            split_desc = "first vs second half of intervention repeats"
     else:
         if sw.static:
             rng = np.random.default_rng(int(sw.seed) + 66000)
@@ -770,8 +834,8 @@ def check_data_subsets(
             df1 = df_obs.iloc[: N // 2].reset_index(drop=True)
             df2 = df_obs.iloc[N // 2 :].reset_index(drop=True)
             split_desc = "first half vs second half (chronological)"
-        s1 = SimResult(data_full=df1, data_obs=df1, truth=sim_res.truth, switches=sw)
-        s2 = SimResult(data_full=df2, data_obs=df2, truth=sim_res.truth, switches=sw)
+        s1 = SimResult(data_full=df1, data_obs=df1, truth=sim_res.truth, switches=sw, meta=dict(sim_res.meta))
+        s2 = SimResult(data_full=df2, data_obs=df2, truth=sim_res.truth, switches=sw, meta=dict(sim_res.meta))
         r1 = run_method(m_name, s1, use_static_analogue_for_fci_3b=False)
         r2 = run_method(m_name, s2, use_static_analogue_for_fci_3b=False)
 
@@ -855,7 +919,7 @@ def check_shuffle_null(
     vars_list = list(df_obs.columns)
     rng = np.random.default_rng(int(sw.seed) + 77000)
 
-    if m_name.startswith("Event study"):
+    if m_name.startswith("Event study") and sim_res.meta.get("source") != "csv":
         iv = interv_data or method_res.extra.get("interv_data")
         if iv is None:
             from methods.event_study import _ensure_full_interventions
@@ -892,7 +956,7 @@ def check_shuffle_null(
                 shift = (idx_c * base_stride + jitter) % max(1, N)
                 df_shuf[col] = np.roll(arr, shift)
             how = "independent circular shifts per column (preserves autocorrelation)"
-        sim_shuf = SimResult(data_full=df_shuf, data_obs=df_shuf, truth=sim_res.truth, switches=sw)
+        sim_shuf = SimResult(data_full=df_shuf, data_obs=df_shuf, truth=sim_res.truth, switches=sw, meta=dict(sim_res.meta))
         shuf_res = run_method(m_name, sim_shuf, use_static_analogue_for_fci_3b=False)
 
     dt = time.perf_counter() - t0

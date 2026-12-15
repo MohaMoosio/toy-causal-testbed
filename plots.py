@@ -39,6 +39,22 @@ NODE_POS: Dict[str, Tuple[float, float]] = {
 }
 
 
+def _get_node_positions(vars_list: List[str]) -> Tuple[Dict[str, Tuple[float, float]], bool]:
+    """Return node coordinates; uses toy production-line layout if all vars are toy vars, else circle."""
+    if vars_list and all(v in NODE_POS for v in vars_list):
+        return {v: NODE_POS[v] for v in vars_list}, True
+    n = max(1, len(vars_list))
+    rad = max(1.6, 0.35 * n)
+    pos = {
+        v: (
+            rad * float(np.cos(np.pi / 2 - 2 * np.pi * k / n)),
+            rad * float(np.sin(np.pi / 2 - 2 * np.pi * k / n)),
+        )
+        for k, v in enumerate(vars_list)
+    }
+    return pos, False
+
+
 def _node_label(var: str) -> str:
     """Compact bold HTML label so v_ref fits cleanly inside graph node circles."""
     if var == "v_ref":
@@ -54,7 +70,8 @@ STATUS_CODES: Dict[str, int] = {
     "chain": 5,
     "wrong": 6,
     "found": 7,
-    "truth": 8,
+    "drawn": 8,
+    "truth": 9,
 }
 
 STATUS_COLOR_MAP: Dict[str, str] = {
@@ -66,12 +83,13 @@ STATUS_COLOR_MAP: Dict[str, str] = {
     "chain": COLORS["chain"],
     "wrong": COLORS["wrong"],
     "found": COLORS["found"],
+    "drawn": COLORS["found"],
     "truth": COLORS["truth"],
 }
 
 
 def _discrete_colorscale() -> List[List[Any]]:
-    ordered = ["empty", "diag", "hidden", "missed", "undecided", "chain", "wrong", "found", "truth"]
+    ordered = ["empty", "diag", "hidden", "missed", "undecided", "chain", "wrong", "found", "drawn", "truth"]
     n = len(ordered)
     scale: List[List[Any]] = []
     for idx, key in enumerate(ordered):
@@ -95,40 +113,49 @@ def _quadratic_bezier(
     return xs, ys
 
 
-def _control_point(src: str, dst: str, p0: Tuple[float, float], p2: Tuple[float, float]) -> Tuple[float, float]:
+def _control_point(
+    src: str,
+    dst: str,
+    p0: Tuple[float, float],
+    p2: Tuple[float, float],
+    is_toy_layout: bool = True,
+) -> Tuple[float, float]:
     mx = 0.5 * (p0[0] + p2[0])
     my = 0.5 * (p0[1] + p2[1])
-    # Special curved feedback and cross-line arcs so arrows never overlap nodes
-    if src == "y" and dst == "u":
-        return (2.2, -0.55)
-    if src == "a" and dst == "u":
-        return (2.2, -1.35)
-    if src == "v" and dst == "u":
-        return (0.45, 0.65)
-    if src == "v_ref" and dst == "w":
-        return (0.95, 0.72)
-    if src == "h" and dst == "w":
-        return (2.15, 1.00)
-    if src == "h" and dst == "T":
-        return (2.55, 1.45)
+    if is_toy_layout:
+        # Special curved feedback and cross-line arcs so arrows never overlap nodes
+        if src == "y" and dst == "u":
+            return (2.2, -0.55)
+        if src == "a" and dst == "u":
+            return (2.2, -1.35)
+        if src == "v" and dst == "u":
+            return (0.45, 0.65)
+        if src == "v_ref" and dst == "w":
+            return (0.95, 0.72)
+        if src == "h" and dst == "w":
+            return (2.15, 1.00)
+        if src == "h" and dst == "T":
+            return (2.55, 1.45)
     # Slight curve for bidirectional / long edges
     dx, dy = p2[0] - p0[0], p2[1] - p0[1]
     dist = max(np.hypot(dx, dy), 1e-6)
-    if dist > 2.2:
-        return (mx - 0.18 * dy, my + 0.18 * dx)
+    if (not is_toy_layout) or dist > 2.2:
+        curve = 0.12 if not is_toy_layout else 0.18
+        return (mx - curve * dy, my + curve * dx)
     return (mx, my)
 
 
 def plot_true_graph_diagram(truth: TrueGraphResult, switches: SimSwitches) -> go.Figure:
-    """Production-line causal diagram (Tab 1: System)."""
+    """Production-line causal diagram (Tab 1: System) or circular layout for custom CSV variables."""
     fig = go.Figure()
     hidden_set = set(truth.hidden_vars)
+    pos, is_toy_layout = _get_node_positions(truth.variables)
 
     # Draw edges with lag labels
     for src, dst in truth.direct_edges:
-        p0 = NODE_POS[src]
-        p2 = NODE_POS[dst]
-        p1 = _control_point(src, dst, p0, p2)
+        p0 = pos[src]
+        p2 = pos[dst]
+        p1 = _control_point(src, dst, p0, p2, is_toy_layout=is_toy_layout)
         xs, ys = _quadratic_bezier(p0, p1, p2, n_pts=25)
         is_hid = (src in hidden_set) or (dst in hidden_set)
         is_fb = (src == "y" and dst == "u") or (src == "a" and dst == "u")
@@ -189,7 +216,7 @@ def plot_true_graph_diagram(truth: TrueGraphResult, switches: SimSwitches) -> go
 
     # Draw nodes
     for var in truth.variables:
-        x, y = NODE_POS[var]
+        x, y = pos[var]
         is_hid = var in hidden_set
         fig.add_trace(
             go.Scatter(
@@ -218,20 +245,20 @@ def plot_true_graph_diagram(truth: TrueGraphResult, switches: SimSwitches) -> go
 
     for var in truth.variables:
         if var in hidden_set:
-            x, y = NODE_POS[var]
+            x, y = pos[var]
             fig.add_annotation(
                 x=x + 0.36, y=y, text="hidden", showarrow=False, xanchor="left",
                 font=dict(size=11, color="#6B7A90"),
             )
 
-    xs_all = [NODE_POS[v][0] for v in truth.variables]
-    ys_all = [NODE_POS[v][1] for v in truth.variables]
-    y_min = min(ys_all) - (1.25 if switches.controller_closed else 0.55)
-    y_max = max(ys_all) + 0.55
+    xs_all = [pos[v][0] for v in truth.variables]
+    ys_all = [pos[v][1] for v in truth.variables]
+    y_min = min(ys_all) - (1.25 if (switches.controller_closed and is_toy_layout) else 0.70)
+    y_max = max(ys_all) + 0.70
 
     fig.update_layout(
         title=dict(
-            text="True Causal Graph (Production-Line Layout)",
+            text="True Causal Graph (Production-Line Layout)" if is_toy_layout else "Supplied Ground-Truth Causal Graph",
             font=dict(size=17, color=COLORS["truth"]),
         ),
         xaxis=dict(visible=False, range=[min(xs_all) - 0.7, max(xs_all) + 0.7]),
@@ -287,9 +314,15 @@ def plot_timeseries(
             for vl in vlines:
                 fig.add_vline(x=vl, line_dash="dot", line_color=COLORS["wrong"], row=i, col=1)
 
+    is_csv = sim_res.meta.get("source") == "csv"
+    sig_title = (
+        f"Loaded CSV Signals (first {len(df)} of {len(sim_res.data_full)} samples)"
+        if is_csv
+        else f"Simulated Signals (first {len(df)} of {len(sim_res.data_full)} samples; hidden dashed)"
+    )
     fig.update_layout(
         title=dict(
-            text=f"Simulated Signals (first {len(df)} of {len(sim_res.data_full)} samples; hidden dashed)",
+            text=sig_title,
             font=dict(size=16, color=COLORS["truth"]),
         ),
         plot_bgcolor="#FFFFFF",
@@ -431,6 +464,8 @@ def plot_adjacency_matrix(
                 cell_symbols[i][j] = "○"
             elif st == "found":
                 cell_symbols[i][j] = "✓"
+            elif st == "drawn":
+                cell_symbols[i][j] = "●"
             elif st == "wrong":
                 cell_symbols[i][j] = "✕"
             elif st == "chain":
@@ -483,10 +518,12 @@ def plot_network_view(
     fig = go.Figure()
     vars_list = truth.variables
     hidden_set = set(truth.hidden_vars)
+    pos, is_toy_layout = _get_node_positions(vars_list)
 
     edge_style = {
         "truth": (COLORS["truth"], "solid", 2.6),
         "found": (COLORS["found"], "solid", 2.8),
+        "drawn": (COLORS["found"], "solid", 2.8),
         "missed": (COLORS["missed"], "dash", 2.0),
         "wrong": (COLORS["wrong"], "solid", 2.4),
         "chain": (COLORS["chain"], "solid", 2.4),
@@ -501,8 +538,8 @@ def plot_network_view(
             if st not in edge_style:
                 continue
             color, dash, width = edge_style[st]
-            p0, p2 = NODE_POS[src], NODE_POS[dst]
-            p1 = _control_point(src, dst, p0, p2)
+            p0, p2 = pos[src], pos[dst]
+            p1 = _control_point(src, dst, p0, p2, is_toy_layout=is_toy_layout)
             xs, ys = _quadratic_bezier(p0, p1, p2, n_pts=21)
             reason = explain_cell(src, dst, st, truth, switches)
             fig.add_trace(
@@ -534,7 +571,7 @@ def plot_network_view(
                 )
 
     for var in vars_list:
-        x, y = NODE_POS[var]
+        x, y = pos[var]
         is_hid = var in hidden_set
         fig.add_trace(
             go.Scatter(
@@ -555,14 +592,14 @@ def plot_network_view(
             )
         )
 
-    xs_all = [NODE_POS[v][0] for v in vars_list]
-    ys_all = [NODE_POS[v][1] for v in vars_list]
+    xs_all = [pos[v][0] for v in vars_list]
+    ys_all = [pos[v][1] for v in vars_list]
     subtitle = f"<br><sup>{caption}</sup>" if caption else ""
     title_txt = _wrap_plotly_title(title, max_line=28)
     fig.update_layout(
         title=dict(text=f"<b>{title_txt}</b>{subtitle}", font=dict(size=13.5, color=COLORS["truth"])),
-        xaxis=dict(visible=False, range=[min(xs_all) - 0.65, max(xs_all) + 0.65]),
-        yaxis=dict(visible=False, range=[min(ys_all) - 1.0, max(ys_all) + 0.55], scaleanchor="x", scaleratio=1.0),
+        xaxis=dict(visible=False, range=[min(xs_all) - 0.75, max(xs_all) + 0.75]),
+        yaxis=dict(visible=False, range=[min(ys_all) - (1.0 if is_toy_layout else 0.75), max(ys_all) + 0.75], scaleanchor="x", scaleratio=1.0),
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",
         margin=dict(l=10, r=10, t=(82 if "<br>" in title_txt else 62), b=10),
@@ -1750,6 +1787,7 @@ def plot_stability_heatmap(
     n_runs: int,
     mode_lbl: str,
     height: int = 420,
+    has_truth: bool = True,
 ) -> go.Figure:
     """0-100% arrow stability heatmap with gold outlines around true direct arrows (Part C2)."""
     vars_list = truth.variables
@@ -1771,16 +1809,25 @@ def plot_stability_heatmap(
 
             val = float(freq_full[i, j]) if np.isfinite(freq_full[i, j]) else 0.0
             z[i, j] = val
-            is_true = bool(truth.direct_adj[i, j] == 1)
-            is_chain = (not is_true) and bool(truth.ancestral_adj[i, j] == 1)
-            st_txt = "TRUE direct arrow" if is_true else ("Indirect chain" if is_chain else "Wrong (not a cause)")
-            if val > 0.0 or is_true:
-                text_mat[i][j] = f"{val:.0f}%"
-            hover_mat[i][j] = (
-                f"<b>{src} → {dst}</b><br>"
-                f"Drawn in: <b>{val:.1f}%</b> of {n_runs} runs<br>"
-                f"Status: <b>{st_txt}</b>"
-            )
+            if has_truth:
+                is_true = bool(truth.direct_adj[i, j] == 1)
+                is_chain = (not is_true) and bool(truth.ancestral_adj[i, j] == 1)
+                st_txt = "TRUE direct arrow" if is_true else ("Indirect chain" if is_chain else "Wrong (not a cause)")
+                if val > 0.0 or is_true:
+                    text_mat[i][j] = f"{val:.0f}%"
+                hover_mat[i][j] = (
+                    f"<b>{src} → {dst}</b><br>"
+                    f"Drawn in: <b>{val:.1f}%</b> of {n_runs} runs<br>"
+                    f"Status: <b>{st_txt}</b>"
+                )
+            else:
+                if val > 0.0:
+                    text_mat[i][j] = f"{val:.0f}%"
+                hover_mat[i][j] = (
+                    f"<b>{src} → {dst}</b><br>"
+                    f"Drawn in: <b>{val:.1f}%</b> of {n_runs} runs<br>"
+                    "Status: no ground truth supplied"
+                )
 
     fig = go.Figure(
         data=go.Heatmap(
@@ -1818,7 +1865,7 @@ def plot_stability_heatmap(
                     line=dict(width=0),
                     layer="below",
                 )
-            elif i != j and truth.direct_adj[i, j] == 1:
+            elif has_truth and i != j and truth.direct_adj[i, j] == 1:
                 fig.add_shape(
                     type="rect",
                     x0=j - 0.47, x1=j + 0.47, y0=i - 0.47, y1=i + 0.47,
@@ -1828,7 +1875,11 @@ def plot_stability_heatmap(
                 )
 
     t_wrapped = _wrap_plotly_title(method_lbl, max_line=28)
-    cap = f"{n_runs} {mode_lbl} · Gold outline = true direct arrow · Rows = cause, cols = effect"
+    cap = (
+        f"{n_runs} {mode_lbl} · Gold outline = true direct arrow · Rows = cause, cols = effect"
+        if has_truth
+        else f"{n_runs} {mode_lbl} · No ground truth · Rows = cause, cols = effect"
+    )
     fig.update_layout(
         title=dict(text=f"<b>{t_wrapped}</b><br><sup>{cap}</sup>", font=dict(size=13.5, color=COLORS["truth"])),
         xaxis=dict(side="top", tickfont=dict(size=12)),
@@ -2010,18 +2061,39 @@ def export_compare_matrices_png_bytes(
             if col < len(chunk):
                 ws = chunk[col]
                 tg = ws.current_truth()
-                t_st = build_full_status_matrix(tg, is_truth_matrix=True)
                 ws_title = ws.name if len(ws.name) <= 28 else ws.name[:25] + "..."
-                _draw_mpl_status_matrix(
-                    ax_t, tg.variables, t_st,
-                    f"{ws_title} — Truth",
-                    f"Step {ws.switches.step_id} · {len(tg.direct_edges)} direct edges",
-                )
+                if getattr(ws, "has_truth", True):
+                    t_st = build_full_status_matrix(tg, is_truth_matrix=True)
+                    t_sub = (
+                        f"CSV truth · {len(tg.direct_edges)} edges"
+                        if ws.kind == "csv"
+                        else f"Step {ws.switches.step_id} · {len(tg.direct_edges)} direct edges"
+                    )
+                    _draw_mpl_status_matrix(
+                        ax_t, tg.variables, t_st,
+                        f"{ws_title} — Truth",
+                        t_sub,
+                    )
+                else:
+                    ax_t.set_xlim(0, 1)
+                    ax_t.set_ylim(0, 1)
+                    ax_t.add_patch(Rectangle((0.08, 0.12), 0.84, 0.76, facecolor="#F8FAFD", edgecolor="#CBD5E1", linestyle="--"))
+                    ax_t.text(0.5, 0.54, "No ground truth\n(real CSV data)", ha="center", va="center", fontsize=8.8, fontweight="bold", color="#64748B")
+                    ax_t.set_title(f"{ws_title} — Truth", fontsize=9.2, fontweight="bold", color=COLORS["truth"])
+                    ax_t.axis("off")
+
                 res = ws.method_results.get(method_name) if ws.data_is_fresh() else None
                 if res is not None and res.status == "done" and ws.sim_result is not None:
-                    sc = score_graph(res.adj, ws.sim_result.truth, res.undecided)
-                    m_st = build_full_status_matrix(ws.sim_result.truth, res.adj, res.undecided)
-                    cap = f"F1={sc.f1_strict:.2f} · F={sc.found} W={sc.wrong} C={sc.chain} M={sc.missed}"
+                    if getattr(ws, "has_truth", True):
+                        sc = score_graph(res.adj, ws.sim_result.truth, res.undecided)
+                        m_st = build_full_status_matrix(ws.sim_result.truth, res.adj, res.undecided)
+                        cap = f"F1={sc.f1_strict:.2f} · F={sc.found} W={sc.wrong} C={sc.chain} M={sc.missed}"
+                    else:
+                        from scoring import build_drawn_only_status_matrix
+                        m_st = build_drawn_only_status_matrix(ws.sim_result.truth.variables, res.adj, res.undecided)
+                        n_dr = int(np.sum((res.adj > 0) & (res.undecided == 0)))
+                        n_un = int(np.sum(res.undecided > 0))
+                        cap = f"{n_dr} drawn · {n_un} undecided (no truth)"
                     _draw_mpl_status_matrix(ax_m, ws.sim_result.truth.variables, m_st, f"{ws_title}", cap)
                 else:
                     ax_m.set_xlim(0, 1)

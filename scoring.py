@@ -217,6 +217,33 @@ def build_full_status_matrix(
     return status
 
 
+def build_drawn_only_status_matrix(
+    variables: List[str],
+    pred_obs: np.ndarray,
+    undecided_obs: Optional[np.ndarray] = None,
+) -> List[List[str]]:
+    """Build (V, V) status matrix when no ground truth is available (real CSV data).
+
+    Status codes: 'drawn', 'undecided', 'empty', 'diag'.
+    """
+    n = len(variables)
+    status: List[List[str]] = [["empty" for _ in range(n)] for _ in range(n)]
+    for i in range(n):
+        for j in range(n):
+            if i == j:
+                status[i][j] = "diag"
+                continue
+            is_undec = bool(undecided_obs is not None and undecided_obs[i, j] > 0)
+            is_pred = bool(pred_obs[i, j] > 0 and not is_undec)
+            if is_undec:
+                status[i][j] = "undecided"
+            elif is_pred:
+                status[i][j] = "drawn"
+            else:
+                status[i][j] = "empty"
+    return status
+
+
 def mean_ci95(values: List[float]) -> Tuple[float, float, float]:
     """Return (mean, ci_low, ci_high) for a 95% Student-t confidence interval."""
     arr = np.asarray(values, dtype=float)
