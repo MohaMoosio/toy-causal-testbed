@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from config import METHOD_EVIDENCE_GROUP, SimSwitches, get_preset_switches
+from config import DEFAULT_PARAMS, METHOD_EVIDENCE_GROUP, SimSwitches, get_preset_switches
 from ensemble import (
     MethodStabilityData,
     append_ensemble_to_sweep,
@@ -12,8 +12,10 @@ from ensemble import (
     combine_ensemble,
     compute_auto_weights,
     extract_verify_and_intervention_support,
+    reset_ensemble_widget_state,
     store_stage1_cache,
 )
+from methods.var_methods import run_granger_var
 from methods import MethodResult
 from plots import plot_ensemble_f1_vs_k, plot_ensemble_matrix
 from scoring import score_graph
@@ -371,3 +373,144 @@ def test_ensemble_compare_save_load_sweep_and_plots(tmp_path) -> None:
     fig_k_nt = plot_ensemble_f1_vs_k(ens_notruth.f1_vs_k_df, ens_notruth.k_groups, has_truth=False)
     assert len(fig_m_nt.data) >= 1
     assert len(fig_k_nt.data) >= 1
+
+
+def test_majority_groups_default_rule_and_fair_baseline_row() -> None:
+    """Default rule is majority_groups (k = ceil(G / 2)), and comparison_df includes fair Stage 1 baseline."""
+    assert DEFAULT_PARAMS["ensemble_default_rule"] == "majority_groups"
+    truth = _toy_truth_step2()
+    obs = truth.observed_vars
+    idx = {v: i for i, v in enumerate(obs)}
+
+    # 3 groups: ceil(3/2) = 2
+    stabs3 = {
+        "Granger": _make_stab("Granger", obs, {("v_ref", "v"): 1.0, ("v", "T"): 1.0}),
+        "PCMCI": _make_stab("PCMCI", obs, {("v_ref", "v"): 1.0, ("u", "w"): 1.0}),
+        "SINDy": _make_stab("SINDy", obs, {("u", "w"): 1.0, ("w", "T"): 1.0}),
+    }
+    res3 = combine_ensemble(stabs3, truth, tau_stab=0.60, rule="majority_groups")
+    assert res3.n_active_groups == 3
+    assert res3.k_groups == 2
+    assert res3.adj[idx["v_ref"], idx["v"]] == 1
+    assert res3.adj[idx["u"], idx["w"]] == 1
+    assert res3.adj[idx["v"], idx["T"]] == 0
+    # Fair Stage 1 single-method baseline row must be present in comparison_df
+    assert any("Stage 1 stability" in m for m in res3.comparison_df["Model"].tolist())
+
+    # 5 groups: ceil(5/2) = 3
+    stabs5 = {
+        **stabs3,
+        "VAR-LiNGAM": _make_stab("VAR-LiNGAM", obs, {("v_ref", "v"): 1.0}),
+        "DYNOTEARS": _make_stab("DYNOTEARS", obs, {("v_ref", "v"): 1.0, ("u", "w"): 0.0}),
+    }
+    res5 = combine_ensemble(stabs5, truth, tau_stab=0.60, rule="majority_groups")
+    assert res5.n_active_groups == 5
+    assert res5.k_groups == 3
+    assert res5.adj[idx["v_ref"], idx["v"]] == 1   # 4/5 >= 3
+    assert res5.adj[idx["u"], idx["w"]] == 0       # 2/5 < 3
+
+
+def test_step1_flipped_direction_pair_stability_not_dropped() -> None:
+    """Regression test for Step 1 k=3=0.00: a method with 50/50 flipped directions but 100% pair
+    adjacency (like DirectLiNGAM on Gaussian data) contributes undecided adjacency, not 0 edges."""
+    truth = true_graph(get_preset_switches("1"))
+    obs = truth.observed_vars
+    idx = {v: i for i, v in enumerate(obs)}
+    n = len(obs)
+
+    # PC & GES orient v->T, w->T, T->y and leave v_ref--v, u--w undecided
+    dir_mec = {("v", "T"): 1.0, ("w", "T"): 1.0, ("T", "y"): 1.0}
+    und_mec = {("v_ref", "v"): 1.0, ("v", "v_ref"): 1.0, ("u", "w"): 1.0, ("w", "u"): 1.0}
+
+    # DirectLiNGAM on Gaussian data: 50/50 orientation flip on every true pair, 100% pair adjacency
+    dl_dir = {
+        ("v_ref", "v"): 0.45, ("v", "v_ref"): 0.55,
+        ("u", "w"): 0.55, ("w", "u"): 0.45,
+        ("v", "T"): 0.45, ("T", "v"): 0.50,
+        ("w", "T"): 0.50, ("T", "w"): 0.45,
+        ("T", "y"): 0.50, ("y", "T"): 0.50,
+    }
+    dl_stab = _make_stab("DirectLiNGAM", obs, dl_dir)
+    fp = np.zeros((n, n), dtype=float)
+    for a, b, val in [
+        ("v_ref", "v", 1.0), ("u", "w", 1.0), ("v", "T", 0.95), ("w", "T", 0.95), ("T", "y", 1.0),
+    ]:
+        fp[idx[a], idx[b]] = val
+        fp[idx[b], idx[a]] = val
+    dl_stab.freq_pair = fp
+
+    stabs = {
+        "PC": _make_stab("PC", obs, dir_mec, und_mec),
+        "GES": _make_stab("GES", obs, dir_mec, und_mec),
+        "DirectLiNGAM": dl_stab,
+    }
+
+    res_k3 = combine_ensemble(stabs, truth, tau_stab=0.60, rule="at_least_k", k_groups=3)
+    assert res_k3.n_active_groups == 3
+    assert res_k3.score is not None
+    assert res_k3.score.f1_strict == pytest.approx(0.75)
+    assert res_k3.score.found == 3
+    assert res_k3.score.wrong == 0
+    assert res_k3.adj[idx["v"], idx["T"]] == 1
+    assert res_k3.adj[idx["w"], idx["T"]] == 1
+    assert res_k3.adj[idx["T"], idx["y"]] == 1
+    assert res_k3.undecided[idx["v_ref"], idx["v"]] == 1
+    assert res_k3.undecided[idx["u"], idx["w"]] == 1
+
+
+def test_reset_ensemble_widget_state_preserves_cache() -> None:
+    """Reset button restores every Ensemble setting from config.py without deleting cached runs."""
+    ws = create_workspace(step_id="2")
+    ws.ensemble_results["_stage1_cache"] = {"dummy_key": "cached_data"}
+    ws.ensemble_results["stage1"] = {"stabilities": {}}
+    ws.ensemble_results["latest"] = "cached_ensemble"
+
+    state = {
+        f"{ws.ws_id}_ens_mode": "bootstrap",
+        f"{ws.ws_id}_ens_n_seeds": 10,
+        f"{ws.ws_id}_ens_block_len": 40,
+        f"{ws.ws_id}_ens_methods": ["Granger"],
+        f"{ws.ws_id}_ens_tau_stab": 0.85,
+        f"{ws.ws_id}_ens_rule": "union",
+        f"{ws.ws_id}_ens_k_groups": 4,
+        f"{ws.ws_id}_ens_group_aware": False,
+        f"{ws.ws_id}_ens_group_agg": "majority",
+        f"{ws.ws_id}_ens_auto_weights": True,
+        f"{ws.ws_id}_ens_mw_Granger": 0.4,
+        f"{ws.ws_id}_ens_mw_PCMCI": 1.7,
+    }
+    defaults_m = ["Granger", "PCMCI", "PCMCI+"]
+    reset_ensemble_widget_state(
+        state,
+        ws.ws_id,
+        default_methods=defaults_m,
+        all_weight_methods=["Granger", "PCMCI", "PCMCI+"],
+        is_csv_ws=False,
+    )
+
+    assert state[f"{ws.ws_id}_ens_mode"] == "seeds"
+    assert state[f"{ws.ws_id}_ens_n_seeds"] == DEFAULT_PARAMS["ensemble_default_seeds"]
+    assert state[f"{ws.ws_id}_ens_block_len"] == DEFAULT_PARAMS["bootstrap_block_len"]
+    assert state[f"{ws.ws_id}_ens_methods"] == defaults_m
+    assert state[f"{ws.ws_id}_ens_tau_stab"] == DEFAULT_PARAMS["ensemble_default_tau_stab"]
+    assert state[f"{ws.ws_id}_ens_rule"] == DEFAULT_PARAMS["ensemble_default_rule"]
+    assert state[f"{ws.ws_id}_ens_k_groups"] == DEFAULT_PARAMS["ensemble_default_k"]
+    assert state[f"{ws.ws_id}_ens_group_aware"] is DEFAULT_PARAMS["ensemble_default_group_aware"]
+    assert state[f"{ws.ws_id}_ens_group_agg"] == DEFAULT_PARAMS["ensemble_default_group_agg"]
+    assert state[f"{ws.ws_id}_ens_auto_weights"] is DEFAULT_PARAMS["ensemble_default_auto_weights"]
+    assert state[f"{ws.ws_id}_ens_mw_Granger"] == 1.0
+    assert state[f"{ws.ws_id}_ens_mw_PCMCI"] == 1.0
+    # Cached Stage 1 runs and Ensemble results are untouched
+    assert ws.ensemble_results["_stage1_cache"] == {"dummy_key": "cached_data"}
+    assert ws.ensemble_results["stage1"] == {"stabilities": {}}
+    assert ws.ensemble_results["latest"] == "cached_ensemble"
+
+
+def test_granger_fixed_lag_without_bic() -> None:
+    """Granger with fixed_lag=5 and ic=None fits an exact VAR(5) without BIC order selection."""
+    sim = simulate(get_preset_switches("4d", N=600, seed=42))
+    res = run_granger_var(sim.data_obs, cfg_override={"maxlags": 5, "ic": None, "fixed_lag": 5})
+    assert res.status == "done"
+    assert res.extra["lag_order"] == 5
+    assert "fixed lag 5" in res.notes
+

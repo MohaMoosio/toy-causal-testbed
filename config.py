@@ -161,11 +161,11 @@ DEFAULT_PARAMS: Dict[str, Any] = {
     "bootstrap_block_len": 25,
     "sweep_default_seeds": 10,
     "stability_default_runs": 20,
-    # Ensemble defaults (Part B — fixed before looking at scores; do not tune per preset)
+    # Ensemble defaults (Part B — fixed by reasoning before looking at scores; do not tune per preset)
     "ensemble_default_seeds": 20,
     "ensemble_default_tau_stab": 0.60,
     "ensemble_default_k": 2,
-    "ensemble_default_rule": "at_least_k",
+    "ensemble_default_rule": "majority_groups",  # k = ceil(G / 2) because G varies from 3 to 8 across presets
     "ensemble_default_group_aware": True,
     "ensemble_default_group_agg": "any",
     "ensemble_default_auto_weights": False,

@@ -322,7 +322,8 @@ def run_pcmci_nonlinear(
     cfg = {**METHOD_CONFIG["PCMCI-nonlinear"], **(cfg_override or {})}
     variables = list(df_obs.columns)
     max_n = min(1000, max(50, int(cfg.get("max_samples", 500))))
-    tau_max = min(3, max(1, int(cfg.get("tau_max", 2))))
+    tau_cap = 10 if bool(cfg.get("allow_higher_tau", False)) else 3
+    tau_max = min(tau_cap, max(1, int(cfg.get("tau_max", 2))))
     test_name = str(cfg.get("cond_ind_test", "GPDC")).strip()
     pc_alpha = None if cfg.get("pc_alpha") is None else float(cfg["pc_alpha"])
     alpha_level = float(cfg.get("alpha_level", cfg.get("alpha", 0.05)))

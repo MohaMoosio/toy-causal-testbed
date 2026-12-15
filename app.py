@@ -62,6 +62,7 @@ from ensemble import (
     compute_auto_weights,
     extract_method_stabilities_from_sweep,
     extract_verify_and_intervention_support,
+    reset_ensemble_widget_state,
     store_stage1_cache,
 )
 from glossary import GLOSSARY_ENTRIES, search_glossary, term_badge_html, term_help
@@ -3117,18 +3118,6 @@ elif active_tab == "Scores":
 
 
 elif active_tab == "Ensemble":
-    st.subheader(f"Ensemble View — {ws.name}")
-    st.markdown(
-        '<div class="ugent-banner">'
-        f"<strong>Two-stage consensus:</strong> Stage 1 measures each method's stability across runs "
-        f"(keeping arrows with frequency ≥ τ_stab); Stage 2 votes across each {term_badge_html('evidence group')}.<br>"
-        f"<strong>Important:</strong> {ENSEMBLE_INFO_LINE}<br>"
-        f"<span style='font-size:0.88rem;color:#334155;'>{ENSEMBLE_LAG_NOTE} "
-        "Defaults (<code>τ_stab = 0.60</code>, <code>k = 2</code>) are fixed before looking at scores.</span>"
-        "</div>",
-        unsafe_allow_html=True,
-    )
-
     non_base_ens = [m for m in ALL_DISCOVERY_METHODS if not m.startswith("Baseline:")]
     if is_csv_ws:
         non_base_ens = [
@@ -3148,6 +3137,35 @@ elif active_tab == "Ensemble":
             default_ens_methods.append("PCMCI-nonlinear")
         if current_switches.step_id == "5" and "Event study (placebo)" in avail_ens_methods:
             default_ens_methods.append("Event study (placebo)")
+
+    ens_hdr_l, ens_hdr_r = st.columns([3.4, 1.15], vertical_alignment="center")
+    ens_hdr_l.subheader(f"Ensemble View — {ws.name}")
+    if not pres_mode:
+        all_weight_ms = list(dict.fromkeys(list(avail_ens_methods) + list(ws.ensemble_results.get("stage1", {}).get("stabilities", {}).keys())))
+        ens_hdr_r.button(
+            "↺ Reset to defaults",
+            width="stretch",
+            key=_ws_key(active_id, "ens_reset_btn"),
+            help="Restore τ_stab, seeds, combination rule, k, group-aware mode, weights, Auto weights, and methods to config.py defaults (keeps all cached Stage 1 runs and results).",
+            on_click=reset_ensemble_widget_state,
+            kwargs={
+                "state": st.session_state,
+                "ws_id": active_id,
+                "default_methods": default_ens_methods,
+                "all_weight_methods": all_weight_ms,
+                "is_csv_ws": is_csv_ws,
+            },
+        )
+    st.markdown(
+        '<div class="ugent-banner">'
+        f"<strong>Two-stage consensus:</strong> Stage 1 measures each method's stability across runs "
+        f"(keeping arrows with frequency ≥ τ_stab); Stage 2 votes across each {term_badge_html('evidence group')}.<br>"
+        f"<strong>Important:</strong> {ENSEMBLE_INFO_LINE}<br>"
+        f"<span style='font-size:0.88rem;color:#334155;'>{ENSEMBLE_LAG_NOTE} "
+        "Defaults (<code>τ_stab = 0.60</code>, <code>Majority of groups k = ⌈G/2⌉</code>) are fixed by reasoning before looking at scores.</span>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
 
     def _ens_method_fmt(m_name: str) -> str:
         grp = method_evidence_group(m_name) or "Other"
@@ -3500,12 +3518,15 @@ elif active_tab == "Ensemble":
                                 max_value=max_g_slider,
                                 step=1,
                                 key=k_k,
-                                help="Default k = 2 (fixed before seeing scores).",
+                                help="Custom group threshold k (default rule is Majority of groups k = ⌈G/2⌉).",
                             )
                         )
                     else:
                         k_val = 1
                         v1.caption("Only 1 active group (k = 1).")
+                elif rule_val == "majority_groups":
+                    k_val = max(1, int(np.ceil(max_g_slider / 2.0)))
+                    v1.caption(f"Majority rule: **k = ⌈{max_g_slider}/2⌉ = {k_val}** of {max_g_slider} active group(s).")
                 else:
                     k_val = int(st.session_state[k_k])
 
@@ -4470,7 +4491,7 @@ elif active_tab == "Sweep":
                     sw_out = append_ensemble_to_sweep(
                         sw_out,
                         tau_stab=float(st.session_state.get(_ws_key(active_id, "sweep_ens_tau"), 0.60)),
-                        rule=str(st.session_state.get(_ws_key(active_id, "sweep_ens_rule"), "at_least_k")),
+                        rule=str(st.session_state.get(_ws_key(active_id, "sweep_ens_rule"), DEFAULT_PARAMS["ensemble_default_rule"])),
                         k_groups=int(st.session_state.get(_ws_key(active_id, "sweep_ens_k"), 2)),
                         has_truth=ws.has_truth,
                     )

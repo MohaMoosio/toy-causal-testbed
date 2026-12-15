@@ -49,9 +49,10 @@ from truth import TrueGraphResult
 # ---------------------------------------------------------------------------
 # Constants & Honesty Texts (Part B4 — fixed before seeing scores)
 # ---------------------------------------------------------------------------
-ENSEMBLE_RULES: List[str] = ["at_least_k", "intersection", "union", "pipeline"]
+ENSEMBLE_RULES: List[str] = ["majority_groups", "at_least_k", "intersection", "union", "pipeline"]
 
 ENSEMBLE_RULE_LABELS: Dict[str, str] = {
+    "majority_groups": "Majority of groups (k = ⌈G/2⌉)",
     "at_least_k": "At least k groups",
     "intersection": "Intersection (all groups agree)",
     "union": "Union (any group)",
@@ -81,6 +82,7 @@ class MethodStabilityData:
     n_runs: int
     freq_dir: np.ndarray        # (V_obs, V_obs) in [0, 1], directed only
     freq_undec: np.ndarray      # (V_obs, V_obs) in [0, 1], undecided/circle marks
+    freq_pair: Optional[np.ndarray] = None  # (V_obs, V_obs) in [0, 1], pair adjacent in any dir or undecided
     mean_f1_strict: float = float("nan")
     mean_f1_lenient: float = float("nan")
     mean_shd: float = float("nan")
@@ -221,6 +223,7 @@ def extract_method_stabilities_from_sweep(
         n_v = len(v_names)
         dir_cnt = np.zeros((n_v, n_v), dtype=float)
         und_cnt = np.zeros((n_v, n_v), dtype=float)
+        pair_cnt = np.zeros((n_v, n_v), dtype=float)
 
         for adj, und in zip(adjs, undecs):
             a_arr = np.asarray(adj, dtype=int)
@@ -229,10 +232,13 @@ def extract_method_stabilities_from_sweep(
                 continue
             drawn = ((a_arr > 0) & (u_arr == 0)).astype(float)
             undec_m = (u_arr > 0).astype(float)
+            pair_m = ((drawn > 0) | (drawn.T > 0) | (undec_m > 0) | (undec_m.T > 0)).astype(float)
             np.fill_diagonal(drawn, 0.0)
             np.fill_diagonal(undec_m, 0.0)
+            np.fill_diagonal(pair_m, 0.0)
             dir_cnt += drawn
             und_cnt += undec_m
+            pair_cnt += pair_m
 
         f1s = done["f1_strict"].dropna()
         f1l = done["f1_lenient"].dropna()
@@ -246,6 +252,7 @@ def extract_method_stabilities_from_sweep(
             n_runs=n_runs,
             freq_dir=dir_cnt / float(n_runs),
             freq_undec=und_cnt / float(n_runs),
+            freq_pair=pair_cnt / float(n_runs),
             mean_f1_strict=float(f1s.mean()) if not f1s.empty else float("nan"),
             mean_f1_lenient=float(f1l.mean()) if not f1l.empty else float("nan"),
             mean_shd=float(shds.mean()) if not shds.empty else float("nan"),
@@ -707,8 +714,20 @@ def _compute_group_votes(
         fd = np.asarray(m_data.freq_dir, dtype=float)
         fu = np.asarray(m_data.freq_undec, dtype=float)
         kd = (fd >= tau_stab - 1e-12).astype(int)
-        # Adjacent without clear direction reaches tau_stab via undecided marks (or split dir+undec)
-        ku = ((kd == 0) & ((fu >= tau_stab - 1e-12) | ((fd + fu) >= tau_stab - 1e-12))).astype(int)
+        # Stable adjacency with unstable or missing orientation -> undecided (do not drop)
+        if m_data.freq_pair is not None:
+            fp = np.asarray(m_data.freq_pair, dtype=float)
+        else:
+            fp = np.minimum(1.0, fd + fd.T + np.maximum(fu, fu.T))
+        pair_neither_dir = (kd == 0) & (kd.T == 0)
+        ku = (
+            (kd == 0)
+            & (
+                (fu >= tau_stab - 1e-12)
+                | ((fd + fu) >= tau_stab - 1e-12)
+                | (pair_neither_dir & (fp >= tau_stab - 1e-12))
+            )
+        ).astype(int)
         np.fill_diagonal(kd, 0)
         np.fill_diagonal(ku, 0)
         kept_dir[m_name] = kd
@@ -910,11 +929,11 @@ def _apply_rule_and_direction(
             thr = 1e-9
         elif rule == "intersection":
             thr = max(1e-9, total_w - 1e-9)
+        elif rule == "majority_groups":
+            k_maj = max(1, int(math.ceil(G / 2.0)))
+            thr = float(k_maj) - 1e-9
         else:
-            # 'at_least_k' (default): scale threshold proportionally only if user lowered weights?
-            # Keep threshold = float(min(k_groups, G)) directly against weighted group votes
-            # (with equal weights = 1.0 this is exact integer k out of G; with Auto weights < 1,
-            # a downweighted group cannot reach a full vote alone!).
+            # 'at_least_k': compare directly against weighted group votes
             k_eff = max(1, min(int(k_groups), G))
             thr = float(k_eff) - 1e-9
         accepted_pairs = pair_w >= thr
@@ -995,7 +1014,14 @@ def combine_ensemble(
 
     ordered_groups: List[str] = votes["ordered_groups"]
     G = len(ordered_groups)
-    k_clamped = max(1, min(int(k_groups), max(1, G)))
+    if str(rule) == "majority_groups":
+        k_clamped = max(1, int(math.ceil(max(1, G) / 2.0)))
+    elif str(rule) == "intersection":
+        k_clamped = max(1, G)
+    elif str(rule) == "union":
+        k_clamped = 1
+    else:
+        k_clamped = max(1, min(int(k_groups), max(1, G)))
 
     adj, undec, pipe_notes = _apply_rule_and_direction(
         votes, n, rule=str(rule), k_groups=k_clamped, group_map=gmap
@@ -1018,7 +1044,12 @@ def combine_ensemble(
 
     # Build standard MethodResult for Compare tab & downstream tools
     rule_txt = ENSEMBLE_RULE_LABELS.get(rule, rule)
-    k_note = f"k={k_clamped}/{G}" if rule == "at_least_k" else f"{rule} (G={G})"
+    if rule == "at_least_k":
+        k_note = f"k={k_clamped}/{G}"
+    elif rule == "majority_groups":
+        k_note = f"k=⌈{G}/2⌉={k_clamped}/{G}"
+    else:
+        k_note = f"{rule} (G={G})"
     ens_notes = (
         f"Ensemble ({rule_txt}, {k_note}, τ_stab={tau_stab:.2f}, "
         f"{'group-aware' if group_aware else 'per-method'} [{group_agg}]"
@@ -1084,17 +1115,30 @@ def combine_ensemble(
                 )
     f1_vs_k_df = pd.DataFrame(f1_k_rows)
 
-    # Per-method summary + Comparison table (Ensemble vs Best single method vs Baselines)
+    # Per-method summary + Comparison table (Ensemble vs Fair Stage-1 Best single vs Baselines)
     per_m_rows: List[Dict[str, Any]] = []
-    best_single_row: Optional[Dict[str, Any]] = None
-    best_single_f1 = -1.0
+    best_stab_row: Optional[Dict[str, Any]] = None
+    best_stab_f1 = -1.0
+    best_mean_row: Optional[Dict[str, Any]] = None
+    best_mean_f1 = -1.0
 
     for m_name in votes["active_methods"]:
         md = method_stabilities[m_name]
         grp = gmap.get(m_name, md.evidence_group) or m_name
-        # Stability-filtered single-method graph at the same tau_stab
+        # Fair Stage 1 stability-filtered single-method graph at the same tau_stab
         m_adj = (md.freq_dir >= tau_stab - 1e-12).astype(int)
-        m_und = ((m_adj == 0) & (md.freq_undec >= tau_stab - 1e-12)).astype(int)
+        fp_m = (
+            np.asarray(md.freq_pair, dtype=float)
+            if md.freq_pair is not None
+            else np.minimum(1.0, md.freq_dir + md.freq_dir.T + np.maximum(md.freq_undec, md.freq_undec.T))
+        )
+        m_und = (
+            (m_adj == 0)
+            & (
+                (md.freq_undec >= tau_stab - 1e-12)
+                | ((m_adj == 0) & (m_adj.T == 0) & (fp_m >= tau_stab - 1e-12))
+            )
+        ).astype(int)
         np.fill_diagonal(m_adj, 0)
         np.fill_diagonal(m_und, 0)
         sc_m = score_graph(m_adj, truth, m_und) if has_truth else None
@@ -1119,19 +1163,25 @@ def combine_ensemble(
         }
         per_m_rows.append(rec)
 
-        # Rank best single method by single-run mean F1 strict (fallback to τ_stab F1 if mean is NaN)
-        rank_val = md.mean_f1_strict if math.isfinite(md.mean_f1_strict) else (sc_m.f1_strict if sc_m else -1.0)
-        if has_truth and rank_val > best_single_f1:
-            best_single_f1 = rank_val
-            best_single_row = rec
+        if has_truth and sc_m is not None and sc_m.f1_strict > best_stab_f1:
+            best_stab_f1 = sc_m.f1_strict
+            best_stab_row = rec
+        if has_truth and math.isfinite(md.mean_f1_strict) and md.mean_f1_strict > best_mean_f1:
+            best_mean_f1 = md.mean_f1_strict
+            best_mean_row = rec
 
     per_method_df = pd.DataFrame(per_m_rows)
 
     comp_rows: List[Dict[str, Any]] = []
     if has_truth and ens_score is not None:
+        ens_lbl_suffix = (
+            f", k={k_clamped}/{G}"
+            if rule in ("at_least_k", "majority_groups")
+            else ""
+        )
         comp_rows.append(
             {
-                "Model": f"Ensemble ({rule_txt}" + (f", k={k_clamped}/{G}" if rule == "at_least_k" else "") + ")",
+                "Model": f"Ensemble ({rule_txt}{ens_lbl_suffix})",
                 "F1 strict": ens_score.f1_strict,
                 "F1 lenient": ens_score.f1_lenient,
                 "SHD": float(ens_score.shd),
@@ -1142,21 +1192,34 @@ def combine_ensemble(
                 "Undecided": ens_score.undecided,
             }
         )
-        if best_single_row is not None:
-            m_best_key = best_single_row["method_key"]
-            md_best = method_stabilities[m_best_key]
-            use_mean = math.isfinite(md_best.mean_f1_strict)
+        if best_stab_row is not None:
             comp_rows.append(
                 {
-                    "Model": f"Best single: {best_single_row['Method']} ({'mean over runs' if use_mean else 'at τ_stab'})",
-                    "F1 strict": md_best.mean_f1_strict if use_mean else best_single_row["F1 strict (τ_stab)"],
-                    "F1 lenient": md_best.mean_f1_lenient if use_mean else best_single_row["F1 lenient (τ_stab)"],
-                    "SHD": md_best.mean_shd if use_mean else float(best_single_row["SHD (τ_stab)"]),
-                    "Found": best_single_row["Found"],
-                    "Wrong": best_single_row["Wrong"],
-                    "Chain": best_single_row["Chain"],
-                    "Missed": best_single_row["Missed"],
-                    "Undecided": best_single_row["Undecided"],
+                    "Model": f"Best single w/ Stage 1 stability (fair): {best_stab_row['Method']} (τ={tau_stab:.2f})",
+                    "F1 strict": best_stab_row["F1 strict (τ_stab)"],
+                    "F1 lenient": best_stab_row["F1 lenient (τ_stab)"],
+                    "SHD": float(best_stab_row["SHD (τ_stab)"]),
+                    "Found": best_stab_row["Found"],
+                    "Wrong": best_stab_row["Wrong"],
+                    "Chain": best_stab_row["Chain"],
+                    "Missed": best_stab_row["Missed"],
+                    "Undecided": best_stab_row["Undecided"],
+                }
+            )
+        if best_mean_row is not None:
+            m_best_key = best_mean_row["method_key"]
+            md_best = method_stabilities[m_best_key]
+            comp_rows.append(
+                {
+                    "Model": f"Best single (per-run mean): {best_mean_row['Method']}",
+                    "F1 strict": md_best.mean_f1_strict,
+                    "F1 lenient": md_best.mean_f1_lenient,
+                    "SHD": md_best.mean_shd,
+                    "Found": best_mean_row["Found"],
+                    "Wrong": best_mean_row["Wrong"],
+                    "Chain": best_mean_row["Chain"],
+                    "Missed": best_mean_row["Missed"],
+                    "Undecided": best_mean_row["Undecided"],
                 }
             )
         # Trivial baselines ("draw every arrow" and "draw nothing")
@@ -1220,6 +1283,36 @@ def combine_ensemble(
         runtime_sec=float(runtime_sec) + (time.perf_counter() - t0),
         stamp=dict(stamp or {}),
     )
+
+
+# ---------------------------------------------------------------------------
+# Reset-to-Defaults Helper (Ensemble Tab UI — preserves all Stage 1 caches)
+# ---------------------------------------------------------------------------
+def reset_ensemble_widget_state(
+    state: Dict[str, Any],
+    ws_id: str,
+    *,
+    default_methods: Sequence[str],
+    all_weight_methods: Sequence[str],
+    is_csv_ws: bool = False,
+) -> None:
+    """Restore all Ensemble UI settings for ws_id back to config.py defaults.
+
+    Intentionally never touches cached Stage 1 runs or existing Ensemble results.
+    """
+    prefix = f"{ws_id}_"
+    state[f"{prefix}ens_mode"] = "bootstrap" if is_csv_ws else "seeds"
+    state[f"{prefix}ens_n_seeds"] = int(DEFAULT_PARAMS["ensemble_default_seeds"])
+    state[f"{prefix}ens_block_len"] = int(DEFAULT_PARAMS["bootstrap_block_len"])
+    state[f"{prefix}ens_methods"] = list(default_methods)
+    state[f"{prefix}ens_tau_stab"] = float(DEFAULT_PARAMS["ensemble_default_tau_stab"])
+    state[f"{prefix}ens_rule"] = str(DEFAULT_PARAMS["ensemble_default_rule"])
+    state[f"{prefix}ens_k_groups"] = int(DEFAULT_PARAMS["ensemble_default_k"])
+    state[f"{prefix}ens_group_aware"] = bool(DEFAULT_PARAMS["ensemble_default_group_aware"])
+    state[f"{prefix}ens_group_agg"] = str(DEFAULT_PARAMS["ensemble_default_group_agg"])
+    state[f"{prefix}ens_auto_weights"] = bool(DEFAULT_PARAMS["ensemble_default_auto_weights"])
+    for m_nm in all_weight_methods:
+        state[f"{prefix}ens_mw_{m_nm}"] = 1.0
 
 
 # ---------------------------------------------------------------------------

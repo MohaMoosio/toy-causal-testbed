@@ -404,3 +404,69 @@ Each node `j` is regressed on its normal parents `PA_G(j)` from no-fault runs; p
 
 - `[Result]` **Eigenvalue bound `max |λ| ≤ 0.95` on presets `4d` and `8`:** Mathematically unattainable by any PI controller when `F2` sets `a_T = 0.97` and `F1` sets `d = 4` (verified global infimum is `0.9740`). Unified gains `Kp = 0.40, Ki = 0.015` satisfy strict stability (`max |λ| = 0.9849 < 1`), boundedness (`≤ 1.65×` Step 4), and `> 76 %` tension std reduction.
 - `[Result]` **`PCMCI+ (CMIknn)` at full `N = 5000, tau_max = 3`:** Exceeds STOP gate B's 5-minute single-run timeout; benchmarked at `N = 400, tau_max = 1, sig_samples = 30` on Step `4e-nonlin` instead.
+
+---
+
+## 6. Two-Stage Ensemble Benchmark (`part_b_summary_v2.csv`)
+
+### Methodology (Fair Comparison & Uncertainty)
+
+- **Fair single-method baseline:** Each individual method in the pool is given the **exact same Stage 1 stability filter** (20 seeds, `τ_stab = 0.60`), scored alone with `scoring.score_graph()`. Every Stage 1+2 ensemble rule is compared against the highest-F1-strict single method with Stage 1 stability.
+- **Stage 1+2 uncertainty (500× seed bootstrap):** Resamples the 20 seeds with replacement 500 times (seed 42), recomputing Stage 1 frequencies (`τ_stab = 0.60`) and Stage 2 voting on every draw to obtain the 95 % percentile CI `[p2.5–p97.5]` for F1 strict.
+- **Default `k` = Majority of groups (`k = ⌈G/2⌉`):** Chosen from reasoning — not from scores — because the number of active evidence groups `G` varies from `3` (Step 1) to `8` (Step 5); fixed `k = 2` means 67 % agreement at `G = 3` but only 25 % at `G = 8`. Fixed `k = 2` and `k = 3` are kept in the table for comparison.
+- **Cell format:** `F1 strict / F1 lenient / found/n_true / W=wrong` followed by `[95 % bootstrap CI for F1 strict]`.
+
+### Master Table — All 16 Presets + Lag-Controlled `tau_max = 5` (`4d`, `8`)
+
+All numbers come directly from `results/part_b_summary_v2.csv` (`run_part_b_benchmark_v2.py`).
+
+| Preset (`G`, `k_maj`) | Fair baseline: Best single w/ Stage 1 (`τ=0.60`) | Majority (`k=⌈G/2⌉`) | `k = 2` | `k = 3` | Union | Intersection | Pipeline |
+|---|---|---|---|---|---|---|---|
+| **1** (`G=3, k=2`) | PC: `0.75 / 0.75 / 3/5 / W=0` [0.75–0.75] | `0.75 / 0.75 / 3/5 / W=0` [0.60–1.00] | `0.75 / 0.75 / 3/5 / W=0` [0.60–1.00] | `0.75 / 0.75 / 3/5 / W=0` [0.60–1.00] | `0.75 / 0.75 / 3/5 / W=0` [0.55–1.00] | `0.75 / 0.75 / 3/5 / W=0` [0.60–1.00] | `0.75 / 0.75 / 3/5 / W=0` [0.55–1.00] |
+| **2** (`G=6, k=3`) | VAR-LiNGAM: `1.00 / 1.00 / 5/5 / W=0` [0.77–1.00] | `0.77 / 0.91 / 5/5 / W=1` [0.71–0.83] | `0.62 / 0.71 / 5/5 / W=4` [0.62–0.67] | `0.77 / 0.91 / 5/5 / W=1` [0.71–0.83] | `0.62 / 0.71 / 5/5 / W=4` [0.62–0.67] | `0.75 / 0.75 / 3/5 / W=0` [0.75–0.75] | `0.83 / 1.00 / 5/5 / W=0` [0.83–0.83] |
+| **2b** (`G=6, k=3`) | PCMCI+: `0.83 / 1.00 / 5/5 / W=0` [0.83–0.83] | `0.62 / 1.00 / 5/5 / W=0` [0.62–0.62] | `0.62 / 1.00 / 5/5 / W=0` [0.62–0.62] | `0.62 / 1.00 / 5/5 / W=0` [0.62–0.62] | `0.62 / 1.00 / 5/5 / W=0` [0.59–0.62] | `1.00 / 1.00 / 5/5 / W=0` [1.00–1.00] | `0.62 / 1.00 / 5/5 / W=0` [0.62–0.62] |
+| **3a** (`G=6, k=3`) | PCMCI+: `0.86 / 1.00 / 3/3 / W=0` [0.75–0.86] | `0.67 / 1.00 / 3/3 / W=0` [0.60–0.67] | `0.60 / 0.86 / 3/3 / W=1` [0.55–0.67] | `0.67 / 1.00 / 3/3 / W=0` [0.60–0.67] | `0.60 / 0.86 / 3/3 / W=1` [0.55–0.67] | `0.80 / 0.80 / 2/3 / W=0` [0.80–0.80] | `0.67 / 1.00 / 3/3 / W=0` [0.67–0.67] |
+| **3b** (`G=6, k=3`) | PCMCI+: `1.00 / 1.00 / 5/5 / W=0` [1.00–1.00] | `0.67 / 0.77 / 5/5 / W=3` [0.62–0.71] | `0.56 / 0.62 / 5/5 / W=6` [0.56–0.62] | `0.67 / 0.77 / 5/5 / W=3` [0.62–0.71] | `0.56 / 0.62 / 5/5 / W=6` [0.56–0.62] | `0.33 / 0.33 / 1/5 / W=0` [0.33–0.33] | `0.71 / 0.83 / 5/5 / W=2` [0.71–0.71] |
+| **3b-strong** (`G=6, k=3`) | PCMCI+: `1.00 / 1.00 / 5/5 / W=0` [1.00–1.00] | `0.62 / 0.71 / 5/5 / W=4` [0.56–0.71] | `0.56 / 0.62 / 5/5 / W=6` [0.56–0.62] | `0.62 / 0.71 / 5/5 / W=4` [0.56–0.71] | `0.56 / 0.62 / 5/5 / W=6` [0.56–0.62] | `0.75 / 0.75 / 3/5 / W=0` [0.75–0.75] | `0.71 / 0.83 / 5/5 / W=2` [0.71–0.71] |
+| **4** (`G=6, k=3`) | PCMCI+: `0.83 / 0.91 / 5/6 / W=0` [0.83–0.83] | `0.75 / 1.00 / 6/6 / W=0` [0.71–0.75] | `0.71 / 1.00 / 6/6 / W=0` [0.63–0.71] | `0.75 / 1.00 / 6/6 / W=0` [0.71–0.75] | `0.71 / 1.00 / 6/6 / W=0` [0.63–0.71] | `0.60 / 0.67 / 3/6 / W=0` [0.60–0.67] | `0.75 / 1.00 / 6/6 / W=0` [0.75–0.75] |
+| **4b** (`G=6, k=3`) | PCMCI+: `0.86 / 0.92 / 6/7 / W=0` [0.75–0.92] | `0.78 / 0.93 / 7/7 / W=1` [0.74–0.82] | `0.78 / 0.93 / 7/7 / W=1` [0.70–0.82] | `0.78 / 0.93 / 7/7 / W=1` [0.74–0.82] | `0.70 / 0.93 / 7/7 / W=1` [0.70–0.78] | `0.73 / 0.73 / 4/7 / W=0` [0.73–0.73] | `0.82 / 1.00 / 7/7 / W=0` [0.82–0.82] |
+| **4b-hidden** (`G=6, k=3`) | VAR-LiNGAM: `0.86 / 1.00 / 3/3 / W=0` [0.75–0.86] | `0.86 / 1.00 / 3/3 / W=0` [0.67–0.86] | `0.86 / 1.00 / 3/3 / W=0` [0.67–0.86] | `0.86 / 1.00 / 3/3 / W=0` [0.67–0.86] | `0.67 / 1.00 / 3/3 / W=0` [0.50–0.75] | `0.80 / 0.80 / 2/3 / W=0` [0.50–0.80] | `0.86 / 1.00 / 3/3 / W=0` [0.67–0.86] |
+| **4c** (`G=6, k=3`) | PCMCI+: `0.88 / 0.93 / 7/8 / W=0` [0.78–0.94] | `0.58 / 0.93 / 7/8 / W=0` [0.58–0.67] | `0.54 / 0.93 / 7/8 / W=0` [0.52–0.64] | `0.58 / 0.93 / 7/8 / W=0` [0.58–0.67] | `0.54 / 0.93 / 7/8 / W=0` [0.52–0.64] | `0.50 / 0.55 / 3/8 / W=0` [0.50–0.55] | `0.55 / 0.86 / 6/8 / W=0` [0.55–0.64] |
+| **4d** (`G=7, k=4`) | SINDy: `0.80 / 1.00 / 6/6 / W=0` [0.67–0.80] | `0.83 / 0.91 / 5/6 / W=0` [0.67–0.92] | `0.75 / 1.00 / 6/6 / W=0` [0.67–0.75] | `0.86 / 1.00 / 6/6 / W=0` [0.71–0.86] | `0.63 / 1.00 / 6/6 / W=0` [0.60–0.71] | `0.00 / 0.00 / 0/6 / W=0` [0.00–0.00] | `0.92 / 1.00 / 6/6 / W=0` [0.67–0.92] |
+| **4d (`tau_max=5`)** (`G=7, k=4`) | SINDy: `0.80 / 1.00 / 6/6 / W=0` [0.62–0.80] | `0.86 / 1.00 / 6/6 / W=0` [0.71–0.86] | `0.71 / 0.92 / 6/6 / W=1` [0.60–0.75] | `0.75 / 0.92 / 6/6 / W=1` [0.67–0.80] | `0.67 / 0.92 / 6/6 / W=1` [0.60–0.71] | `0.00 / 0.00 / 0/6 / W=0` [0.00–0.00] | `0.80 / 1.00 / 6/6 / W=0` [0.75–0.80] |
+| **4e-nonlin** (`G=6, k=3`) | VAR-LiNGAM: `1.00 / 1.00 / 8/8 / W=0` [0.93–1.00] | `0.89 / 1.00 / 8/8 / W=0` [0.74–0.89] | `0.89 / 1.00 / 8/8 / W=0` [0.74–0.89] | `0.89 / 1.00 / 8/8 / W=0` [0.74–0.89] | `0.89 / 1.00 / 8/8 / W=0` [0.74–0.89] | `0.22 / 0.22 / 1/8 / W=0` [0.22–0.40] | `0.82 / 0.93 / 7/8 / W=0` [0.82–0.89] |
+| **5** (`G=8, k=4`) | PCMCI+: `0.83 / 0.91 / 5/6 / W=0` [0.83–0.83] | `0.75 / 1.00 / 6/6 / W=0` [0.75–0.75] | `0.57 / 1.00 / 6/6 / W=0` [0.57–0.60] | `0.67 / 1.00 / 6/6 / W=0` [0.63–0.71] | `0.57 / 1.00 / 6/6 / W=0` [0.57–0.60] | `0.50 / 0.50 / 2/6 / W=0` [0.50–0.50] | `0.75 / 1.00 / 6/6 / W=0` [0.75–0.75] |
+| **6** (`G=6, k=3`) | PCMCI+: `0.75 / 1.00 / 3/3 / W=0` [0.57–0.86] | `0.67 / 1.00 / 3/3 / W=0` [0.60–0.67] | `0.67 / 1.00 / 3/3 / W=0` [0.55–0.67] | `0.67 / 1.00 / 3/3 / W=0` [0.60–0.67] | `0.67 / 1.00 / 3/3 / W=0` [0.55–0.67] | `0.67 / 0.80 / 2/3 / W=0` [0.67–0.67] | `0.67 / 1.00 / 3/3 / W=0` [0.67–0.67] |
+| **7** (`G=6, k=3`) | PCMCI+: `0.77 / 0.91 / 5/6 / W=0` [0.71–0.83] | `0.67 / 0.92 / 6/6 / W=1` [0.59–0.67] | `0.57 / 0.92 / 6/6 / W=1` [0.53–0.60] | `0.67 / 0.92 / 6/6 / W=1` [0.59–0.67] | `0.57 / 0.92 / 6/6 / W=1` [0.53–0.60] | `0.25 / 0.29 / 1/6 / W=0` [0.25–0.25] | `0.67 / 0.92 / 6/6 / W=1` [0.62–0.67] |
+| **8** (`G=7, k=4`) | PCMCI+: `0.76 / 0.76 / 8/13 / W=0` [0.67–0.76] | `0.77 / 0.87 / 10/13 / W=0` [0.71–0.85] | `0.69 / 0.92 / 12/13 / W=1` [0.67–0.77] | `0.71 / 0.87 / 10/13 / W=0` [0.71–0.83] | `0.65 / 0.92 / 12/13 / W=1` [0.61–0.71] | `0.00 / 0.00 / 0/13 / W=0` [0.00–0.00] | `0.74 / 0.87 / 10/13 / W=0` [0.69–0.86] |
+| **8 (`tau_max=5`)** (`G=7, k=4`) | PCMCI+: `0.82 / 0.82 / 9/13 / W=0` [0.73–0.82] | `0.79 / 0.92 / 11/13 / W=0` [0.71–0.81] | `0.63 / 0.96 / 12/13 / W=0` [0.58–0.69] | `0.67 / 0.92 / 11/13 / W=0` [0.63–0.73] | `0.62 / 0.96 / 12/13 / W=0` [0.56–0.67] | `0.00 / 0.00 / 0/13 / W=0` [0.00–0.00] | `0.73 / 0.92 / 11/13 / W=0` [0.67–0.79] |
+
+### Per-Preset Verdict Against the Fair Stage-1 Single-Method Baseline
+
+- **Step `1`:** Majority ties fair baseline (`0.75` vs `PC` `0.75`, both `3/5, W=0`).
+- **Step `2`:** Does not beat fair baseline (Majority `0.77`, Pipeline `0.83` vs `VAR-LiNGAM` `1.00`).
+- **Step `2b`:** Majority trails fair baseline (`0.62` vs `PCMCI+` `0.83`), but `Intersection` beats it (`1.00 / 1.00 / 5/5 / W=0`).
+- **Step `3a`:** Does not beat fair baseline (Majority `0.67`, Intersection `0.80` vs `PCMCI+` `0.86`).
+- **Step `3b`:** Does not beat fair baseline (Majority `0.67`, Pipeline `0.71` vs `PCMCI+` `1.00`).
+- **Step `3b-strong`:** Does not beat fair baseline (Majority `0.62`, Intersection `0.75` vs `PCMCI+` `1.00`).
+- **Step `4`:** Does not beat fair baseline strictly (Majority `0.75` vs `PCMCI+` `0.83`), though Majority gets `6/6` recall and `1.00` lenient F1 vs `PCMCI+`'s `5/6` (missing `v → T`).
+- **Step `4b`:** Does not beat fair baseline (Majority `0.78`, Pipeline `0.82` vs `PCMCI+` `0.86`), though Pipeline reaches `7/7, W=0`.
+- **Step `4b-hidden`:** Majority ties fair baseline (`0.86` vs `VAR-LiNGAM` `0.86`, both `3/3, W=0`).
+- **Step `4c`:** Does not beat fair baseline (Majority `0.58` vs `PCMCI+` `0.88`, both `7/8, W=0`, extra shared chains).
+- **Step `4d` (default lags):** Majority beats fair baseline (`0.83` vs `SINDy` `0.80`, `Δ=+0.03`); `Pipeline` reaches `0.92`.
+- **Step `4d` (`tau_max=5`, fixed VAR(5)):** Majority beats fair baseline (`0.86` vs `SINDy` `0.80`, `Δ=+0.06`, `6/6, W=0`).
+- **Step `4e-nonlin`:** Does not beat fair baseline (Majority `0.89` vs `VAR-LiNGAM` `1.00`, both `8/8, W=0`, incl. `h → T`).
+- **Step `5`:** Does not beat fair baseline strictly (Majority `0.75` vs `PCMCI+` `0.83`), though Majority gets `6/6` vs `5/6`.
+- **Step `6`:** Does not beat fair baseline (Majority `0.67` vs `PCMCI+` `0.75`, both `3/3, W=0`).
+- **Step `7`:** Does not beat fair baseline (Majority `0.67` vs `PCMCI+` `0.77`, `6/6` vs `5/6`).
+- **Step `8` (default lags):** Majority beats fair baseline (`0.77` vs `PCMCI+` `0.76`, `Δ=+0.01`, `10/13` vs `8/13`, `W=0`).
+- **Step `8` (`tau_max=5`, fixed VAR(5)):** Does not beat fair baseline strictly (Majority `0.79` vs `PCMCI+` `0.82`), though Majority still leads on recall (`11/13` vs `9/13`) and lenient F1 (`0.92` vs `0.82`, `W=0`).
+
+### Key Methodological Diagnostics
+
+- `[Result]` **Lag-controlled `tau_max = 5` on `4d` and `8` — which wins came from the lag setting:**
+  - On **Step `8`**, the default-lag strict-F1 win of Majority (`0.77` vs `PCMCI+` `0.76`) **came from the lag handicap** (`tau_max = 3 < d = 4`). Giving every method `tau_max = 5` (with fixed VAR(5) Granger, no BIC) lifts `PCMCI+` from `0.76 → 0.82` (`9/13, W=0`), overtaking Majority (`0.79 / 0.92 / 11/13 / W=0`).
+  - On **Step `4d`**, `Pipeline`'s default-lag `0.92` came partly from BIC lag selection / lag-2 `VAR-LiNGAM` sparsity (it drops to `0.80` at uniform `tau_max = 5`), whereas **Majority's win over the fair baseline is genuine and widens** (`0.83 → 0.86 / 1.00 / 6/6 / W=0` vs `SINDy` `0.80`).
+- `[Result]` **Step `1`, `k = 3 = 0.00` root cause & fix:** On Step 1 (Gaussian noise), Stage 1 frequencies were: `PC` (`v→T: 1.00, w→T: 1.00, T→y: 1.00`; undecided `v_ref—v: 1.00, u—w: 1.00`), `FCI` (`T→y: 1.00`; undecided `v_ref—v, u—w, v—T, w—T: 1.00`), `GES` (same as `PC`), and `DirectLiNGAM` (`v_ref→v: 0.45 / v→v_ref: 0.55`, `u→w: 0.55 / w→u: 0.45`, `v→T: 0.45 / T→v: 0.50`, `w→T: 0.50 / T→w: 0.45`, `T→y: 0.50 / y→T: 0.50`). Because Gaussian noise makes `DirectLiNGAM` flip directions 50/50 while detecting **95–100 % pair adjacency**, checking only single-direction `f_dir >= 0.60` dropped the entire `Noise shape` group to zero edges. Tracking exact pair-adjacency stability `freq_pair` (marking stable pairs with unstable direction as `undecided` instead of dropping them) fixes `k = 3` from `0.00` to `0.75 / 0.75 / 3/5 / W=0` (covered by a regression test in `tests/test_part_b_ensemble.py`).
+- `[Interpretation]` **Honest conclusion vs the fair oracle baseline:** When a single method is given the same 20-seed stability filter *and* you already know which method fits the preset (the winner switches among `PC`, `PCMCI+`, `VAR-LiNGAM`, and `SINDy`), that oracle usually beats Majority on strict F1 because heterogeneous groups share indirect chains (`F1 lenient` stays `0.91–1.00` on 12/18 rows). Majority's practical value is avoiding single-method blind spots (e.g. `PCMCI+` missing `v → T` on Steps `4, 5, 7, 8`; `SINDy`/`DYNOTEARS` missing `h → T` on `4e-nonlin`) with zero wrong arrows (`W = 0`) on 13 of 18 rows.
+

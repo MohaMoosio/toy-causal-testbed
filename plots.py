@@ -2288,6 +2288,7 @@ def plot_ensemble_matrix(
         )
 
     rule_lbl_map = {
+        "majority_groups": f"Majority of groups (k=⌈{G}/2⌉={ens_res.k_groups} / {G})",
         "at_least_k": f"At least k={ens_res.k_groups} / {G} groups",
         "intersection": f"Intersection ({G} / {G} groups)",
         "union": f"Union (≥ 1 / {G} groups)",
@@ -2437,7 +2438,7 @@ def plot_ensemble_f1_vs_k(
     y_range = [-0.04, 1.13] if (has_truth and f1_vs_k_df["f1_strict"].notna().any()) else None
 
     sub_html = _matrix_subtitle_html(
-        f"For explanation only — do not tune k on ground truth (default k = 2 fixed before seeing scores; G = {G} active groups)",
+        f"For explanation only — do not tune k on ground truth (default: majority k = ⌈G/2⌉, fixed by reasoning; G = {G} active groups)",
         font_px=11.5,
     )
     fig.update_layout(

@@ -34,9 +34,17 @@ def run_granger_var(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         model = VAR(df_obs)
-        order_res = model.select_order(maxlags=maxlags)
-        lag_order = int(order_res.selected_orders.get(cfg["ic"], 1))
-        lag_order = max(1, min(lag_order, maxlags))
+        if cfg.get("fixed_lag") is not None:
+            lag_order = max(1, int(cfg["fixed_lag"]))
+            lag_lbl = f"fixed lag {lag_order}"
+        elif not cfg.get("ic"):
+            lag_order = maxlags
+            lag_lbl = f"fixed lag {lag_order}"
+        else:
+            order_res = model.select_order(maxlags=maxlags)
+            lag_order = int(order_res.selected_orders.get(cfg["ic"], 1))
+            lag_order = max(1, min(lag_order, maxlags))
+            lag_lbl = f"chosen by {str(cfg['ic']).upper()}"
         fitted = model.fit(lag_order)
 
     pairs: List[Tuple[int, int]] = []
@@ -99,7 +107,7 @@ def run_granger_var(
         lag_info=lag_info,
         weights=lag1_weights,
         notes=(
-            f"Multivariate VAR({lag_order}) chosen by {cfg['ic'].upper()}, "
+            f"Multivariate VAR({lag_order}) ({lag_lbl}), "
             f"Wald F-test alpha={cfg['alpha']} ({cfg['correction']})."
         ),
         extra={
