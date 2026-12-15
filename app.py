@@ -171,13 +171,118 @@ st.markdown(
             font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
             color: {COLORS['truth']};
         }}
+        header[data-testid="stHeader"] {{
+            background: transparent !important;
+            height: 0 !important;
+            min-height: 0 !important;
+            overflow: visible !important;
+            pointer-events: none;
+        }}
+        header[data-testid="stHeader"] button {{
+            pointer-events: auto;
+        }}
+        [data-testid="stToolbar"],
+        [data-testid="stDecoration"],
+        [data-testid="stAppDeployButton"] {{
+            display: none !important;
+        }}
         .block-container {{
-            padding-top: 1.15rem;
+            padding-top: 1.35rem !important;
+            padding-left: 2.25rem !important;
+            padding-right: 2.25rem !important;
             padding-bottom: 2rem;
         }}
         section[data-testid="stSidebar"] {{
             min-width: 320px !important;
             width: 320px !important;
+        }}
+        section[data-testid="stSidebar"] > div:first-child {{
+            padding-top: 1.1rem !important;
+        }}
+        /* Compact single-row horizontally scrolling pill tabs for workspaces */
+        .st-key-ws_pill_strip {{
+            display: flex !important;
+            flex-direction: row !important;
+            flex-wrap: nowrap !important;
+            align-items: center !important;
+            gap: 6px !important;
+            background: #F8FAFD;
+            border: 1px solid #E2E8F0;
+            border-radius: 10px;
+            padding: 5px 8px !important;
+            overflow-x: auto !important;
+            overflow-y: hidden !important;
+            scrollbar-width: thin;
+            scrollbar-color: #CBD5E1 transparent;
+            max-width: 100%;
+        }}
+        .st-key-ws_pill_strip::-webkit-scrollbar {{
+            height: 6px;
+        }}
+        .st-key-ws_pill_strip::-webkit-scrollbar-track {{
+            background: transparent;
+        }}
+        .st-key-ws_pill_strip::-webkit-scrollbar-thumb {{
+            background: #CBD5E1;
+            border-radius: 999px;
+        }}
+        .st-key-ws_pill_strip > div {{
+            flex: 0 0 auto !important;
+            width: auto !important;
+            min-width: 0 !important;
+            max-width: none !important;
+        }}
+        .st-key-ws_pill_strip [data-testid="stPopover"],
+        .st-key-ws_pill_strip [data-testid="stPopover"] > div,
+        .st-key-ws_pill_strip [data-testid="stButton"] {{
+            width: auto !important;
+            display: inline-flex !important;
+        }}
+        .st-key-ws_pill_strip button {{
+            width: auto !important;
+            border-radius: 999px !important;
+            padding: 0.20rem 0.72rem !important;
+            min-height: 30px !important;
+            height: 30px !important;
+            font-size: 0.84rem !important;
+            line-height: 1.2 !important;
+            white-space: nowrap !important;
+            box-shadow: none !important;
+        }}
+        .st-key-ws_pill_strip [data-testid="stPopover"] span[data-testid="stIconMaterial"],
+        .st-key-ws_pill_strip [data-testid="stPopover"] svg {{
+            display: none !important;
+        }}
+        /* Separate right-aligned compact toolbar actions (distinct from workspace pills) */
+        .st-key-ws_actions_bar {{
+            display: flex !important;
+            flex-direction: row !important;
+            flex-wrap: nowrap !important;
+            align-items: center !important;
+            justify-content: flex-end !important;
+            gap: 6px !important;
+            padding: 3px 0 !important;
+        }}
+        .st-key-ws_actions_bar > div {{
+            flex: 0 0 auto !important;
+            width: auto !important;
+        }}
+        .st-key-ws_actions_bar button {{
+            width: auto !important;
+            border-radius: 6px !important;
+            padding: 0.22rem 0.58rem !important;
+            min-height: 30px !important;
+            height: 30px !important;
+            font-size: 0.82rem !important;
+            line-height: 1.2 !important;
+            white-space: nowrap !important;
+            color: {COLORS['truth']} !important;
+            border: 1px solid #DCE4F0 !important;
+            background: #FFFFFF !important;
+        }}
+        .st-key-ws_actions_bar button:hover {{
+            background: #EEF4FC !important;
+            border-color: {COLORS['found']} !important;
         }}
         .wf-strip {{
             display: flex;
@@ -723,129 +828,126 @@ def _render_empty_simulate_cta(ws: Workspace, message: str, key_suffix: str) -> 
 
 
 def _render_workspace_tab_bar(workspaces: Dict[str, Workspace], active_id: str) -> None:
-    """Browser-like top workspace tab strip with status dots, ⋯ menus, +, From CSV, Save/Load (Part 2.2)."""
+    """Compact single-row horizontally scrolling pill tabs + separate right-aligned action toolbar."""
     ws_ids = list(workspaces.keys())
 
-    def _render_util_buttons(col_plus: Any, col_csv: Any, col_save: Any) -> None:
-        if col_plus.button(
-            "➕",
-            width="stretch",
-            key="ws_tab_add_btn",
-            help="Create a new empty workspace (Step 2)",
-        ):
-            new_ws = create_workspace(step_id="2", existing_names=[w.name for w in workspaces.values()])
-            workspaces[new_ws.ws_id] = new_ws
-            _sync_widget_keys_from_workspace(new_ws, overwrite=True)
-            _request_active_workspace(new_ws.ws_id)
-            st.rerun()
+    # Two distinct zones on one compact row: scrollable pill tabs (left) | utility toolbar (right)
+    col_tabs, col_actions = st.columns([3.35, 1.65], gap="small", vertical_alignment="center")
 
-        if col_csv.button(
-            "📄 From CSV",
-            width="stretch",
-            key="ws_tab_csv_btn",
-            help="Load a real CSV dataset (from upload or data/) into a new workspace",
-        ):
-            st.session_state["csv_wizard_open"] = not bool(st.session_state.get("csv_wizard_open", False))
-            st.rerun()
+    with col_tabs:
+        with st.container(horizontal=True, wrap=False, gap="small", key="ws_pill_strip"):
+            for wid in ws_ids:
+                w = workspaces[wid]
+                dot, _, state_lbl = workspace_status_dot(w)
+                is_act = (wid == active_id)
+                short_name = truncate_tab_name(w.name, max_chars=18)
+                tip = f"{w.name} [{state_lbl}] — {w.settings_summary()}"
 
-        with col_save.popover("💾 Save / Load", use_container_width=True):
-            set_name = st.text_input("Save set name", value="session", key="ws_save_set_name")
-            if st.button("Save all workspaces", width="stretch", key="ws_tab_save_all_btn"):
-                saved_path = save_workspaces(list(workspaces.values()), set_name=set_name or "session")
-                st.success(f"Saved {len(workspaces)} workspace(s) to `{saved_path.name}`.")
-            st.divider()
-            saved_sets = list_saved_workspace_sets()
-            if saved_sets:
-                if st.session_state.get("ws_load_set_idx", 0) >= len(saved_sets):
-                    st.session_state["ws_load_set_idx"] = 0
-                chosen_idx = st.selectbox(
-                    "Saved workspace sets",
-                    options=list(range(len(saved_sets))),
-                    format_func=lambda i: saved_sets[i]["label"],
-                    key="ws_load_set_idx",
-                )
-                if st.button("Load workspaces", width="stretch", key="ws_tab_load_btn"):
-                    loaded = load_workspaces(saved_sets[chosen_idx]["path"], existing_workspaces=workspaces)
-                    for lws in loaded:
-                        workspaces[lws.ws_id] = lws
-                        _sync_widget_keys_from_workspace(lws, overwrite=True)
-                    if loaded:
-                        _request_active_workspace(loaded[0].ws_id)
+                if is_act:
+                    # Active tab: single highlighted pill with "⋯" menu inside the pill
+                    with st.popover(
+                        f"{dot} {short_name}  ⋯",
+                        type="primary",
+                        width="content",
+                        help=f"{tip} · Click for Rename / Duplicate / Delete",
+                        key=f"ws_tab_active_{wid}",
+                    ):
+                        st.caption(f"**{w.name}**  \n{w.settings_summary()}  \nCreated {w.created_at}")
+                        new_nm = st.text_input("Rename workspace", value=w.name, key=f"ws_tab_rename_in_{wid}")
+                        if st.button("Save name", type="primary", width="stretch", key=f"ws_tab_rename_save_{wid}"):
+                            rename_workspace(workspaces, wid, new_nm)
+                            st.rerun()
+                        c_dup, c_del = st.columns(2)
+                        if c_dup.button(
+                            "📋 Duplicate",
+                            width="stretch",
+                            key=f"ws_tab_dup_{wid}",
+                            help="Copy settings only (no results)",
+                        ):
+                            dup = duplicate_workspace(w, existing_names=[x.name for x in workspaces.values()])
+                            workspaces[dup.ws_id] = dup
+                            _sync_widget_keys_from_workspace(dup, overwrite=True)
+                            _request_active_workspace(dup.ws_id)
+                            st.rerun()
+                        if c_del.button("🗑️ Delete", width="stretch", key=f"ws_tab_del_{wid}"):
+                            st.session_state["confirm_delete_ws"] = wid
+                            st.rerun()
+                else:
+                    # Inactive tab: clean compact pill only (no ⋯ box)
+                    if st.button(
+                        f"{dot} {short_name}",
+                        type="secondary",
+                        width="content",
+                        key=f"ws_tab_btn_{wid}",
+                        help=tip,
+                    ):
+                        _request_active_workspace(wid)
                         st.rerun()
-            else:
-                st.caption("No saved workspace sets in `workspaces/` yet.")
 
-    def _render_single_tab(col_btn: Any, col_menu: Any, wid: str) -> None:
-        w = workspaces[wid]
-        dot, _, state_lbl = workspace_status_dot(w)
-        is_act = (wid == active_id)
-        short_name = truncate_tab_name(w.name, max_chars=21)
-        tip = f"{w.name} [{state_lbl}] — {w.settings_summary()}"
-        if col_btn.button(
-            f"{dot} {short_name}",
-            type="primary" if is_act else "secondary",
-            width="stretch",
-            key=f"ws_tab_btn_{wid}",
-            help=tip,
+    with col_actions:
+        with st.container(
+            horizontal=True,
+            wrap=False,
+            horizontal_alignment="right",
+            gap="small",
+            key="ws_actions_bar",
         ):
-            if not is_act:
-                _request_active_workspace(wid)
-                st.rerun()
-        with col_menu.popover("⋯", help=f"Rename, duplicate, or delete '{w.name}'", use_container_width=True):
-            st.caption(f"**{w.name}**  \n{w.settings_summary()}  \nCreated {w.created_at}")
-            new_nm = st.text_input("Rename workspace", value=w.name, key=f"ws_tab_rename_in_{wid}")
-            if st.button("Save name", type="primary", width="stretch", key=f"ws_tab_rename_save_{wid}"):
-                rename_workspace(workspaces, wid, new_nm)
-                st.rerun()
-            c_dup, c_del = st.columns(2)
-            if c_dup.button("📋 Duplicate", width="stretch", key=f"ws_tab_dup_{wid}", help="Copy settings only (no results)"):
-                dup = duplicate_workspace(w, existing_names=[x.name for x in workspaces.values()])
-                workspaces[dup.ws_id] = dup
-                _sync_widget_keys_from_workspace(dup, overwrite=True)
-                _request_active_workspace(dup.ws_id)
-                st.rerun()
-            if c_del.button("🗑️ Delete", width="stretch", key=f"ws_tab_del_{wid}"):
-                st.session_state["confirm_delete_ws"] = wid
+            if st.button(
+                "+ New",
+                type="tertiary",
+                width="content",
+                key="ws_tab_add_btn",
+                help="Create a new empty workspace (Step 2)",
+            ):
+                new_ws = create_workspace(step_id="2", existing_names=[w.name for w in workspaces.values()])
+                workspaces[new_ws.ws_id] = new_ws
+                _sync_widget_keys_from_workspace(new_ws, overwrite=True)
+                _request_active_workspace(new_ws.ws_id)
                 st.rerun()
 
-    # Wrap cleanly in rows of up to 3 tabs so 1, 3, or 8 workspaces never overlap at 1280x720
-    with st.container(border=True):
-        per_row = 3
-        chunks = [ws_ids[i : i + per_row] for i in range(0, len(ws_ids), per_row)]
-        utils_placed = False
-        for row_idx, chunk in enumerate(chunks):
-            is_last = (row_idx == len(chunks) - 1)
-            if is_last and len(chunk) <= 2:
-                # Place +, From CSV, Save/Load inline on the same row
-                specs: List[float] = []
-                for _ in chunk:
-                    specs.extend([3.3, 0.65])
-                if len(chunk) == 1:
-                    specs.append(1.8)  # subtle spacer
-                specs.extend([0.65, 1.45, 1.65])
-                cols = st.columns(specs, gap="small")
-                pos = 0
-                for wid in chunk:
-                    _render_single_tab(cols[pos], cols[pos + 1], wid)
-                    pos += 2
-                if len(chunk) == 1:
-                    pos += 1
-                _render_util_buttons(cols[pos], cols[pos + 1], cols[pos + 2])
-                utils_placed = True
-            else:
-                specs = []
-                for _ in range(per_row):
-                    specs.extend([3.3, 0.65])
-                cols = st.columns(specs, gap="small")
-                for idx_w, wid in enumerate(chunk):
-                    _render_single_tab(cols[2 * idx_w], cols[2 * idx_w + 1], wid)
+            if st.button(
+                "📄 CSV",
+                type="tertiary",
+                width="content",
+                key="ws_tab_csv_btn",
+                help="Load a real CSV dataset (From CSV) into a new workspace",
+            ):
+                st.session_state["csv_wizard_open"] = not bool(st.session_state.get("csv_wizard_open", False))
+                st.rerun()
 
-        if not utils_placed:
-            u_cols = st.columns([4.8, 0.75, 1.55, 1.75], gap="small")
-            u_cols[0].caption(f"{len(ws_ids)} open workspaces · hover any tab for full name · click ⋯ for actions")
-            _render_util_buttons(u_cols[1], u_cols[2], u_cols[3])
+            with st.popover(
+                "💾 Save / Load",
+                type="tertiary",
+                width="content",
+                help="Save all open workspaces or load a saved set",
+            ):
+                set_name = st.text_input("Save set name", value="session", key="ws_save_set_name")
+                if st.button("Save all workspaces", width="stretch", key="ws_tab_save_all_btn"):
+                    saved_path = save_workspaces(list(workspaces.values()), set_name=set_name or "session")
+                    st.success(f"Saved {len(workspaces)} workspace(s) to `{saved_path.name}`.")
+                st.divider()
+                saved_sets = list_saved_workspace_sets()
+                if saved_sets:
+                    if st.session_state.get("ws_load_set_idx", 0) >= len(saved_sets):
+                        st.session_state["ws_load_set_idx"] = 0
+                    chosen_idx = st.selectbox(
+                        "Saved workspace sets",
+                        options=list(range(len(saved_sets))),
+                        format_func=lambda i: saved_sets[i]["label"],
+                        key="ws_load_set_idx",
+                    )
+                    if st.button("Load workspaces", width="stretch", key="ws_tab_load_btn"):
+                        loaded = load_workspaces(saved_sets[chosen_idx]["path"], existing_workspaces=workspaces)
+                        for lws in loaded:
+                            workspaces[lws.ws_id] = lws
+                            _sync_widget_keys_from_workspace(lws, overwrite=True)
+                        if loaded:
+                            _request_active_workspace(loaded[0].ws_id)
+                            st.rerun()
+                else:
+                    st.caption("No saved workspace sets in `workspaces/` yet.")
 
-    # Clear delete confirmation banner directly below the tab strip (never hidden inside a closed popover)
+    # Clear delete confirmation banner directly below the tab strip
     del_target = st.session_state.get("confirm_delete_ws")
     if del_target in workspaces:
         w_del = workspaces[del_target]
@@ -1241,17 +1343,17 @@ else:
         st.divider()
         st.markdown("## 🧪 Methods")
 
-        # Compact quick-select controls (★ Recommended for this step + Clear)
+        # Compact quick-select controls (★ Recommended + Clear)
         rec_list = recommended_methods_for_workspace(ws)
         rec_set = set(rec_list)
-        qb1, qb2 = st.columns([2.2, 0.9], gap="small")
+        qb1, qb2 = st.columns([1.85, 1.0], gap="small")
         if qb1.button(
-            "★ Recommended for this step",
+            "★ Recommended",
             disabled=(len(rec_list) == 0),
             width="stretch",
             key=_ws_key(active_id, "btn_rec_methods"),
             help=(
-                "Tick the recommended discovery methods for this step."
+                "Tick the recommended discovery methods for this step preset."
                 if rec_list
                 else "No preset recommendations for custom CSV datasets."
             ),

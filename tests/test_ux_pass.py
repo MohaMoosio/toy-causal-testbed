@@ -75,6 +75,7 @@ def test_status_dots_truncation_and_toast():
     long_name = "Step 4 — Close the controller loop with a very long custom title"
     short = truncate_tab_name(long_name, max_chars=20)
     assert len(short) <= 20 and short.endswith("…")
+    assert truncate_tab_name("Step 2 — Add time (8)", max_chars=18).endswith("(8)")
     assert truncate_tab_name("Step 2", max_chars=20) == "Step 2"
 
     assert format_run_toast([("Granger", 0.12), ("PCMCI+", 1.49)]) == "Done: Granger 0.1 s · PCMCI+ 1.5 s"

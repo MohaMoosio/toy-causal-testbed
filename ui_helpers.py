@@ -127,10 +127,17 @@ def workspace_status_dot(ws: Workspace) -> Tuple[str, str, str]:
 
 
 def truncate_tab_name(name: str, max_chars: int = 20) -> str:
-    """Truncate long workspace names with an ellipsis (full name always shown in tooltip)."""
+    """Truncate long workspace names with an ellipsis while preserving trailing ' (k)' / ' (copy)' tags."""
+    import re
+
     clean = name.strip()
     if len(clean) <= max_chars:
         return clean
+    m = re.search(r"(\s*\([^()]{1,10}\))$", clean)
+    if m and len(m.group(1)) + 5 < max_chars:
+        suf = m.group(1)
+        head_len = max_chars - len(suf) - 1
+        return clean[: max(3, head_len)].rstrip() + "…" + suf
     return clean[: max(4, max_chars - 1)].rstrip() + "…"
 
 
