@@ -31,6 +31,101 @@ def run_granger_var(
     n = len(variables)
     t0 = time.perf_counter()
 
+    # Optional Cascade regressor restriction: fit per-target OLS using only self-lags + candidate lags
+    cand_links = cfg.get("candidate_links")
+    if cand_links is not None:
+        from scipy import stats as _stats
+
+        var_idx = {v: i for i, v in enumerate(variables)}
+        X = df_obs.to_numpy(dtype=float)
+        T = X.shape[0]
+        p = int(cfg["fixed_lag"]) if cfg.get("fixed_lag") is not None else maxlags
+        p = max(1, min(p, max(1, T - 20)))
+        adj = np.zeros((n, n), dtype=int)
+        undec = np.zeros((n, n), dtype=int)
+        weights = np.zeros((n, n), dtype=float)
+        lag_info: Dict[Tuple[str, str], List[int]] = {}
+
+        # Group allowed lagged causes per target j
+        cands_by_tgt: Dict[int, Dict[int, List[int]]] = {j: {} for j in range(n)}
+        for src, dst, lg in cand_links:
+            lg_i = int(lg)
+            if src == dst or src not in var_idx or dst not in var_idx or lg_i < 1 or lg_i > p:
+                continue
+            cands_by_tgt[var_idx[dst]].setdefault(var_idx[src], []).append(lg_i)
+        for j in cands_by_tgt:
+            for si in cands_by_tgt[j]:
+                cands_by_tgt[j][si] = sorted(set(cands_by_tgt[j][si]))
+
+        pairs_r: List[Tuple[int, int]] = []
+        pvals_r: List[float] = []
+        n_eff = T - p
+        if n_eff > 15:
+            for j in range(n):
+                if not cands_by_tgt[j]:
+                    continue
+                y_t = X[p:, j]
+                cols = [np.ones(n_eff, dtype=float)]
+                col_owner: List[int] = [-1]
+                # Keep all self-lags 1..p
+                for lg in range(1, p + 1):
+                    cols.append(X[p - lg : T - lg, j])
+                    col_owner.append(j)
+                for si, lgs in cands_by_tgt[j].items():
+                    for lg in lgs:
+                        cols.append(X[p - lg : T - lg, si])
+                        col_owner.append(si)
+                Z_full = np.column_stack(cols)
+                k_full = Z_full.shape[1]
+                df2 = n_eff - k_full
+                if df2 <= 2:
+                    continue
+                beta_u, _, _, _ = np.linalg.lstsq(Z_full, y_t, rcond=None)
+                rss_u = float(np.sum((y_t - Z_full @ beta_u) ** 2))
+                for si, lgs in cands_by_tgt[j].items():
+                    keep_cols = [c_i for c_i, own in enumerate(col_owner) if own != si]
+                    Z_red = Z_full[:, keep_cols]
+                    beta_r, _, _, _ = np.linalg.lstsq(Z_red, y_t, rcond=None)
+                    rss_r = float(np.sum((y_t - Z_red @ beta_r) ** 2))
+                    q = len(lgs)
+                    if rss_u <= 1e-15:
+                        pv = 0.0 if rss_r > 1e-12 else 1.0
+                    else:
+                        f_val = max(0.0, (rss_r - rss_u) / q) / (rss_u / df2)
+                        pv = float(_stats.f.sf(f_val, q, df2))
+                    pairs_r.append((si, j))
+                    pvals_r.append(pv if np.isfinite(pv) else 1.0)
+                    si_coefs = [abs(beta_u[c_i]) for c_i, own in enumerate(col_owner) if own == si]
+                    weights[si, j] = max(si_coefs) if si_coefs else 0.0
+                    lag_info[(variables[si], variables[j])] = list(lgs)
+
+        if pairs_r:
+            reject_r, _, _, _ = multipletests(pvals_r, alpha=alpha, method=cfg["correction"])
+            kept_pairs = set()
+            for (si, j), rej in zip(pairs_r, reject_r):
+                if rej:
+                    adj[si, j] = 1
+                    kept_pairs.add((variables[si], variables[j]))
+            lag_info = {k: v for k, v in lag_info.items() if k in kept_pairs}
+        else:
+            lag_info = {}
+        np.fill_diagonal(adj, 0)
+        return MethodResult(
+            name="Granger",
+            variables=variables,
+            adj=adj,
+            undecided=undec,
+            runtime_sec=time.perf_counter() - t0,
+            status="done",
+            lag_info=lag_info,
+            weights=weights,
+            notes=(
+                f"Restricted Granger OLS (lag≤{p}, {len(pairs_r)} candidate pairs tested, "
+                f"alpha={alpha}, {cfg['correction']})."
+            ),
+            extra={"lag_order": p, "restricted_candidates": True},
+        )
+
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         model = VAR(df_obs)

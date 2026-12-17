@@ -23,7 +23,7 @@ from config import COLORS, STEP_ORDER, SimSwitches
 from scoring import ScoreSummary
 from simulate import SimResult
 from truth import TrueGraphResult, explain_cell
-from ui_helpers import fmt_delta, fmt_pct, fmt_score
+from ui_helpers import fmt_delta, fmt_pct, fmt_runtime, fmt_score
 
 # Fixed production-line coordinates (left to right)
 NODE_POS: Dict[str, Tuple[float, float]] = {
@@ -2456,6 +2456,249 @@ def plot_ensemble_f1_vs_k(
         margin=dict(l=52, r=24, t=82, b=76),
         legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="left", x=0.0),
     )
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Cascade Visualisations: Time Windows, Funnel & Stage Matrices (Part A2)
+# ---------------------------------------------------------------------------
+def plot_cascade_time_windows(
+    df_obs: pd.DataFrame,
+    tf_info: Dict[str, Any],
+    title: str = "Time Filter — Selected Windows",
+    max_points: int = 3000,
+) -> go.Figure:
+    """Plot key signals with shaded selected time windows (and HMM state strip or change points)."""
+    n_tot = len(df_obs)
+    step = max(1, int(np.ceil(n_tot / max(200, int(max_points)))))
+    t_idx = np.arange(0, n_tot, step)
+
+    pref = ["T", "y", "v", "w", "u", "v_ref", "s", "h", "a"]
+    cols = [c for c in pref if c in df_obs.columns] + [c for c in df_obs.columns if c not in pref]
+    cols = cols[:4]
+
+    is_hmm = tf_info.get("kind") == "hmm" and tf_info.get("states") is not None
+    n_rows = len(cols) + (1 if is_hmm else 0)
+    titles = (["HMM decoded state (shaded = kept)"] if is_hmm else []) + [f"Signal: {c}" for c in cols]
+    heights = ([0.18] if is_hmm else []) + [((0.82 if is_hmm else 1.0) / max(1, len(cols)))] * len(cols)
+
+    fig = make_subplots(
+        rows=n_rows,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.06,
+        row_heights=heights,
+        subplot_titles=titles,
+    )
+    palette = [COLORS["found"], COLORS["truth"], "#2E8B57", COLORS["wrong"]]
+    windows = tf_info.get("full_windows") or tf_info.get("windows") or []
+    cps = tf_info.get("change_points") or []
+
+    row_offset = 1
+    if is_hmm:
+        st_arr = np.asarray(tf_info["states"], dtype=int)
+        if len(st_arr) == n_tot:
+            fig.add_trace(
+                go.Scatter(
+                    x=t_idx,
+                    y=st_arr[t_idx],
+                    mode="lines",
+                    line=dict(color=COLORS["truth"], width=1.8, shape="hv"),
+                    name="HMM state",
+                    showlegend=False,
+                ),
+                row=1,
+                col=1,
+            )
+            fig.update_yaxes(dtick=1, title_text="State", row=1, col=1)
+        row_offset = 2
+
+    for idx, c in enumerate(cols):
+        r_i = idx + row_offset
+        vals = df_obs[c].to_numpy(dtype=float)[t_idx]
+        fig.add_trace(
+            go.Scatter(
+                x=t_idx,
+                y=vals,
+                mode="lines",
+                line=dict(color=palette[idx % len(palette)], width=1.5),
+                name=c,
+                showlegend=False,
+            ),
+            row=r_i,
+            col=1,
+        )
+
+    # Shade selected windows across all subplots (cap vrect count if heavily fragmented)
+    for ws_i, we_i in windows[:120]:
+        fig.add_vrect(
+            x0=ws_i,
+            x1=we_i,
+            fillcolor="rgba(30, 100, 200, 0.16)",
+            line_width=0.6,
+            line_color="rgba(30, 100, 200, 0.45)",
+            layer="below",
+        )
+    for cp in cps[:60]:
+        fig.add_vline(
+            x=int(cp),
+            line_dash="dash",
+            line_color=COLORS["wrong"],
+            line_width=1.6,
+        )
+
+    mask = tf_info.get("full_mask") if tf_info.get("full_mask") is not None else tf_info.get("mask")
+    n_kept = int(np.sum(mask)) if mask is not None else 0
+    pct_kept = 100.0 * n_kept / max(1, n_tot)
+    sub_txt = (
+        f"Kept {n_kept} / {n_tot} samples ({pct_kept:.0f} %) across {len(windows)} window(s)"
+        + (f" · {len(cps)} change point(s)" if cps else "")
+        + " · Shaded blue = kept"
+    )
+    sub_html = _matrix_subtitle_html(sub_txt, font_px=11.5)
+    fig.update_layout(
+        title=dict(text=f"<b>{title}</b>{sub_html}", font=dict(size=14.5, color=COLORS["truth"]), y=0.97, yanchor="top"),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=max(290, 95 * len(cols) + (85 if is_hmm else 55)),
+        margin=dict(l=52, r=20, t=78, b=36),
+    )
+    fig.update_xaxes(title_text="Sample index t", row=n_rows, col=1)
+    return fig
+
+
+def plot_cascade_funnel_chart(
+    outcomes: List[Any],
+    has_truth: bool = True,
+    height: int = 260,
+) -> go.Figure:
+    """Bar chart tracking candidate pairs remaining (and true links kept vs lost) per stage."""
+    fig = go.Figure()
+    if not outcomes:
+        return fig
+    labels = ["Start"]
+    pairs_vals = [int(outcomes[0].pairs_in)]
+    bar_cols = ["#94A3B8"]
+    txt_vals = [f"{outcomes[0].pairs_in} pairs"]
+
+    for oc in outcomes:
+        st = oc.stage
+        lbl = f"S{oc.stage_idx}: {st.method}"
+        if st.filter_type == "time":
+            lbl += " (time)"
+            labels.append(lbl)
+            pairs_vals.append(int(oc.pairs_out))
+            bar_cols.append("#60A5FA")
+            txt_vals.append(f"{oc.n_samples_used} rows")
+        else:
+            labels.append(f"{lbl} ({st.role})")
+            pairs_vals.append(int(oc.pairs_out))
+            bar_cols.append("#DC2626" if (has_truth and oc.true_links_lost) else COLORS["found"])
+            lost_s = f" · −{len(oc.true_links_lost)} true!" if (has_truth and oc.true_links_lost) else ""
+            txt_vals.append(f"{oc.pairs_out}{lost_s}")
+
+    fig.add_trace(
+        go.Bar(
+            x=labels,
+            y=pairs_vals,
+            marker_color=bar_cols,
+            text=txt_vals,
+            textposition="outside",
+            cliponaxis=False,
+            textfont=dict(size=11.5, color=COLORS["truth"]),
+        )
+    )
+    sub = _matrix_subtitle_html(
+        "Red bar = at least one true direct arrow dropped at this stage (cannot be recovered downstream)"
+        if has_truth
+        else "Candidate directed pairs surviving after each stage",
+        font_px=11.5,
+    )
+    fig.update_layout(
+        title=dict(text=f"<b>Candidate-Link Funnel Across Stages</b>{sub}", font=dict(size=14.5, color=COLORS["truth"])),
+        yaxis=dict(title="Surviving directed pairs", rangemode="tozero", range=[0, max(1, max(pairs_vals)) * 1.24]),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        height=height,
+        margin=dict(l=48, r=18, t=72, b=42),
+    )
+    return fig
+
+
+def plot_cascade_stage_matrix(
+    outcome: Any,
+    truth: TrueGraphResult,
+    switches: SimSwitches,
+    lost_true_by_stage: Dict[str, str],
+    *,
+    has_truth: bool = True,
+    height: int = 340,
+    focus: bool = False,
+) -> go.Figure:
+    """Adjacency matrix for one cascade stage, highlighting lost true links with bold red borders."""
+    from scoring import build_drawn_only_status_matrix, build_full_status_matrix, score_graph
+
+    st = outcome.stage
+    if has_truth:
+        st_mat = build_full_status_matrix(truth, outcome.adj, outcome.undecided)
+        sc = score_graph(outcome.adj, truth, outcome.undecided)
+        cap = (
+            f"Pairs {outcome.pairs_in}→{outcome.pairs_out} · "
+            f"F={sc.found} W={sc.wrong} C={sc.chain} M={sc.missed} · {fmt_runtime(outcome.runtime_sec)}"
+        )
+    else:
+        st_mat = build_drawn_only_status_matrix(truth.variables, outcome.adj, outcome.undecided)
+        cap = f"Pairs {outcome.pairs_in}→{outcome.pairs_out} · {fmt_runtime(outcome.runtime_sec)}"
+
+    title = f"S{outcome.stage_idx}: {st.method} ({st.role}, α={st.alpha:g})"
+    fig = plot_adjacency_matrix(
+        truth,
+        st_mat,
+        switches,
+        title,
+        cap,
+        method_lag_info=outcome.lag_info,
+        height=height,
+        focus=focus,
+    )
+
+    if has_truth:
+        vars_list = truth.variables
+        v_idx = {v: i for i, v in enumerate(vars_list)}
+        lost_here = set(outcome.true_links_lost)
+        # Highlight true links lost at THIS stage (solid bold red) or earlier (dashed red)
+        for edge_lbl, dropper in lost_true_by_stage.items():
+            if " → " not in edge_lbl:
+                continue
+            src, dst = edge_lbl.split(" → ", 1)
+            if src not in v_idx or dst not in v_idx:
+                continue
+            # Only show on this stage if dropped at <= this stage
+            drop_stage_num = None
+            if dropper.startswith("Stage "):
+                try:
+                    drop_stage_num = int(dropper.split(":")[0].replace("Stage ", "").strip())
+                except ValueError:
+                    drop_stage_num = None
+            if drop_stage_num is not None and drop_stage_num > outcome.stage_idx:
+                continue
+            i, j = v_idx[src], v_idx[dst]
+            is_here = edge_lbl in lost_here
+            fig.add_shape(
+                type="rect",
+                x0=j - 0.47, x1=j + 0.47, y0=i - 0.47, y1=i + 0.47,
+                fillcolor="rgba(220, 38, 38, 0.24)" if is_here else "rgba(220, 38, 38, 0.10)",
+                line=dict(color="#DC2626", width=(3.4 if is_here else 2.2), dash=("solid" if is_here else "dot")),
+                layer="above",
+            )
+            tag_txt = f"✕ S{drop_stage_num}" if drop_stage_num is not None else "✕"
+            fig.add_annotation(
+                x=dst,
+                y=src,
+                text=f"<b>{tag_txt}</b>",
+                showarrow=False,
+                font=dict(size=(11 if focus else 9.5), color="#991B1B"),
+            )
     return fig
 
 

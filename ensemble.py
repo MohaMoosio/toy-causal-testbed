@@ -264,6 +264,13 @@ def extract_method_stabilities_from_sweep(
     return out
 
 
+def _effective_stage1_overrides(ws: Any) -> Dict[str, Any]:
+    eff = dict(ws.method_overrides or {})
+    if getattr(ws, "cascade_config", None):
+        eff["Cascade"] = ws.cascade_config
+    return eff
+
+
 def collect_cached_stabilities(
     ws: Any,
     methods: Sequence[str],
@@ -276,6 +283,7 @@ def collect_cached_stabilities(
     is_csv = getattr(ws, "kind", "toy") == "csv"
     csv_sig = str(getattr(ws, "csv_meta", {}).get("filename", "")) if is_csv else ""
     stage1_cache: Dict[str, MethodStabilityData] = ws.ensemble_results.get("_stage1_cache", {})
+    eff_ov = _effective_stage1_overrides(ws)
 
     # Check if ws.stability_results["latest"] matches our exact Stage 1 spec
     stab_matches: Dict[str, MethodStabilityData] = {}
@@ -292,7 +300,7 @@ def collect_cached_stabilities(
         stab_ov = stab_latest.stamp.get("method_overrides", {}) if isinstance(stab_latest.stamp, dict) else {}
         extracted = extract_method_stabilities_from_sweep(stab_latest, source="cached")
         for m_name, m_data in extracted.items():
-            if stab_ov.get(m_name, {}) == ws.method_overrides.get(m_name, {}):
+            if m_name != "Cascade" and stab_ov.get(m_name, {}) == ws.method_overrides.get(m_name, {}):
                 stab_matches[m_name] = m_data
 
     cached: Dict[str, MethodStabilityData] = {}
@@ -304,7 +312,7 @@ def collect_cached_stabilities(
             resampling,
             seed_list,
             block_len,
-            ws.method_overrides,
+            eff_ov,
             is_csv=is_csv,
             csv_sig=csv_sig,
         )
@@ -332,6 +340,7 @@ def store_stage1_cache(
     is_csv = getattr(ws, "kind", "toy") == "csv"
     csv_sig = str(getattr(ws, "csv_meta", {}).get("filename", "")) if is_csv else ""
     cache = ws.ensemble_results.setdefault("_stage1_cache", {})
+    eff_ov = _effective_stage1_overrides(ws)
     for m_name, m_data in stabilities.items():
         key = stage1_cache_key(
             ws.switches,
@@ -339,7 +348,7 @@ def store_stage1_cache(
             resampling,
             seed_list,
             block_len,
-            ws.method_overrides,
+            eff_ov,
             is_csv=is_csv,
             csv_sig=csv_sig,
         )
@@ -1326,6 +1335,7 @@ def append_ensemble_to_sweep(
     k_groups: int = DEFAULT_PARAMS["ensemble_default_k"],
     group_aware: bool = DEFAULT_PARAMS["ensemble_default_group_aware"],
     group_agg: str = DEFAULT_PARAMS["ensemble_default_group_agg"],
+    group_map: Optional[Dict[str, Optional[str]]] = None,
     has_truth: bool = True,
 ) -> SweepResult:
     """Append 'Ensemble' rows to an existing SweepResult without rerunning base methods.
@@ -1381,7 +1391,7 @@ def append_ensemble_to_sweep(
                 f_und = np.mean([x[1] for x in mats], axis=0)
                 stabs[m_name] = MethodStabilityData(
                     method=m_name,
-                    evidence_group=method_evidence_group(m_name),
+                    evidence_group=group_map[m_name] if (group_map and m_name in group_map) else method_evidence_group(m_name),
                     variables=obs_vars,
                     n_runs=len(mats),
                     freq_dir=f_dir,
@@ -1399,6 +1409,7 @@ def append_ensemble_to_sweep(
                 k_groups=k_groups,
                 group_aware=group_aware,
                 group_agg=group_agg,
+                group_map=group_map,
                 has_truth=has_truth,
                 n_seeds=len(active_seeds),
                 resampling=sweep_res.resampling,

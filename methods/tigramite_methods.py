@@ -6,7 +6,7 @@ import tempfile
 import time
 import warnings
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 # Ensure Numba disk cache uses a short path on Windows before dcor/GPDC import
 os.environ.setdefault("NUMBA_CACHE_DIR", str(Path(tempfile.gettempdir()) / "nb_c"))
@@ -22,6 +22,50 @@ from tigramite.pcmci import PCMCI
 
 from config import METHOD_CONFIG
 from methods import MethodResult
+
+
+def build_tigramite_link_assumptions(
+    variables: List[str],
+    candidate_links: Optional[Iterable[Tuple[str, str, int]]],
+    tau_min: int,
+    tau_max: int,
+) -> Optional[Dict[int, Dict[Tuple[int, int], str]]]:
+    """Convert candidate_links {(src_name, dst_name, lag)} into tigramite link_assumptions.
+
+    Always preserves self-lags (j, -tau): '-?>' so conditioning on a variable's own past
+    stays intact. Omitted cross-variable entries are treated as absent by tigramite.
+    """
+    if candidate_links is None:
+        return None
+    var_idx = {v: i for i, v in enumerate(variables)}
+    n = len(variables)
+    la: Dict[int, Dict[Tuple[int, int], str]] = {j: {} for j in range(n)}
+
+    # Keep all self-lags (tau >= 1)
+    for j in range(n):
+        for tau in range(max(1, tau_min), tau_max + 1):
+            la[j][(j, -tau)] = "-?>"
+
+    contemp_pairs: Set[Tuple[int, int]] = set()
+    for src, dst, lag in candidate_links:
+        if src == dst or src not in var_idx or dst not in var_idx:
+            continue
+        si, di = var_idx[src], var_idx[dst]
+        lg = int(lag)
+        if lg < tau_min or lg > tau_max:
+            continue
+        if lg == 0:
+            a, b = (si, di) if si < di else (di, si)
+            contemp_pairs.add((a, b))
+        else:
+            la[di][(si, -lg)] = "-?>"
+
+    # Contemporaneous links must be symmetric and acyclic in tigramite: use 'o?o' and let
+    # tigramite orient from data (cascade engine enforces strict post-filter monotonicity).
+    for a, b in contemp_pairs:
+        la[b][(a, 0)] = "o?o"
+        la[a][(b, 0)] = "o?o"
+    return la
 
 
 def _parse_tigramite_graph(
@@ -79,6 +123,18 @@ def run_pcmci_plus(
     X = df_obs.to_numpy(dtype=float)
     t0 = time.perf_counter()
 
+    tau_max = max(1, int(cfg["tau_max"]))
+    cand_links = cfg.get("candidate_links")
+    if cand_links is not None and len(cand_links) == 0:
+        n = len(variables)
+        return MethodResult(
+            name="PCMCI+", variables=variables,
+            adj=np.zeros((n, n), dtype=int), undecided=np.zeros((n, n), dtype=int),
+            runtime_sec=time.perf_counter() - t0, status="done",
+            lag_info={}, notes="PCMCI+ (0 candidate links passed in — skipped).",
+        )
+    link_assumptions = build_tigramite_link_assumptions(variables, cand_links, 0, tau_max)
+
     dataframe = pp.DataFrame(X, var_names=variables)
     cond_ind_test = ParCorr(significance="analytic")
     pcmci = PCMCI(dataframe=dataframe, cond_ind_test=cond_ind_test, verbosity=0)
@@ -87,8 +143,9 @@ def run_pcmci_plus(
         warnings.simplefilter("ignore")
         res = pcmci.run_pcmciplus(
             tau_min=0,
-            tau_max=max(1, int(cfg["tau_max"])),
+            tau_max=tau_max,
             pc_alpha=None if cfg["pc_alpha"] is None else float(cfg["pc_alpha"]),
+            link_assumptions=link_assumptions,
         )
 
     adj, undec, lag_info = _parse_tigramite_graph(res["graph"], variables)
@@ -123,6 +180,18 @@ def run_lpcmci(
     X = df_obs.to_numpy(dtype=float)
     t0 = time.perf_counter()
 
+    tau_max = max(1, int(cfg["tau_max"]))
+    cand_links = cfg.get("candidate_links")
+    if cand_links is not None and len(cand_links) == 0:
+        n = len(variables)
+        return MethodResult(
+            name="LPCMCI", variables=variables,
+            adj=np.zeros((n, n), dtype=int), undecided=np.zeros((n, n), dtype=int),
+            runtime_sec=time.perf_counter() - t0, status="done",
+            lag_info={}, notes="LPCMCI (0 candidate links passed in — skipped).",
+        )
+    link_assumptions = build_tigramite_link_assumptions(variables, cand_links, 0, tau_max)
+
     dataframe = pp.DataFrame(X, var_names=variables)
     cond_ind_test = ParCorr(significance="analytic")
     lpcmci = LPCMCI(dataframe=dataframe, cond_ind_test=cond_ind_test, verbosity=0)
@@ -131,8 +200,9 @@ def run_lpcmci(
         warnings.simplefilter("ignore")
         res = lpcmci.run_lpcmci(
             tau_min=0,
-            tau_max=max(1, int(cfg["tau_max"])),
+            tau_max=tau_max,
             pc_alpha=float(cfg["pc_alpha"]),
+            link_assumptions=link_assumptions,
         )
 
     adj, undec, lag_info = _parse_tigramite_graph(res["graph"], variables)
@@ -169,6 +239,18 @@ def run_pcmci_parcorr_matched(
     X = df_obs.to_numpy(dtype=float)[:max_n]
     t0 = time.perf_counter()
 
+    tau_max = max(1, int(cfg["tau_max"]))
+    cand_links = cfg.get("candidate_links")
+    if cand_links is not None and len(cand_links) == 0:
+        n = len(variables)
+        return MethodResult(
+            name="PCMCI+ (ParCorr, matched)", variables=variables,
+            adj=np.zeros((n, n), dtype=int), undecided=np.zeros((n, n), dtype=int),
+            runtime_sec=time.perf_counter() - t0, status="done",
+            lag_info={}, notes="PCMCI+ (ParCorr, matched) (0 candidate links — skipped).",
+        )
+    link_assumptions = build_tigramite_link_assumptions(variables, cand_links, 0, tau_max)
+
     dataframe = pp.DataFrame(X, var_names=variables)
     cond_ind_test = ParCorr(significance="analytic")
     pcmci = PCMCI(dataframe=dataframe, cond_ind_test=cond_ind_test, verbosity=0)
@@ -177,8 +259,9 @@ def run_pcmci_parcorr_matched(
         warnings.simplefilter("ignore")
         res = pcmci.run_pcmciplus(
             tau_min=0,
-            tau_max=max(1, int(cfg["tau_max"])),
+            tau_max=tau_max,
             pc_alpha=float(cfg["pc_alpha"]),
+            link_assumptions=link_assumptions,
         )
 
     adj, undec, lag_info = _parse_tigramite_graph(res["graph"], variables)
@@ -219,6 +302,18 @@ def run_pcmci_cmiknn(
         truncated_note = f" [first {max_n} samples used for STOP gate B runtime budget]"
     t0 = time.perf_counter()
 
+    tau_max = max(1, int(cfg["tau_max"]))
+    cand_links = cfg.get("candidate_links")
+    if cand_links is not None and len(cand_links) == 0:
+        n = len(variables)
+        return MethodResult(
+            name="PCMCI+ (CMIknn)", variables=variables,
+            adj=np.zeros((n, n), dtype=int), undecided=np.zeros((n, n), dtype=int),
+            runtime_sec=time.perf_counter() - t0, status="done",
+            lag_info={}, notes="PCMCI+ (CMIknn) (0 candidate links — skipped).",
+        )
+    link_assumptions = build_tigramite_link_assumptions(variables, cand_links, 0, tau_max)
+
     dataframe = pp.DataFrame(X, var_names=variables)
     cond_ind_test = CMIknn(
         significance="shuffle_test",
@@ -232,8 +327,9 @@ def run_pcmci_cmiknn(
         warnings.simplefilter("ignore")
         res = pcmci.run_pcmciplus(
             tau_min=0,
-            tau_max=max(1, int(cfg["tau_max"])),
+            tau_max=tau_max,
             pc_alpha=float(cfg["pc_alpha"]),
+            link_assumptions=link_assumptions,
         )
 
     adj, undec, lag_info = _parse_tigramite_graph(res["graph"], variables)
@@ -278,6 +374,16 @@ def run_pcmci_classic(
     pcmci = PCMCI(dataframe=dataframe, cond_ind_test=cond_ind_test, verbosity=0)
 
     tau_max = max(1, int(cfg["tau_max"]))
+    cand_links = cfg.get("candidate_links")
+    if cand_links is not None and len(cand_links) == 0:
+        n = len(variables)
+        return MethodResult(
+            name="PCMCI", variables=variables,
+            adj=np.zeros((n, n), dtype=int), undecided=np.zeros((n, n), dtype=int),
+            runtime_sec=time.perf_counter() - t0, status="done",
+            lag_info={}, notes="Classic PCMCI (0 candidate links — skipped).",
+        )
+    link_assumptions = build_tigramite_link_assumptions(variables, cand_links, 1, tau_max)
     pc_alpha = None if cfg.get("pc_alpha") is None else float(cfg["pc_alpha"])
     alpha_level = float(cfg.get("alpha_level", cfg.get("alpha", 0.05)))
 
@@ -288,6 +394,7 @@ def run_pcmci_classic(
             tau_max=tau_max,
             pc_alpha=pc_alpha,
             alpha_level=alpha_level,
+            link_assumptions=link_assumptions,
         )
 
     adj, undec, lag_info = _parse_tigramite_graph(res["graph"], variables)
@@ -358,6 +465,17 @@ def run_pcmci_nonlinear(
         cond_ind_test = GPDC(significance="analytic", gp_params=gp_params)
         used_test = "GPDC"
 
+    cand_links = cfg.get("candidate_links")
+    if cand_links is not None and len(cand_links) == 0:
+        n = len(variables)
+        return MethodResult(
+            name="PCMCI-nonlinear", variables=variables,
+            adj=np.zeros((n, n), dtype=int), undecided=np.zeros((n, n), dtype=int),
+            runtime_sec=time.perf_counter() - t0, status="done",
+            lag_info={}, notes=f"PCMCI-nonlinear ({used_test}) (0 candidate links — skipped).",
+        )
+    link_assumptions = build_tigramite_link_assumptions(variables, cand_links, 1, tau_max)
+
     pcmci = PCMCI(dataframe=dataframe, cond_ind_test=cond_ind_test, verbosity=0)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -366,6 +484,7 @@ def run_pcmci_nonlinear(
             tau_max=tau_max,
             pc_alpha=pc_alpha,
             alpha_level=alpha_level,
+            link_assumptions=link_assumptions,
         )
 
     adj, undec, lag_info = _parse_tigramite_graph(res["graph"], variables)

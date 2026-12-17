@@ -104,16 +104,7 @@ def run_sindy(
     Z = (X_raw - mu) / sd_safe
 
     X_in, Y_next, feat_names, feat_meta = _build_lag_features(Z, variables, tau_max)
-    lib = ps.PolynomialLibrary(degree=degree, include_bias=False)
-    opt = ps.STLSQ(threshold=threshold, alpha=ridge_alpha)
-    model = ps.SINDy(optimizer=opt, feature_library=lib)
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        model.fit(X_in, t=1, x_dot=Y_next, feature_names=feat_names)
-
-    coef_std = np.asarray(model.coefficients(), dtype=float)  # (n_vars, n_terms)
-    term_names = list(model.get_feature_names())
+    cand_links = cfg.get("candidate_links")
 
     adj = np.zeros((n_vars, n_vars), dtype=int)
     undec = np.zeros((n_vars, n_vars), dtype=int)
@@ -123,43 +114,105 @@ def run_sindy(
     equations_raw: Dict[str, str] = {}
     coef_raw_map: Dict[Tuple[str, str, int], float] = {}
 
-    for j, target_name in enumerate(variables):
-        std_terms: List[str] = []
-        raw_terms: List[str] = []
-        edge_lags: Dict[int, set[int]] = {}
-
-        for k, tname in enumerate(term_names):
-            c_val = float(coef_std[j, k])
-            if abs(c_val) <= 1e-12:
+    if cand_links is not None:
+        # Restrict PySINDy library terms per target j to self-lags + candidate (src, lag) links
+        cand_set = {(str(s), str(d), int(l)) for s, d, l in cand_links}
+        for j, target_name in enumerate(variables):
+            keep_idx = [
+                f_i for f_i, (vi, lag) in enumerate(feat_meta)
+                if vi == j or (variables[vi], target_name, lag) in cand_set
+            ]
+            if not keep_idx or len(Y_next) == 0:
+                equations_std[target_name] = f"{target_name}[t+1] = 0.00"
+                equations_raw[target_name] = equations_std[target_name]
                 continue
-            pretty = _pretty_token(tname)
-            std_terms.append(f"{c_val:+.2f}*{pretty}")
+            X_sub = X_in[:, keep_idx]
+            fn_sub = [feat_names[f_i] for f_i in keep_idx]
+            y_sub = Y_next[:, j : j + 1]
+            lib_j = ps.PolynomialLibrary(degree=degree, include_bias=False)
+            opt_j = ps.STLSQ(threshold=threshold, alpha=ridge_alpha)
+            mod_j = ps.SINDy(optimizer=opt_j, feature_library=lib_j)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                mod_j.fit(X_sub, t=1, x_dot=y_sub, feature_names=fn_sub)
+            cj = np.asarray(mod_j.coefficients(), dtype=float)[0]
+            tn_j = list(mod_j.get_feature_names())
+            std_terms: List[str] = []
+            raw_terms: List[str] = []
+            edge_lags: Dict[int, set[int]] = {}
+            for k, tname in enumerate(tn_j):
+                c_val = float(cj[k])
+                if abs(c_val) <= 1e-12:
+                    continue
+                pretty = _pretty_token(tname)
+                std_terms.append(f"{c_val:+.2f}*{pretty}")
+                vl_pairs = _extract_vars_and_lags(tname, var_to_idx)
+                for vi, lag in vl_pairs:
+                    if vi != j:
+                        adj[vi, j] = 1
+                        weights[vi, j] = max(weights[vi, j], abs(c_val))
+                        edge_lags.setdefault(vi, set()).add(lag)
+                if len(vl_pairs) == 1 and "^" not in tname:
+                    vi, lag = vl_pairs[0]
+                    c_raw = c_val * (sd_safe[j] / sd_safe[vi])
+                    coef_raw_map[(target_name, variables[vi], lag)] = float(c_raw)
+                    raw_terms.append(f"{c_raw:+.2f}*{pretty}")
+            for vi, lset in edge_lags.items():
+                lag_info[(variables[vi], target_name)] = sorted(lset)
+            eq_s = " ".join(std_terms) if std_terms else "0.00"
+            equations_std[target_name] = f"{target_name}[t+1] = {eq_s}"
+            equations_raw[target_name] = (
+                f"{target_name}[t+1] = {' '.join(raw_terms) if raw_terms else '0.00'}"
+                if degree == 1
+                else equations_std[target_name] + "  (standardised)"
+            )
+    else:
+        lib = ps.PolynomialLibrary(degree=degree, include_bias=False)
+        opt = ps.STLSQ(threshold=threshold, alpha=ridge_alpha)
+        model = ps.SINDy(optimizer=opt, feature_library=lib)
 
-            # Extract contributing variables and lags for graph extraction
-            vl_pairs = _extract_vars_and_lags(tname, var_to_idx)
-            for vi, lag in vl_pairs:
-                if vi != j:
-                    adj[vi, j] = 1
-                    weights[vi, j] = max(weights[vi, j], abs(c_val))
-                    edge_lags.setdefault(vi, set()).add(lag)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            model.fit(X_in, t=1, x_dot=Y_next, feature_names=feat_names)
 
-            # For pure linear terms (single variable, no power '^'), compute physical-unit coef
-            if len(vl_pairs) == 1 and "^" not in tname:
-                vi, lag = vl_pairs[0]
-                c_raw = c_val * (sd_safe[j] / sd_safe[vi])
-                coef_raw_map[(target_name, variables[vi], lag)] = float(c_raw)
-                raw_terms.append(f"{c_raw:+.2f}*{pretty}")
+        coef_std = np.asarray(model.coefficients(), dtype=float)  # (n_vars, n_terms)
+        term_names = list(model.get_feature_names())
 
-        for vi, lset in edge_lags.items():
-            lag_info[(variables[vi], target_name)] = sorted(lset)
+        for j, target_name in enumerate(variables):
+            std_terms = []
+            raw_terms = []
+            edge_lags = {}
 
-        eq_s = " ".join(std_terms) if std_terms else "0.00"
-        equations_std[target_name] = f"{target_name}[t+1] = {eq_s}"
-        if degree == 1:
-            eq_r = " ".join(raw_terms) if raw_terms else "0.00"
-            equations_raw[target_name] = f"{target_name}[t+1] = {eq_r}"
-        else:
-            equations_raw[target_name] = equations_std[target_name] + "  (standardised)"
+            for k, tname in enumerate(term_names):
+                c_val = float(coef_std[j, k])
+                if abs(c_val) <= 1e-12:
+                    continue
+                pretty = _pretty_token(tname)
+                std_terms.append(f"{c_val:+.2f}*{pretty}")
+
+                vl_pairs = _extract_vars_and_lags(tname, var_to_idx)
+                for vi, lag in vl_pairs:
+                    if vi != j:
+                        adj[vi, j] = 1
+                        weights[vi, j] = max(weights[vi, j], abs(c_val))
+                        edge_lags.setdefault(vi, set()).add(lag)
+
+                if len(vl_pairs) == 1 and "^" not in tname:
+                    vi, lag = vl_pairs[0]
+                    c_raw = c_val * (sd_safe[j] / sd_safe[vi])
+                    coef_raw_map[(target_name, variables[vi], lag)] = float(c_raw)
+                    raw_terms.append(f"{c_raw:+.2f}*{pretty}")
+
+            for vi, lset in edge_lags.items():
+                lag_info[(variables[vi], target_name)] = sorted(lset)
+
+            eq_s = " ".join(std_terms) if std_terms else "0.00"
+            equations_std[target_name] = f"{target_name}[t+1] = {eq_s}"
+            if degree == 1:
+                eq_r = " ".join(raw_terms) if raw_terms else "0.00"
+                equations_raw[target_name] = f"{target_name}[t+1] = {eq_r}"
+            else:
+                equations_raw[target_name] = equations_std[target_name] + "  (standardised)"
 
     np.fill_diagonal(adj, 0)
     np.fill_diagonal(weights, 0.0)

@@ -162,12 +162,14 @@ def workflow_stage_state(
     done_m = ws.done_methods()
     ens_dict = getattr(ws, "ensemble_results", {}) or {}
     has_ens = (ens_dict.get("latest") is not None) or (ens_dict.get("stage1") is not None)
+    has_casc = has_data and (getattr(ws, "cascade_results", {}) or {}).get("latest") is not None
     has_results = (
         has_data
         and (
             len(done_m) > 0
             or ws.bridge_kalman_result is not None
             or ws.rc_live_result is not None
+            or has_casc
         )
     ) or has_ens
 
@@ -273,7 +275,12 @@ def workspace_status_dot(ws: Workspace) -> Tuple[str, str, str]:
         return ("🟢", "#16A34A", "has results")
     if not ws.data_is_fresh():
         return ("⚪", "#94A3B8", "empty")
-    if len(ws.done_methods()) > 0 or ws.bridge_kalman_result is not None or ws.rc_live_result is not None:
+    if (
+        len(ws.done_methods()) > 0
+        or ws.bridge_kalman_result is not None
+        or ws.rc_live_result is not None
+        or (getattr(ws, "cascade_results", {}) or {}).get("latest") is not None
+    ):
         return ("🟢", "#16A34A", "has results")
     return ("🔵", "#1E64C8", "simulated")
 

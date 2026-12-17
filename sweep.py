@@ -299,6 +299,7 @@ def apply_param_value(
             "Event study (twin, simulator only)",
         ):
             overrides.setdefault(m, {})["fdr_alpha"] = a_f
+        overrides.setdefault("Cascade", {})["alpha"] = a_f
     elif param_key == "max_lag":
         lag_i = max(1, int(round(value)))
         overrides.setdefault("Granger", {})["maxlags"] = lag_i
@@ -306,6 +307,7 @@ def apply_param_value(
         for m in ("PCMCI+", "PCMCI", "LPCMCI", "PCMCI+ (ParCorr, matched)", "PCMCI+ (CMIknn)", "ICP", "SINDy", "DYNOTEARS"):
             overrides.setdefault(m, {})["tau_max"] = lag_i
         overrides.setdefault("PCMCI-nonlinear", {})["tau_max"] = min(3, lag_i)
+        overrides.setdefault("Cascade", {})["max_lag"] = lag_i
     elif param_key == "interv_step_size":
         step_f = float(value)
         for m in (

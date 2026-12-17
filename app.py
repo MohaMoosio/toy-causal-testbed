@@ -25,6 +25,26 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from cascade import (
+    CASCADE_PRESETS,
+    CASCADE_PRESET_ORDER,
+    NATIVE_SPEED_GAIN_NOTES,
+    SPLIT_EXPLANATION,
+    TIME_FILTER_METHODS,
+    TOO_LITTLE_DATA_WARNING,
+    CascadeResult,
+    build_cascade_comparison,
+    cascade_data_type,
+    cascade_evidence_group,
+    cascade_flow_label,
+    default_cascade_config,
+    make_cascade_runner,
+    make_stage,
+    reset_cascade_config_and_state,
+    run_cascade,
+    stages_from_config,
+    validate_cascade,
+)
 from config import (
     ALL_VARS,
     COLORS,
@@ -86,6 +106,9 @@ from plots import (
     export_adjacency_grid_png_bytes,
     export_compare_matrices_png_bytes,
     plot_adjacency_matrix,
+    plot_cascade_funnel_chart,
+    plot_cascade_stage_matrix,
+    plot_cascade_time_windows,
     plot_compare_scores_bar,
     plot_compare_variable_timeseries,
     plot_confusion_matrix,
@@ -177,7 +200,7 @@ from workspace import (
 # ---------------------------------------------------------------------------
 NAV_GROUPS: Dict[str, List[str]] = {
     "Understand": ["System", "Data", "How it works", "Why?", "Bridge"],
-    "Results": ["Graphs", "Scores", "Ensemble", "Root cause"],
+    "Results": ["Graphs", "Scores", "Ensemble", "Cascade", "Root cause"],
     "Compare & check": ["Compare", "Sweep", "Stability", "Verify"],
 }
 
@@ -540,6 +563,28 @@ st.markdown(
 # ---------------------------------------------------------------------------
 def _ws_key(ws_id: str, suffix: str) -> str:
     return f"{ws_id}_{suffix}"
+
+
+def _ensure_cascade_cfg(ws: Workspace) -> Dict[str, Any]:
+    """Return ws.cascade_config, initializing the default for the workspace's data type if empty."""
+    if not ws.cascade_config or not isinstance(ws.cascade_config, dict) or not ws.cascade_config.get("stages"):
+        ws.cascade_config = default_cascade_config(is_static=bool(ws.switches.static))
+    return ws.cascade_config
+
+
+def _cascade_is_compatible(ws: Workspace, cfg: Dict[str, Any]) -> bool:
+    stages = stages_from_config(cfg)
+    if not any(s.filter_type == "links" for s in stages):
+        return False
+    if ws.switches.static and cascade_data_type(stages) == "time series":
+        return False
+    return True
+
+
+def _clear_cascade_widget_keys(ws_id: str) -> None:
+    prefix = f"{ws_id}_casc_"
+    for k in [key for key in list(st.session_state.keys()) if str(key).startswith(prefix)]:
+        del st.session_state[k]
 
 
 def _sync_widget_keys_from_workspace(
@@ -3118,6 +3163,12 @@ elif active_tab == "Scores":
 
 
 elif active_tab == "Ensemble":
+    casc_cfg_ens = _ensure_cascade_cfg(ws)
+    casc_grp_ens = cascade_evidence_group(casc_cfg_ens)
+    casc_flow_ens = cascade_flow_label(stages_from_config(casc_cfg_ens))
+    ens_group_map: Dict[str, str | None] = {"Cascade": casc_grp_ens}
+    ens_custom_runners = {"Cascade": make_cascade_runner(casc_cfg_ens, has_truth=ws.has_truth)}
+
     non_base_ens = [m for m in ALL_DISCOVERY_METHODS if not m.startswith("Baseline:")]
     if is_csv_ws:
         non_base_ens = [
@@ -3128,7 +3179,7 @@ elif active_tab == "Ensemble":
         avail_ens_methods = [m for m in non_base_ens if METHOD_DATA_TYPE.get(m) == "i.i.d."]
         default_ens_methods = [m for m in ("PC", "FCI", "GES", "DirectLiNGAM") if m in avail_ens_methods]
     else:
-        avail_ens_methods = non_base_ens
+        avail_ens_methods = list(non_base_ens)
         default_ens_methods = [
             m for m in ("Granger", "PCMCI", "PCMCI+", "VAR-LiNGAM", "SINDy", "DYNOTEARS")
             if m in avail_ens_methods
@@ -3137,6 +3188,8 @@ elif active_tab == "Ensemble":
             default_ens_methods.append("PCMCI-nonlinear")
         if current_switches.step_id == "5" and "Event study (placebo)" in avail_ens_methods:
             default_ens_methods.append("Event study (placebo)")
+    if _cascade_is_compatible(ws, casc_cfg_ens) and "Cascade" not in avail_ens_methods:
+        avail_ens_methods.append("Cascade")
 
     ens_hdr_l, ens_hdr_r = st.columns([3.4, 1.15], vertical_alignment="center")
     ens_hdr_l.subheader(f"Ensemble View — {ws.name}")
@@ -3167,7 +3220,19 @@ elif active_tab == "Ensemble":
         unsafe_allow_html=True,
     )
 
+    def _ens_group_of(m_name: str, stabs_lookup: Dict[str, Any] | None = None) -> str | None:
+        if m_name == "Cascade":
+            if stabs_lookup and m_name in stabs_lookup and getattr(stabs_lookup[m_name], "evidence_group", None):
+                return stabs_lookup[m_name].evidence_group
+            return casc_grp_ens
+        return method_evidence_group(m_name)
+
     def _ens_method_fmt(m_name: str) -> str:
+        if m_name == "Cascade":
+            dt_c = cascade_data_type(casc_cfg_ens)
+            grp = casc_grp_ens or "Other"
+            short_f = casc_flow_ens if len(casc_flow_ens) <= 46 else casc_flow_ens[:45] + "…"
+            return f"Cascade ({short_f}) [{dt_c}] · {grp}"
         grp = method_evidence_group(m_name) or "Other"
         return f"{method_label(m_name)} · {grp}"
 
@@ -3237,6 +3302,9 @@ elif active_tab == "Ensemble":
                     )
                 else:
                     obs_rt = {m: r.runtime_sec for m, r in ws.method_results.items() if r.status == "done"}
+                    c_latest_rt = ws.cascade_results.get("latest")
+                    if c_latest_rt is not None and getattr(c_latest_rt, "total_runtime_sec", 0.0) > 0:
+                        obs_rt["Cascade"] = float(c_latest_rt.total_runtime_sec)
                     n_vars_ov = len(ws.sim_result.data_obs.columns) if (is_csv_ws and ws.sim_result is not None) else None
                     est_e = estimate_runtime_sec(
                         current_switches,
@@ -3249,6 +3317,7 @@ elif active_tab == "Ensemble":
                     ens_pilot_sig = (
                         ens_mode, tuple(missing_ens_methods),
                         str(sorted(current_switches.to_dict().items())), str(ws.method_overrides),
+                        json.dumps(casc_cfg_ens, sort_keys=True) if "Cascade" in missing_ens_methods else "",
                     )
                     e_pilot = ws.ensemble_results.get("_pilot")
                     if e_pilot is not None and e_pilot.get("sig") == ens_pilot_sig:
@@ -3287,6 +3356,7 @@ elif active_tab == "Ensemble":
                                 resampling="fixed" if is_csv_ws else "seeds",
                                 base_sim_result=ws.sim_result if is_csv_ws else None,
                                 base_method_overrides=ws.method_overrides,
+                                custom_runners=ens_custom_runners if "Cascade" in missing_ens_methods else None,
                             )
                         ws.ensemble_results["_pilot"] = {"sig": ens_pilot_sig, "sec": sec}
                         st.rerun()
@@ -3344,6 +3414,7 @@ elif active_tab == "Ensemble":
                             "base_interv_data": base_iv,
                             "block_len": int(ens_block_len),
                             "base_method_overrides": ws.method_overrides,
+                            "custom_runners": ens_custom_runners if "Cascade" in missing_ens_methods else None,
                             "include_baselines": False,
                         }
                     )
@@ -3382,7 +3453,9 @@ elif active_tab == "Ensemble":
                 st.error(f"Ensemble run failed: {e_job.error}")
             elif e_job.result is not None:
                 jmeta = ws.ensemble_results.get("_job_meta", {})
-                fresh_stabs = extract_method_stabilities_from_sweep(e_job.result, source="fresh")
+                fresh_stabs = extract_method_stabilities_from_sweep(
+                    e_job.result, group_map=ens_group_map, source="fresh"
+                )
                 if not e_job.result.cancelled:
                     store_stage1_cache(
                         ws,
@@ -3503,7 +3576,7 @@ elif active_tab == "Ensemble":
                     if m_d.status == "done" and m_d.n_runs > 0:
                         w_check = aw_details[m_nm].multiplier if auto_weights_val else 1.0
                         if w_check > 0:
-                            g_nm = (method_evidence_group(m_nm) or m_nm) if group_aware_val else m_nm
+                            g_nm = (_ens_group_of(m_nm, stabs_map) or m_nm) if group_aware_val else m_nm
                             if g_nm not in active_grps_preview:
                                 active_grps_preview.append(g_nm)
                 max_g_slider = max(1, len(active_grps_preview))
@@ -3546,7 +3619,7 @@ elif active_tab == "Ensemble":
                         st.session_state.setdefault(mw_k, 1.0)
                         wc = st.columns([1.4, 1.15, 0.75, 0.75, 2.2])
                         wc[0].markdown(f"`{m_nm}`")
-                        wc[1].caption(method_evidence_group(m_nm) or "—")
+                        wc[1].caption(_ens_group_of(m_nm, stabs_map) or "—")
                         base_w = float(
                             wc[2].number_input(
                                 f"w_{m_nm}",
@@ -3580,6 +3653,7 @@ elif active_tab == "Ensemble":
             for m_nm in stabs_map:
                 manual_weights[m_nm] = float(st.session_state.get(_ws_key(active_id, f"ens_mw_{m_nm}"), 1.0))
 
+        eff_ens_group_map = {"Cascade": _ens_group_of("Cascade", stabs_map)}
         # Support flags for Pipeline (from Interventions & Verify tab checks)
         sup_flags = extract_verify_and_intervention_support(
             ens_truth.observed_vars,
@@ -3587,6 +3661,7 @@ elif active_tab == "Ensemble":
             tau_stab=tau_stab_val,
             method_results=ws.method_results if data_is_fresh else None,
             verify_results=ws.verify_results,
+            group_map=eff_ens_group_map,
         )
 
         ens_res: EnsembleResult = combine_ensemble(
@@ -3600,6 +3675,7 @@ elif active_tab == "Ensemble":
             manual_weights=manual_weights,
             auto_weights=auto_weights_val,
             auto_weight_details=aw_details,
+            group_map=eff_ens_group_map,
             support_flags=sup_flags,
             has_truth=ws.has_truth,
             n_seeds=len(stage1_data["seeds"]),
@@ -3749,6 +3825,788 @@ elif active_tab == "Ensemble":
                         file_name=f"ensemble_step{ws.switches.step_id}_{ens_res.rule}.csv",
                         mime="text/csv",
                     )
+
+
+elif active_tab == "Cascade":
+    casc_cfg = _ensure_cascade_cfg(ws)
+    st.subheader(f"Cascade View — {ws.name}")
+    st.markdown(
+        '<div class="ugent-banner">'
+        "<strong>Chain methods as sequential filters:</strong> Whereas <em>Ensemble</em> runs methods side by side and votes, "
+        "a <em>Cascade</em> runs them one after another — each stage only tests the links (or time windows) the previous stage let through. "
+        "<strong>All variables stay in the data</strong> at every stage so dropping a common cause never creates wrong arrows downstream. "
+        "A true link lost in an early stage can never come back."
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+    if current_switches.static and cascade_data_type(casc_cfg) == "time series" and not pres_mode:
+        ci_l, ci_r = st.columns([3.0, 1.3], vertical_alignment="center")
+        ci_l.info("This workspace is **static (i.i.d.)**, while the current cascade contains time-series stages.")
+        if ci_r.button("Load default i.i.d. cascade", width="stretch", key=_ws_key(active_id, "casc_load_iid")):
+            ws.cascade_config = default_cascade_config(is_static=True)
+            _clear_cascade_widget_keys(active_id)
+            st.rerun()
+
+    # Available links-filter methods for this workspace
+    non_base_casc = [m for m in ALL_DISCOVERY_METHODS if not m.startswith("Baseline:")]
+    if is_csv_ws:
+        non_base_casc = [m for m in non_base_casc if not _method_disabled_reason(m)]
+    if current_switches.static:
+        avail_casc_links = [m for m in non_base_casc if METHOD_DATA_TYPE.get(m) == "i.i.d."]
+    else:
+        avail_casc_links = list(non_base_casc)
+    non_alpha_methods = {"SINDy", "VAR-LiNGAM", "DYNOTEARS", "DirectLiNGAM", "GES"}
+
+    # --- Top Builder Controls: Preset Loader & Split Option ---
+    if not pres_mode:
+        with st.container(border=True):
+            pc1, pc2, pc3 = st.columns([2.2, 0.90, 2.2], vertical_alignment="top")
+            pk_key = _ws_key(active_id, "casc_preset_pick")
+            cur_pk = casc_cfg.get("preset_key")
+            st.session_state.setdefault(pk_key, cur_pk if cur_pk in CASCADE_PRESET_ORDER else CASCADE_PRESET_ORDER[0])
+            picked_preset = pc1.selectbox(
+                "Load example cascade",
+                options=CASCADE_PRESET_ORDER,
+                format_func=lambda k: CASCADE_PRESETS[k]["label"],
+                key=pk_key,
+            )
+            pc2.markdown("<div style='height:1.72rem;'></div>", unsafe_allow_html=True)
+            if pc2.button("Load", width="stretch", key=_ws_key(active_id, "casc_load_preset_btn")):
+                ws.cascade_config = default_cascade_config(preset_key=picked_preset)
+                _clear_cascade_widget_keys(active_id)
+                st.rerun()
+            pc1.caption(CASCADE_PRESETS[picked_preset]["description"])
+
+            split_key = _ws_key(active_id, "casc_split_data")
+            st.session_state.setdefault(
+                split_key, bool(casc_cfg.get("split_data", DEFAULT_PARAMS["cascade_default_split"]))
+            )
+            split_choice = pc3.radio(
+                "Data split across links stages",
+                options=[True, False],
+                format_func=lambda b: (
+                    "Split: first half screens, second half confirms" if b else "Same data for all stages"
+                ),
+                key=split_key,
+                help=SPLIT_EXPLANATION,
+            )
+            casc_cfg["split_data"] = bool(split_choice)
+            has_tf_stage = any(s.get("filter_type") == "time" for s in casc_cfg.get("stages", []))
+            pc3.caption(
+                SPLIT_EXPLANATION
+                + (" With a time filter, the split happens inside the selected windows." if has_tf_stage else "")
+            )
+
+    # --- Live Chain Flow Strip ---
+    stages_dicts: List[Dict[str, Any]] = casc_cfg.setdefault("stages", [])
+    stages_obj_preview = stages_from_config(casc_cfg)
+    ev_grp_prev = cascade_evidence_group(stages_obj_preview)
+    if stages_obj_preview:
+        pill_parts: List[str] = []
+        for s_i, st_o in enumerate(stages_obj_preview, start=1):
+            if st_o.filter_type == "time":
+                bg, bd = "#FEF9C3", "#EAB308"
+                tag = "time"
+            elif st_o.role == "screen":
+                bg, bd = "#EEF4FC", "#93C5FD"
+                tag = f"screen, α={st_o.alpha:g}" if st_o.method not in non_alpha_methods else "screen"
+            else:
+                bg, bd = "#DBEAFE", COLORS["found"]
+                tag = f"confirm, α={st_o.alpha:g}" if st_o.method not in non_alpha_methods else "confirm"
+            extra_lbl = ""
+            if st_o.method == "PCMCI-nonlinear" and st_o.params.get("cond_ind_test"):
+                extra_lbl = f" [{st_o.params['cond_ind_test']}]"
+            pill_parts.append(
+                f'<span style="display:inline-block;background:{bg};color:{COLORS["truth"]};'
+                f'border:1.5px solid {bd};border-radius:999px;padding:4px 12px;font-size:0.88rem;'
+                f'font-weight:600;margin:2px 0;">S{s_i}: {st_o.method}{extra_lbl} '
+                f'<span style="font-weight:400;color:#334155;">({tag})</span></span>'
+            )
+        flow_html = ' <span style="font-size:1.1rem;font-weight:700;color:#475569;margin:0 4px;">→</span> '.join(pill_parts)
+    else:
+        flow_html = '<span style="color:#64748B;">(empty cascade — add a stage below)</span>'
+    grp_badge = (
+        f'<span style="display:inline-block;background:#F1F5F9;color:#334155;border:1px solid #CBD5E1;'
+        f'border-radius:6px;padding:2px 8px;font-size:0.8rem;margin-left:10px;">'
+        f'Evidence group: <strong>{ev_grp_prev or "None"}</strong> (last stage)</span>'
+    )
+    st.markdown(
+        f"<div style='margin:0.35rem 0 0.7rem 0;line-height:2.1;'>{flow_html}{grp_badge}</div>",
+        unsafe_allow_html=True,
+    )
+
+    # --- Vertical Stage Cards (hidden in presentation mode) ---
+    if not pres_mode:
+        mutated_stages = False
+        n_st = len(stages_dicts)
+        seen_links_so_far = 0
+        for idx in range(n_st):
+            sd = stages_dicts[idx]
+            sid = str(sd.get("stage_id") or f"st_{idx}")
+            sd["stage_id"] = sid
+            params = sd.setdefault("params", {})
+            with st.container(border=True):
+                # Compact card header strip: stage label + speed badge on left, ↑ ↓ ✕ buttons on right
+                if sd["filter_type"] == "time":
+                    hdr_badge = "time filter (row selection)"
+                elif seen_links_so_far == 0:
+                    hdr_badge = "first links stage (full candidate set)"
+                elif sd["method"] in NATIVE_SPEED_GAIN_NOTES:
+                    hdr_badge = f"✓ {NATIVE_SPEED_GAIN_NOTES[sd['method']]}"
+                else:
+                    hdr_badge = "no speed gain (fits full, intersects candidates)"
+
+                hc_l, hc_r = st.columns([3.8, 1.35], gap="small", vertical_alignment="center")
+                hc_l.markdown(
+                    f"<span style='font-weight:700;font-size:0.96rem;color:{COLORS['truth']};'>Stage {idx + 1}</span>"
+                    f"<span style='font-size:0.8rem;color:#64748B;margin-left:10px;'>{hdr_badge}</span>",
+                    unsafe_allow_html=True,
+                )
+                with hc_r:
+                    with st.container(horizontal=True, horizontal_alignment="right", gap="small"):
+                        if st.button("↑", disabled=(idx == 0), key=_ws_key(active_id, f"casc_st_{sid}_up"), help="Move stage up"):
+                            stages_dicts[idx - 1], stages_dicts[idx] = stages_dicts[idx], stages_dicts[idx - 1]
+                            casc_cfg["preset_key"] = None
+                            st.rerun()
+                        if st.button("↓", disabled=(idx == n_st - 1), key=_ws_key(active_id, f"casc_st_{sid}_dn"), help="Move stage down"):
+                            stages_dicts[idx + 1], stages_dicts[idx] = stages_dicts[idx], stages_dicts[idx + 1]
+                            casc_cfg["preset_key"] = None
+                            st.rerun()
+                        if st.button("✕", disabled=(n_st <= 1), key=_ws_key(active_id, f"casc_st_{sid}_rm"), help="Remove stage"):
+                            stages_dicts.pop(idx)
+                            casc_cfg["preset_key"] = None
+                            st.rerun()
+
+                rc1, rc2, rc3, rc4 = st.columns(
+                    [0.95, 2.55, 1.25, 0.95],
+                    gap="small",
+                    vertical_alignment="bottom",
+                )
+
+                ft_opts = ["links"] if current_switches.static else ["links", "time"]
+                cur_ft = sd.get("filter_type", "links")
+                if cur_ft not in ft_opts:
+                    cur_ft = "links"
+                    sd["filter_type"] = "links"
+                ft_k = _ws_key(active_id, f"casc_st_{sid}_ft")
+                st.session_state.setdefault(ft_k, cur_ft)
+                if st.session_state[ft_k] not in ft_opts:
+                    st.session_state[ft_k] = cur_ft
+                new_ft = str(
+                    rc1.selectbox(
+                        "Filter type",
+                        options=ft_opts,
+                        format_func=lambda x: "Links" if x == "links" else "Time",
+                        key=ft_k,
+                    )
+                )
+                if new_ft != sd.get("filter_type"):
+                    sd["filter_type"] = new_ft
+                    sd["method"] = TIME_FILTER_METHODS[0] if new_ft == "time" else (avail_casc_links[0] if avail_casc_links else "Granger")
+                    sd["params"] = {}
+                    st.session_state.pop(_ws_key(active_id, f"casc_st_{sid}_meth"), None)
+                    casc_cfg["preset_key"] = None
+                    mutated_stages = True
+
+                m_opts = TIME_FILTER_METHODS if sd["filter_type"] == "time" else avail_casc_links
+                cur_m = sd.get("method", m_opts[0] if m_opts else "Granger")
+                if cur_m not in m_opts and m_opts:
+                    cur_m = m_opts[0]
+                    sd["method"] = cur_m
+                mk = _ws_key(active_id, f"casc_st_{sid}_meth")
+                st.session_state.setdefault(mk, cur_m)
+                if st.session_state[mk] not in m_opts and m_opts:
+                    st.session_state[mk] = cur_m
+                new_m = str(
+                    rc2.selectbox(
+                        "Method" if sd["filter_type"] == "links" else "Time filter",
+                        options=m_opts,
+                        format_func=(lambda m: m) if sd["filter_type"] == "time" else method_label,
+                        key=mk,
+                    )
+                )
+                if new_m != sd.get("method"):
+                    sd["method"] = new_m
+                    sd["params"] = {}
+                    casc_cfg["preset_key"] = None
+                    mutated_stages = True
+
+                if sd["filter_type"] == "time":
+                    rc3.caption("Role\n\n`time`")
+                    rc4.caption("α\n\n`—`")
+                else:
+                    prev_role = sd.get("role", "confirm")
+                    rk = _ws_key(active_id, f"casc_st_{sid}_role")
+                    st.session_state.setdefault(rk, prev_role if prev_role in ("screen", "confirm") else "confirm")
+                    new_role = str(
+                        rc3.selectbox(
+                            "Role",
+                            options=["screen", "confirm"],
+                            format_func=lambda r: "screen (loose)" if r == "screen" else "confirm (strict)",
+                            key=rk,
+                            help="Sets default α (screen = 0.20, confirm = 0.05). You can still edit α.",
+                        )
+                    )
+                    if new_role != prev_role:
+                        sd["role"] = new_role
+                        sd["alpha"] = float(
+                            DEFAULT_PARAMS["cascade_screen_alpha"]
+                            if new_role == "screen"
+                            else DEFAULT_PARAMS["cascade_confirm_alpha"]
+                        )
+                        st.session_state.pop(_ws_key(active_id, f"casc_st_{sid}_alpha"), None)
+                        casc_cfg["preset_key"] = None
+                        mutated_stages = True
+
+                    uses_alpha = sd["method"] not in non_alpha_methods
+                    ak = _ws_key(active_id, f"casc_st_{sid}_alpha")
+                    st.session_state.setdefault(ak, float(sd.get("alpha", DEFAULT_PARAMS["cascade_confirm_alpha"])))
+                    new_alpha = float(
+                        rc4.number_input(
+                            "α",
+                            min_value=0.001,
+                            max_value=0.50,
+                            step=0.01,
+                            format="%.3f",
+                            disabled=not uses_alpha,
+                            key=ak,
+                            help=(
+                                "Significance level for this stage."
+                                if uses_alpha
+                                else "This method uses its threshold or BIC score below instead of α."
+                            ),
+                        )
+                    )
+                    if uses_alpha and abs(new_alpha - float(sd.get("alpha", 0.05))) > 1e-9:
+                        sd["alpha"] = new_alpha
+                        casc_cfg["preset_key"] = None
+
+                # Compact method-specific settings row
+                m_cur = sd["method"]
+                base_mcfg = METHOD_CONFIG.get(m_cur, {})
+                sp_cols = st.columns([1.0, 1.0, 1.0, 1.0, 1.85], gap="small", vertical_alignment="bottom")
+                if sd["filter_type"] == "time":
+                    if m_cur == "HMM regimes":
+                        kmin_k = _ws_key(active_id, f"casc_st_{sid}_kmin")
+                        kmax_k = _ws_key(active_id, f"casc_st_{sid}_kmax")
+                        sel_k = _ws_key(active_id, f"casc_st_{sid}_hsel")
+                        st.session_state.setdefault(kmin_k, int(params.get("k_min", DEFAULT_PARAMS["cascade_hmm_k_min"])))
+                        st.session_state.setdefault(kmax_k, int(params.get("k_max", DEFAULT_PARAMS["cascade_hmm_k_max"])))
+                        st.session_state.setdefault(sel_k, list(params.get("selected_states") or []))
+                        params["k_min"] = int(sp_cols[0].number_input("Min states K", min_value=2, max_value=4, step=1, key=kmin_k))
+                        if int(st.session_state[kmax_k]) < params["k_min"]:
+                            st.session_state[kmax_k] = params["k_min"]
+                        params["k_max"] = int(sp_cols[1].number_input("Max states K", min_value=max(2, params["k_min"]), max_value=4, step=1, key=kmax_k))
+                        st.session_state[sel_k] = [s for s in st.session_state[sel_k] if 0 <= int(s) < params["k_max"]]
+                        sel_st = sp_cols[2].multiselect(
+                            "Keep state(s)",
+                            options=list(range(params["k_max"])),
+                            key=sel_k,
+                            help="Leave empty to auto-pick the state least like normal operation.",
+                        )
+                        params["selected_states"] = list(sel_st) if sel_st else None
+                        sp_cols[4].caption("Chooses K by BIC; default keeps the least-normal state.")
+                    else:
+                        wm_k = _ws_key(active_id, f"casc_st_{sid}_wmode")
+                        mb_k = _ws_key(active_id, f"casc_st_{sid}_mb")
+                        ma_k = _ws_key(active_id, f"casc_st_{sid}_ma")
+                        ct_k = _ws_key(active_id, f"casc_st_{sid}_cth")
+                        st.session_state.setdefault(wm_k, str(params.get("window_mode", "auto")))
+                        st.session_state.setdefault(mb_k, int(params.get("margin_before", DEFAULT_PARAMS["cascade_window_margin_before"])))
+                        st.session_state.setdefault(ma_k, int(params.get("margin_after", DEFAULT_PARAMS["cascade_window_margin_after"])))
+                        st.session_state.setdefault(ct_k, float(params.get("cusum_thresh", DEFAULT_PARAMS["cascade_cusum_thresh"])))
+                        params["window_mode"] = str(sp_cols[0].selectbox("Source", options=["auto", "known", "cusum"], key=wm_k))
+                        params["margin_before"] = int(sp_cols[1].number_input("Margin before", min_value=0, max_value=500, step=10, key=mb_k))
+                        params["margin_after"] = int(sp_cols[2].number_input("Margin after", min_value=10, max_value=1000, step=10, key=ma_k))
+                        params["cusum_thresh"] = float(sp_cols[3].number_input("CUSUM thresh", min_value=2.0, max_value=50.0, step=1.0, key=ct_k))
+                        sp_cols[4].caption("Uses known fault/regime times, else VAR(1) residual CUSUM.")
+                else:
+                    if m_cur == "Granger":
+                        ml_k = _ws_key(active_id, f"casc_st_{sid}_maxlags")
+                        fl_k = _ws_key(active_id, f"casc_st_{sid}_fixedlag")
+                        st.session_state.setdefault(ml_k, int(params.get("maxlags", base_mcfg.get("maxlags", 5))))
+                        st.session_state.setdefault(fl_k, int(params.get("fixed_lag") or 0))
+                        params["maxlags"] = int(sp_cols[0].number_input("maxlags", min_value=1, max_value=10, step=1, key=ml_k))
+                        fl_v = int(sp_cols[1].number_input("fixed_lag (0=BIC)", min_value=0, max_value=10, step=1, key=fl_k))
+                        if fl_v > 0:
+                            params["fixed_lag"] = fl_v
+                        else:
+                            params.pop("fixed_lag", None)
+                    elif m_cur in ("PCMCI+", "LPCMCI"):
+                        tm_k = _ws_key(active_id, f"casc_st_{sid}_tmax")
+                        st.session_state.setdefault(tm_k, int(params.get("tau_max", base_mcfg.get("tau_max", 3))))
+                        params["tau_max"] = int(sp_cols[0].number_input("tau_max", min_value=1, max_value=8, step=1, key=tm_k))
+                    elif m_cur == "PCMCI":
+                        tm_k = _ws_key(active_id, f"casc_st_{sid}_tmax")
+                        pa_k = _ws_key(active_id, f"casc_st_{sid}_pca")
+                        st.session_state.setdefault(tm_k, int(params.get("tau_max", base_mcfg.get("tau_max", 3))))
+                        st.session_state.setdefault(pa_k, float(params.get("pc_alpha") or 0.0))
+                        params["tau_max"] = int(sp_cols[0].number_input("tau_max", min_value=1, max_value=8, step=1, key=tm_k))
+                        pa_v = float(sp_cols[1].number_input("pc_alpha (0=auto)", min_value=0.0, max_value=0.5, step=0.05, format="%.2f", key=pa_k))
+                        params["pc_alpha"] = pa_v if pa_v > 0 else None
+                    elif m_cur == "PCMCI-nonlinear":
+                        ci_k = _ws_key(active_id, f"casc_st_{sid}_cit")
+                        tm_k = _ws_key(active_id, f"casc_st_{sid}_tmax")
+                        ms_k = _ws_key(active_id, f"casc_st_{sid}_ms")
+                        st.session_state.setdefault(ci_k, str(params.get("cond_ind_test", base_mcfg.get("cond_ind_test", "GPDC"))))
+                        st.session_state.setdefault(tm_k, int(params.get("tau_max", base_mcfg.get("tau_max", 2))))
+                        st.session_state.setdefault(ms_k, int(params.get("max_samples", base_mcfg.get("max_samples", 500))))
+                        params["cond_ind_test"] = str(sp_cols[0].selectbox("CI test", options=["GPDC", "CMIknn"], key=ci_k))
+                        params["tau_max"] = int(sp_cols[1].number_input("tau_max", min_value=1, max_value=3, step=1, key=tm_k))
+                        params["max_samples"] = int(sp_cols[2].number_input("max_samples", min_value=100, max_value=1000, step=50, key=ms_k))
+                        if params["cond_ind_test"] == "CMIknn":
+                            ss_k = _ws_key(active_id, f"casc_st_{sid}_sigs")
+                            st.session_state.setdefault(ss_k, int(params.get("sig_samples", base_mcfg.get("sig_samples", 25))))
+                            params["sig_samples"] = int(sp_cols[3].number_input("sig_samples", min_value=10, max_value=100, step=5, key=ss_k))
+                    elif m_cur in ("PCMCI+ (ParCorr, matched)", "PCMCI+ (CMIknn)"):
+                        tm_k = _ws_key(active_id, f"casc_st_{sid}_tmax")
+                        ms_k = _ws_key(active_id, f"casc_st_{sid}_ms")
+                        st.session_state.setdefault(tm_k, int(params.get("tau_max", base_mcfg.get("tau_max", 1))))
+                        st.session_state.setdefault(ms_k, int(params.get("max_samples", base_mcfg.get("max_samples", 400))))
+                        params["tau_max"] = int(sp_cols[0].number_input("tau_max", min_value=1, max_value=3, step=1, key=tm_k))
+                        params["max_samples"] = int(sp_cols[1].number_input("max_samples", min_value=100, max_value=1000, step=50, key=ms_k))
+                    elif m_cur == "SINDy":
+                        th_k = _ws_key(active_id, f"casc_st_{sid}_thr")
+                        tm_k = _ws_key(active_id, f"casc_st_{sid}_tmax")
+                        dg_k = _ws_key(active_id, f"casc_st_{sid}_deg")
+                        st.session_state.setdefault(th_k, float(params.get("threshold", base_mcfg.get("threshold", 0.05))))
+                        st.session_state.setdefault(tm_k, int(params.get("tau_max", base_mcfg.get("tau_max", 3))))
+                        st.session_state.setdefault(dg_k, int(params.get("degree", base_mcfg.get("degree", 1))))
+                        params["threshold"] = float(sp_cols[0].number_input("threshold", min_value=0.005, max_value=0.50, step=0.005, format="%.3f", key=th_k))
+                        params["tau_max"] = int(sp_cols[1].number_input("tau_max", min_value=1, max_value=8, step=1, key=tm_k))
+                        params["degree"] = int(sp_cols[2].selectbox("poly degree", options=[1, 2], key=dg_k))
+                    elif m_cur == "VAR-LiNGAM":
+                        lg_k = _ws_key(active_id, f"casc_st_{sid}_lags")
+                        th_k = _ws_key(active_id, f"casc_st_{sid}_thr")
+                        st.session_state.setdefault(lg_k, int(params.get("lags", base_mcfg.get("lags", 2))))
+                        st.session_state.setdefault(th_k, float(params.get("threshold", base_mcfg.get("threshold", 0.05))))
+                        params["lags"] = int(sp_cols[0].number_input("lags", min_value=1, max_value=5, step=1, key=lg_k))
+                        params["threshold"] = float(sp_cols[1].number_input("threshold", min_value=0.005, max_value=0.50, step=0.01, format="%.3f", key=th_k))
+                    elif m_cur == "DYNOTEARS":
+                        tm_k = _ws_key(active_id, f"casc_st_{sid}_tmax")
+                        th_k = _ws_key(active_id, f"casc_st_{sid}_thr")
+                        st.session_state.setdefault(tm_k, int(params.get("tau_max", base_mcfg.get("tau_max", 2))))
+                        st.session_state.setdefault(th_k, float(params.get("threshold", base_mcfg.get("threshold", 0.10))))
+                        params["tau_max"] = int(sp_cols[0].number_input("tau_max", min_value=1, max_value=5, step=1, key=tm_k))
+                        params["threshold"] = float(sp_cols[1].number_input("threshold", min_value=0.01, max_value=0.50, step=0.01, format="%.2f", key=th_k))
+                    elif m_cur == "DirectLiNGAM":
+                        th_k = _ws_key(active_id, f"casc_st_{sid}_thr")
+                        st.session_state.setdefault(th_k, float(params.get("threshold", base_mcfg.get("threshold", 0.05))))
+                        params["threshold"] = float(sp_cols[0].number_input("threshold", min_value=0.005, max_value=0.50, step=0.01, format="%.3f", key=th_k))
+                    elif m_cur == "ICP":
+                        tm_k = _ws_key(active_id, f"casc_st_{sid}_tmax")
+                        mc_k = _ws_key(active_id, f"casc_st_{sid}_mc")
+                        ms_k = _ws_key(active_id, f"casc_st_{sid}_mss")
+                        st.session_state.setdefault(tm_k, int(params.get("tau_max", base_mcfg.get("tau_max", 3))))
+                        st.session_state.setdefault(mc_k, int(params.get("max_candidates", base_mcfg.get("max_candidates", 6))))
+                        st.session_state.setdefault(ms_k, int(params.get("max_subset_size", base_mcfg.get("max_subset_size", 3))))
+                        params["tau_max"] = int(sp_cols[0].number_input("tau_max", min_value=1, max_value=6, step=1, key=tm_k))
+                        params["max_candidates"] = int(sp_cols[1].number_input("max_candidates", min_value=2, max_value=10, step=1, key=mc_k))
+                        params["max_subset_size"] = int(sp_cols[2].number_input("max_subset", min_value=1, max_value=4, step=1, key=ms_k))
+                    elif m_cur == "CCM":
+                        ms_k = _ws_key(active_id, f"casc_st_{sid}_ms")
+                        ns_k = _ws_key(active_id, f"casc_st_{sid}_nsur")
+                        cd_k = _ws_key(active_id, f"casc_st_{sid}_cdel")
+                        st.session_state.setdefault(ms_k, int(params.get("max_samples", base_mcfg.get("max_samples", 2000))))
+                        st.session_state.setdefault(ns_k, int(params.get("n_surrogates", base_mcfg.get("n_surrogates", 50))))
+                        st.session_state.setdefault(cd_k, float(params.get("convergence_delta", base_mcfg.get("convergence_delta", 0.05))))
+                        params["max_samples"] = int(sp_cols[0].number_input("max_samples", min_value=200, max_value=3000, step=100, key=ms_k))
+                        params["n_surrogates"] = int(sp_cols[1].number_input("surrogates", min_value=20, max_value=100, step=10, key=ns_k))
+                        params["convergence_delta"] = float(sp_cols[2].number_input("min Δρ", min_value=0.0, max_value=0.3, step=0.01, format="%.2f", key=cd_k))
+
+                    seen_links_so_far += 1
+
+        if mutated_stages:
+            st.rerun()
+
+        # Buttons below the stage list: + Add stage & ↺ Reset to defaults
+        ba1, ba2, _ = st.columns([1.05, 1.25, 2.7])
+        if ba1.button("+ Add stage", width="stretch", key=_ws_key(active_id, "casc_add_stage_btn")):
+            default_next_m = "GES" if current_switches.static else ("PCMCI+" if "PCMCI+" in avail_casc_links else avail_casc_links[0])
+            stages_dicts.append(make_stage(default_next_m, filter_type="links", role="confirm").to_dict())
+            casc_cfg["preset_key"] = None
+            st.rerun()
+        ba2.button(
+            "↺ Reset to defaults",
+            width="stretch",
+            key=_ws_key(active_id, "casc_reset_btn"),
+            help="Restore the default cascade stages and split setting without deleting cached cascade results.",
+            on_click=reset_cascade_config_and_state,
+            kwargs={"ws": ws, "state": st.session_state},
+        )
+
+    # Sync auto name & check validation warnings (run still allowed!)
+    stages_obj = stages_from_config(casc_cfg)
+    casc_cfg["name"] = (
+        CASCADE_PRESETS[casc_cfg["preset_key"]]["label"]
+        if casc_cfg.get("preset_key") in CASCADE_PRESETS
+        else cascade_flow_label(stages_obj)
+    )
+    val_warns = validate_cascade(stages_obj)
+    for vw in val_warns:
+        st.warning(vw)
+    if (
+        not is_csv_ws
+        and any(s.filter_type == "links" and s.method == "ICP" for s in stages_obj)
+        and not (current_switches.regime_changes or current_switches.F10_nonstationary or current_switches.interventions_on)
+    ):
+        st.info(
+            "ℹ️ **ICP** requires genuine regime changes (enable *Regime changes* in the sidebar's Advanced panel, "
+            "or pick a preset with `F10` / interventions). Without regimes, ICP reports `not run`."
+        )
+
+    # --- Run Button (manual only) ---
+    if not data_is_fresh:
+        _render_empty_simulate_cta(ws, "Simulate data first to run this cascade on the active workspace.", "casc")
+    elif not pres_mode:
+        has_links_stage = any(s.filter_type == "links" for s in stages_obj)
+        has_slow_nl = any(
+            s.filter_type == "links"
+            and (s.method == "PCMCI+ (CMIknn)" or (s.method == "PCMCI-nonlinear" and s.params.get("cond_ind_test") == "CMIknn"))
+            for s in stages_obj
+        )
+        rb1, rb2 = st.columns([1.3, 2.7], vertical_alignment="center")
+        inc_cmp_k = _ws_key(active_id, "casc_inc_cmp")
+        st.session_state.setdefault(inc_cmp_k, True)
+        inc_cmp_val = bool(
+            rb2.checkbox(
+                "Also run first & last method alone on full data (for the comparison table)",
+                key=inc_cmp_k,
+            )
+        )
+        if has_slow_nl:
+            st.caption("⏱ Includes nonlinear **CMIknn** (capped by `max_samples`); standalone comparison can take ~30–60 s.")
+        if rb1.button(
+            "▶ Run cascade",
+            type="primary",
+            disabled=not has_links_stage,
+            width="stretch",
+            key=_ws_key(active_id, "casc_run_btn"),
+        ):
+            prog_c = st.progress(0.0, text="Starting cascade…")
+
+            def _casc_cb(done_i: int, tot_i: int, msg: str) -> None:
+                prog_c.progress(min(1.0, done_i / max(1, tot_i)), text=msg)
+
+            res_c = run_cascade(
+                ws.sim_result,
+                stages_obj,
+                name=str(casc_cfg.get("name", "Cascade")),
+                split_data=bool(casc_cfg.get("split_data", True)),
+                interv_data=ws.sim_interv_data,
+                has_truth=ws.has_truth,
+                include_comparison=inc_cmp_val,
+                progress_cb=_casc_cb,
+                stamp=ws.refresh_stamp(),
+            )
+            prog_c.progress(1.0, text="Done.")
+            ws.cascade_results["latest"] = res_c
+            ws.last_run_at = time.time()
+            st.session_state["_pending_toast"] = f"Cascade done in {fmt_runtime(res_c.total_runtime_sec)}"
+            st.rerun()
+
+    # --- Display Cached Cascade Results ---
+    casc_res: CascadeResult | None = ws.cascade_results.get("latest")
+    if casc_res is None:
+        if data_is_fresh:
+            st.info("Configure stages above (or load an example) and click **▶ Run cascade**.")
+    else:
+        st.divider()
+        n_links_ran = sum(1 for o in casc_res.stage_outcomes if o.stage.filter_type == "links")
+        if casc_res.split_data:
+            split_tag = (
+                "Split (disjoint rows per links stage)"
+                if n_links_ran >= 2
+                else "Split on (1 links stage — all kept rows used)"
+            )
+        else:
+            split_tag = "Same data for all stages"
+        if casc_res.status != "done":
+            st.warning(f"Cascade stopped with status **{casc_res.status}**: {casc_res.notes}")
+        else:
+            if casc_res.has_truth and casc_res.score is not None:
+                sc_c = casc_res.score
+                score_bit = (
+                    f"F1 strict **{fmt_score(sc_c.f1_strict)}** · F1 lenient **{fmt_score(sc_c.f1_lenient)}** · "
+                    f"Recall **{sc_c.found}/{sc_c.n_true_direct}** · Wrong **W={sc_c.wrong}** · SHD **{sc_c.shd}**"
+                )
+            else:
+                n_dr = int(np.sum((casc_res.adj > 0) & (casc_res.undecided == 0)))
+                score_bit = f"**{n_dr}** directed arrow(s) drawn (no ground truth)"
+            st.success(
+                f"**{cascade_flow_label(casc_res.stages)}** · {fmt_runtime(casc_res.total_runtime_sec)} · "
+                f"{split_tag} · {score_bit}"
+            )
+
+        # Surface any per-stage warnings (time-filter <300 warning is shown right above its plot)
+        for out in casc_res.stage_outcomes:
+            for w_msg in out.warnings:
+                if out.stage.filter_type == "time" and w_msg == TOO_LITTLE_DATA_WARNING and out.time_filter_info:
+                    continue
+                st.warning(f"Stage {out.stage_idx} ({out.stage.method}): {w_msg}")
+
+        # --- Time-filter plots (if any time stage ran) ---
+        tf_outcomes = [o for o in casc_res.stage_outcomes if o.stage.filter_type == "time" and o.time_filter_info]
+        if tf_outcomes and ws.sim_result is not None:
+            st.markdown("### Time-filter selected windows")
+            for o in tf_outcomes:
+                st.caption(
+                    f"**Stage {o.stage_idx} — {o.stage.method}:** {o.n_samples_used:,} / {o.n_samples_in:,} samples kept. "
+                    f"{o.notes}"
+                )
+                if o.n_samples_used < int(DEFAULT_PARAMS["cascade_min_samples_warn"]):
+                    st.warning(f"⚠️ {TOO_LITTLE_DATA_WARNING} ({o.n_samples_used} samples left)")
+                _render_chart(
+                    plot_cascade_time_windows(
+                        ws.sim_result.data_obs,
+                        o.time_filter_info,
+                        title=f"Stage {o.stage_idx}: {o.stage.method} — {o.n_samples_used:,} / {o.n_samples_in:,} samples kept",
+                    ),
+                    width="stretch",
+                    key=_ws_key(active_id, f"casc_tf_plot_{o.stage_idx}_{int(casc_res.total_runtime_sec * 1000)}"),
+                )
+
+        # --- 1. Funnel Display ---
+        st.markdown("### 1. Stage-by-stage funnel")
+        if casc_res.has_truth and casc_res.status == "done":
+            n_undec_true = 0
+            if casc_res.score is not None:
+                td_o = casc_res.truth.submatrix_observed(casc_res.truth.direct_adj)
+                n_undec_true = int(np.sum((td_o == 1) & (casc_res.undecided > 0)))
+            if casc_res.lost_true_by_stage:
+                lost_items = "".join(
+                    f"<li><strong>{edge_lbl}</strong> — dropped by <span style='color:#991B1B;font-weight:600;'>{dropper}</span></li>"
+                    for edge_lbl, dropper in sorted(casc_res.lost_true_by_stage.items())
+                )
+                extra_u = (
+                    f"<div style='margin-top:5px;font-size:0.88rem;'>Additionally, <strong>{n_undec_true}</strong> true direct link(s) "
+                    "remain <em>undecided</em> (○, kept as undirected candidates, counted as not drawn in Recall).</div>"
+                    if n_undec_true > 0
+                    else ""
+                )
+                st.markdown(
+                    '<div style="background:#FEF2F2;border:1.5px solid #DC2626;border-left:5px solid #DC2626;'
+                    'border-radius:8px;padding:10px 14px;margin-bottom:0.75rem;color:#7F1D1D;">'
+                    f'<strong>True links lost ({len(casc_res.lost_true_by_stage)}):</strong> '
+                    "A true link lost in an early stage can never come back."
+                    f"<ul style='margin:6px 0 0 18px;padding:0;'>{lost_items}</ul>{extra_u}</div>",
+                    unsafe_allow_html=True,
+                )
+            else:
+                undec_note = (
+                    f" — <strong>{n_undec_true}</strong> remain <em>undecided</em> (○, kept as undirected candidates, counted as not drawn in Recall)."
+                    if n_undec_true > 0
+                    else " — every true observed direct arrow survived all stages."
+                )
+                st.markdown(
+                    '<div style="background:#F0FDF4;border:1.5px solid #16A34A;border-left:5px solid #16A34A;'
+                    'border-radius:8px;padding:8px 14px;margin-bottom:0.75rem;color:#14532D;">'
+                    f"<strong>No true direct links were dropped</strong>{undec_note}"
+                    "</div>",
+                    unsafe_allow_html=True,
+                )
+
+        _render_chart(
+            plot_cascade_funnel_chart(casc_res.stage_outcomes, has_truth=casc_res.has_truth, height=260),
+            width="stretch",
+            key=_ws_key(active_id, f"casc_funnel_{int(casc_res.total_runtime_sec * 1000)}"),
+        )
+
+        funnel_rows: List[Dict[str, Any]] = []
+        funnel_disp_rows: List[Dict[str, Any]] = []
+        for o in casc_res.stage_outcomes:
+            a_str = f"{o.stage.alpha:g}" if (o.stage.filter_type == "links" and o.stage.method not in non_alpha_methods) else "—"
+            role_a = "time" if o.stage.filter_type == "time" else (f"{o.stage.role} ({a_str})" if a_str != "—" else o.stage.role)
+            if o.stage.filter_type == "time":
+                spd_short = "time"
+            elif "first links" in o.speed_note:
+                spd_short = "full"
+            elif o.speed_gain:
+                spd_short = "native ✓"
+            else:
+                spd_short = "no speedup"
+
+            row_f: Dict[str, Any] = {
+                "Stage": f"S{o.stage_idx}: {o.stage.method}",
+                "Filter": o.stage.filter_type,
+                "Role": o.stage.role if o.stage.filter_type == "links" else "time",
+                "α": a_str,
+                "Rows used": f"{o.n_samples_used:,} / {o.n_samples_in:,}",
+                "Vars": o.n_vars_passed,
+                "Pairs in → out": f"{o.pairs_in} → {o.pairs_out}",
+                "Lag cands in → out": f"{o.candidates_in_lags} → {o.candidates_out_lags}",
+                "Status": o.status,
+                "Speed note": o.speed_note,
+                "Runtime": fmt_runtime(o.runtime_sec),
+            }
+            row_d: Dict[str, Any] = {
+                "Stage": f"S{o.stage_idx}: {o.stage.method}",
+                "Role (α)": role_a,
+                "Rows": f"{o.n_samples_used:,}",
+                "Vars": o.n_vars_passed,
+                "Pairs": f"{o.pairs_in} → {o.pairs_out}",
+                "Lag cands": f"{o.candidates_in_lags} → {o.candidates_out_lags}",
+            }
+            if casc_res.has_truth:
+                row_f["True kept"] = len(o.true_links_kept)
+                row_f["True lost here"] = ", ".join(o.true_links_lost) if o.true_links_lost else "0"
+                row_d["True kept"] = len(o.true_links_kept)
+                row_d["True lost"] = ", ".join(o.true_links_lost) if o.true_links_lost else "0"
+            row_d["Speed"] = spd_short if o.status == "done" else o.status
+            row_d["Time"] = fmt_runtime(o.runtime_sec)
+            funnel_rows.append(row_f)
+            funnel_disp_rows.append(row_d)
+        funnel_df = pd.DataFrame(funnel_rows)
+        st.dataframe(pd.DataFrame(funnel_disp_rows), width="stretch", hide_index=True)
+
+        # --- 2. Small-Multiple Adjacency Matrices per Stage ---
+        st.markdown("### 2. Graph after each stage")
+        _render_color_legend()
+        if casc_res.has_truth:
+            st.caption(
+                "Bold red box (`✕ Sk`) = true direct link dropped at stage *k*; dotted red box = dropped earlier (can never return). "
+                "Rows = cause, columns = effect."
+            )
+        link_outcomes = [o for o in casc_res.stage_outcomes if o.stage.filter_type == "links"]
+        cards_to_draw: List[tuple[str, Any]] = []
+        if casc_res.has_truth:
+            cards_to_draw.append(("truth", None))
+        for o in link_outcomes:
+            cards_to_draw.append(("stage", o))
+
+        for chunk_i in range(0, len(cards_to_draw), 3):
+            chunk = cards_to_draw[chunk_i : chunk_i + 3]
+            cols_m = st.columns(3 if len(cards_to_draw) >= 3 else len(chunk))
+            for ci, (kind_c, obj_c) in enumerate(chunk):
+                with cols_m[ci]:
+                    if kind_c == "truth":
+                        t_st = build_full_status_matrix(casc_res.truth, is_truth_matrix=True)
+                        t_cap = f"{len(casc_res.truth.direct_edges)} direct edges"
+                        _render_enlargeable_matrix(
+                            plot_adjacency_matrix(casc_res.truth, t_st, current_switches, "Truth", t_cap, height=340),
+                            lambda _tg=casc_res.truth, _ts=t_st, _sw=current_switches, _tc=t_cap: plot_adjacency_matrix(
+                                _tg, _ts, _sw, "Truth", _tc, height=620, focus=True
+                            ),
+                            key=_ws_key(active_id, f"casc_mat_truth_{chunk_i}_{ci}"),
+                            focus_caption="Truth Graph",
+                        )
+                    else:
+                        o_m = obj_c
+                        if o_m.status != "done":
+                            _render_chart(
+                                plot_not_run_placeholder(
+                                    f"S{o_m.stage_idx}: {o_m.stage.method}",
+                                    o_m.notes or o_m.status,
+                                    height=340,
+                                ),
+                                width="stretch",
+                                key=_ws_key(active_id, f"casc_mat_s{o_m.stage_idx}_na"),
+                            )
+                        else:
+                            _render_enlargeable_matrix(
+                                plot_cascade_stage_matrix(
+                                    o_m, casc_res.truth, current_switches, casc_res.lost_true_by_stage,
+                                    has_truth=casc_res.has_truth, height=340,
+                                ),
+                                lambda _om=o_m, _tg=casc_res.truth, _sw=current_switches, _lt=casc_res.lost_true_by_stage, _ht=casc_res.has_truth: plot_cascade_stage_matrix(
+                                    _om, _tg, _sw, _lt, has_truth=_ht, height=620, focus=True
+                                ),
+                                key=_ws_key(active_id, f"casc_mat_s{o_m.stage_idx}_{int(casc_res.total_runtime_sec * 1000)}"),
+                                focus_caption=f"Stage {o_m.stage_idx}: {o_m.stage.method}",
+                            )
+
+        # --- 3. Comparison Table (Cascade vs Last alone vs First alone vs Baselines) ---
+        st.markdown("### 3. Does the cascade beat the last method alone?")
+        if casc_res.comparison_df is None or casc_res.comparison_df.empty:
+            if not pres_mode and data_is_fresh:
+                if st.button(
+                    "▶ Compute comparison (first & last method alone + baselines)",
+                    key=_ws_key(active_id, "casc_cmp_btn"),
+                ):
+                    with st.spinner("Running first & last method alone on full data…"):
+                        cdf, fres, lres = build_cascade_comparison(
+                            ws.sim_result,
+                            casc_res.stages,
+                            casc_res.method_result,
+                            casc_res.score,
+                            casc_res.total_runtime_sec,
+                            has_truth=casc_res.has_truth,
+                            interv_data=ws.sim_interv_data,
+                            stage_outcomes=casc_res.stage_outcomes,
+                            split_data=casc_res.split_data,
+                        )
+                        casc_res.comparison_df = cdf
+                        casc_res.first_alone_result = fres
+                        casc_res.last_alone_result = lres
+                    st.rerun()
+        else:
+            c_disp = casc_res.comparison_df.copy()
+            for col in ("F1 strict", "F1 lenient"):
+                c_disp[col] = [fmt_score(v) if pd.notna(v) else "—" for v in c_disp[col]]
+            c_disp["SHD"] = [
+                f"{int(round(v))}" if pd.notna(v) else "—" for v in c_disp["SHD"]
+            ]
+            c_disp["Runtime"] = [fmt_runtime(v) for v in c_disp["Runtime (s)"]]
+            c_disp = c_disp.drop(columns=["Runtime (s)"])
+            st.dataframe(
+                c_disp,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "F1 strict": st.column_config.Column(help=term_help("F1 strict")),
+                    "F1 lenient": st.column_config.Column(help=term_help("F1 lenient")),
+                    "SHD": st.column_config.Column(help=term_help("SHD")),
+                    "Summary": st.column_config.Column(help="F1 strict / F1 lenient / recall / wrong arrows"),
+                },
+            )
+            raw_cdf = casc_res.comparison_df
+            last_rows = raw_cdf[raw_cdf["Model"].str.startswith("Last method alone:")]
+            if len(raw_cdf) >= 1 and not last_rows.empty:
+                c_f1 = raw_cdf["F1 strict"].iloc[0]
+                l_f1 = last_rows["F1 strict"].iloc[0]
+                c_rt = float(raw_cdf["Runtime (s)"].iloc[0])
+                l_rt = float(last_rows["Runtime (s)"].iloc[0])
+                bits: List[str] = []
+                if pd.notna(c_f1) and pd.notna(l_f1):
+                    df1 = float(c_f1) - float(l_f1)
+                    if df1 > 0.02:
+                        bits.append(f"**+{df1:.2f} higher** F1 strict than the last method alone")
+                    elif df1 < -0.02:
+                        bits.append(f"**{df1:.2f} lower** F1 strict than the last method alone")
+                    else:
+                        bits.append(f"**similar** F1 strict ({df1:+.2f}) to the last method alone")
+                if c_rt > 0 and l_rt > 0:
+                    ratio = l_rt / c_rt
+                    if ratio >= 1.15:
+                        bits.append(f"**{ratio:.1f}× faster** ({fmt_runtime(c_rt)} vs {fmt_runtime(l_rt)})")
+                    elif ratio <= 0.85:
+                        bits.append(f"**{1.0 / ratio:.1f}× slower** ({fmt_runtime(c_rt)} vs {fmt_runtime(l_rt)})")
+                    else:
+                        bits.append(f"similar runtime ({fmt_runtime(c_rt)} vs {fmt_runtime(l_rt)})")
+                if bits:
+                    st.caption("Takeaway (single run): " + " · ".join(bits) + ".")
+
+        if not pres_mode:
+            stamp_line_c = format_stamp_one_line(casc_res.stamp or ws.stamp)
+            dl_c1, dl_c2 = st.columns(2)
+            dl_c1.download_button(
+                "⬇ Download funnel table (CSV, stamped)",
+                data=dataframe_to_stamped_csv(funnel_df, stamp_line_c),
+                file_name=f"cascade_funnel_step{ws.switches.step_id}.csv",
+                mime="text/csv",
+                width="stretch",
+                key=_ws_key(active_id, "casc_dl_funnel"),
+            )
+            if casc_res.comparison_df is not None and not casc_res.comparison_df.empty:
+                dl_c2.download_button(
+                    "⬇ Download comparison table (CSV, stamped)",
+                    data=dataframe_to_stamped_csv(casc_res.comparison_df, stamp_line_c),
+                    file_name=f"cascade_comparison_step{ws.switches.step_id}.csv",
+                    mime="text/csv",
+                    width="stretch",
+                    key=_ws_key(active_id, "casc_dl_cmp"),
+                )
 
 
 elif active_tab == "Root cause":
@@ -3909,7 +4767,9 @@ elif active_tab == "Compare":
     else:
         with_results = [
             wid for wid in all_ids
-            if len(workspaces[wid].done_methods()) > 0 or workspaces[wid].get_comparable_result("Ensemble") is not None
+            if len(workspaces[wid].done_methods()) > 0
+            or workspaces[wid].get_comparable_result("Ensemble") is not None
+            or workspaces[wid].get_comparable_result("Cascade") is not None
         ]
         default_sel = with_results if len(with_results) >= 2 else all_ids
         if "cmp_ws_multiselect" not in st.session_state:
@@ -4237,6 +5097,11 @@ elif active_tab == "Sweep":
         "Nothing runs until you press Run sweep; results are cached in this workspace."
     )
 
+    casc_cfg_sw = _ensure_cascade_cfg(ws)
+    casc_flow_sw = cascade_flow_label(stages_from_config(casc_cfg_sw))
+    sw_custom_runners = {"Cascade": make_cascade_runner(casc_cfg_sw, has_truth=ws.has_truth)}
+    sw_group_map = {"Cascade": cascade_evidence_group(casc_cfg_sw)}
+
     non_base_methods = [m for m in ALL_DISCOVERY_METHODS if not m.startswith("Baseline:")]
     if is_csv_ws:
         non_base_methods = [m for m in non_base_methods if not _method_disabled_reason(m)]
@@ -4244,8 +5109,10 @@ elif active_tab == "Sweep":
         avail_sweep_methods = [m for m in non_base_methods if METHOD_DATA_TYPE.get(m) == "i.i.d."]
         default_sweep_methods = [m for m in ("PC", "DirectLiNGAM") if m in avail_sweep_methods]
     else:
-        avail_sweep_methods = non_base_methods
+        avail_sweep_methods = list(non_base_methods)
         default_sweep_methods = [m for m in ("Granger", "PCMCI+") if m in avail_sweep_methods]
+    if _cascade_is_compatible(ws, casc_cfg_sw) and "Cascade" not in avail_sweep_methods:
+        avail_sweep_methods.append("Cascade")
 
     # Sweep configuration panel
     with st.container(border=True):
@@ -4342,7 +5209,11 @@ elif active_tab == "Sweep":
         sweep_methods = st.multiselect(
             "Methods to sweep (trivial baselines are added automatically)",
             options=avail_sweep_methods,
-            format_func=method_label,
+            format_func=lambda m: (
+                f"Cascade ({casc_flow_sw[:42] + '…' if len(casc_flow_sw) > 43 else casc_flow_sw}) [{cascade_data_type(casc_cfg_sw)}]"
+                if m == "Cascade"
+                else method_label(m)
+            ),
             key=meth_k,
         )
 
@@ -4373,6 +5244,9 @@ elif active_tab == "Sweep":
 
         # Estimate runtime before starting + >2 min confirmation gate
         obs_rt = {m: r.runtime_sec for m, r in ws.method_results.items() if r.status == "done"}
+        c_sw_rt = ws.cascade_results.get("latest")
+        if c_sw_rt is not None and getattr(c_sw_rt, "total_runtime_sec", 0.0) > 0:
+            obs_rt["Cascade"] = float(c_sw_rt.total_runtime_sec)
         n_vars_ov = len(ws.sim_result.data_obs.columns) if (is_csv_ws and ws.sim_result is not None) else None
         est = estimate_runtime_sec(
             current_switches,
@@ -4389,6 +5263,7 @@ elif active_tab == "Sweep":
         pilot_sig = (
             str(chosen_param), tuple(str(v) for v in grid_vals), tuple(sweep_methods),
             str(sorted(current_switches.to_dict().items())), str(ws.method_overrides),
+            json.dumps(casc_cfg_sw, sort_keys=True) if "Cascade" in sweep_methods else "",
         )
         pilot = ws.sweep_results.get("_pilot")
         if pilot is not None and pilot.get("sig") == pilot_sig and sweep_methods:
@@ -4421,6 +5296,7 @@ elif active_tab == "Sweep":
                     resampling="fixed" if is_csv_ws else "seeds",
                     base_sim_result=ws.sim_result if is_csv_ws else None,
                     base_method_overrides=ws.method_overrides,
+                    custom_runners=sw_custom_runners if "Cascade" in sweep_methods else None,
                 )
             ws.sweep_results["_pilot"] = {"sig": pilot_sig, "sec": sec}
             st.rerun()
@@ -4460,6 +5336,7 @@ elif active_tab == "Sweep":
                     "resampling": "fixed" if is_csv_ws else "seeds",
                     "base_sim_result": ws.sim_result if is_csv_ws else None,
                     "base_method_overrides": ws.method_overrides,
+                    "custom_runners": sw_custom_runners if "Cascade" in sweep_methods else None,
                     "include_baselines": bool(ws.has_truth),
                 }
             )
@@ -4493,6 +5370,7 @@ elif active_tab == "Sweep":
                         tau_stab=float(st.session_state.get(_ws_key(active_id, "sweep_ens_tau"), 0.60)),
                         rule=str(st.session_state.get(_ws_key(active_id, "sweep_ens_rule"), DEFAULT_PARAMS["ensemble_default_rule"])),
                         k_groups=int(st.session_state.get(_ws_key(active_id, "sweep_ens_k"), 2)),
+                        group_map=sw_group_map,
                         has_truth=ws.has_truth,
                     )
                 ws.sweep_results["latest"] = sw_out
@@ -4647,6 +5525,10 @@ elif active_tab == "Stability":
         unsafe_allow_html=True,
     )
 
+    casc_cfg_st = _ensure_cascade_cfg(ws)
+    casc_flow_st = cascade_flow_label(stages_from_config(casc_cfg_st))
+    st_custom_runners = {"Cascade": make_cascade_runner(casc_cfg_st, has_truth=ws.has_truth)}
+
     non_base_methods = [m for m in ALL_DISCOVERY_METHODS if not m.startswith("Baseline:")]
     if is_csv_ws:
         # Exclude simulator-only Event study twin & non-bootstrap CSV Event study if no events
@@ -4658,8 +5540,10 @@ elif active_tab == "Stability":
         avail_stab_methods = [m for m in non_base_methods if METHOD_DATA_TYPE.get(m) == "i.i.d."]
         default_stab_methods = [m for m in ("PC", "DirectLiNGAM") if m in avail_stab_methods]
     else:
-        avail_stab_methods = non_base_methods
+        avail_stab_methods = list(non_base_methods)
         default_stab_methods = [m for m in ("Granger", "PCMCI+") if m in avail_stab_methods]
+    if _cascade_is_compatible(ws, casc_cfg_st) and "Cascade" not in avail_stab_methods:
+        avail_stab_methods.append("Cascade")
 
     with st.container(border=True):
         st1, st2, st3 = st.columns([1.4, 0.9, 1.0])
@@ -4713,7 +5597,11 @@ elif active_tab == "Stability":
         stab_methods = st.multiselect(
             "Methods to check stability for",
             options=avail_stab_methods,
-            format_func=method_label,
+            format_func=lambda m: (
+                f"Cascade ({casc_flow_st[:42] + '…' if len(casc_flow_st) > 43 else casc_flow_st}) [{cascade_data_type(casc_cfg_st)}]"
+                if m == "Cascade"
+                else method_label(m)
+            ),
             key=sm_k,
         )
 
@@ -4721,6 +5609,9 @@ elif active_tab == "Stability":
             _render_empty_simulate_cta(ws, "Bootstrap mode resamples this workspace's simulated data (or simulates automatically when you press Run).", "stab")
 
         obs_rt = {m: r.runtime_sec for m, r in ws.method_results.items() if r.status == "done"}
+        c_st_rt = ws.cascade_results.get("latest")
+        if c_st_rt is not None and getattr(c_st_rt, "total_runtime_sec", 0.0) > 0:
+            obs_rt["Cascade"] = float(c_st_rt.total_runtime_sec)
         n_vars_ov = len(ws.sim_result.data_obs.columns) if (is_csv_ws and ws.sim_result is not None) else None
         est_s = estimate_runtime_sec(
             current_switches,
@@ -4730,7 +5621,10 @@ elif active_tab == "Stability":
             observed_runtimes=obs_rt,
             n_vars_override=n_vars_ov,
         )
-        stab_sig = (stab_mode, tuple(stab_methods), str(sorted(current_switches.to_dict().items())), str(ws.method_overrides))
+        stab_sig = (
+            stab_mode, tuple(stab_methods), str(sorted(current_switches.to_dict().items())), str(ws.method_overrides),
+            json.dumps(casc_cfg_st, sort_keys=True) if "Cascade" in stab_methods else "",
+        )
         s_pilot = ws.stability_results.get("_pilot")
         if s_pilot is not None and s_pilot.get("sig") == stab_sig and stab_methods:
             tot = sum(s_pilot["sec"].get(m, 0.0) for m in stab_methods) * int(stab_n_runs)
@@ -4758,6 +5652,7 @@ elif active_tab == "Stability":
                     resampling="fixed" if is_csv_ws else "seeds",
                     base_sim_result=ws.sim_result if is_csv_ws else None,
                     base_method_overrides=ws.method_overrides,
+                    custom_runners=st_custom_runners if "Cascade" in stab_methods else None,
                 )
             ws.stability_results["_pilot"] = {"sig": stab_sig, "sec": sec}
             st.rerun()
@@ -4798,6 +5693,7 @@ elif active_tab == "Stability":
                     "base_interv_data": base_iv,
                     "block_len": int(stab_block_len),
                     "base_method_overrides": ws.method_overrides,
+                    "custom_runners": st_custom_runners if "Cascade" in stab_methods else None,
                     "include_baselines": bool(ws.has_truth),
                 }
             )

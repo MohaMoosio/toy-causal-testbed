@@ -158,6 +158,8 @@ class Workspace:
     stability_results: Dict[str, Any] = field(default_factory=dict)
     verify_results: Dict[str, Any] = field(default_factory=dict)
     ensemble_results: Dict[str, Any] = field(default_factory=dict)
+    cascade_config: Dict[str, Any] = field(default_factory=dict)
+    cascade_results: Dict[str, Any] = field(default_factory=dict)
 
     # Reproducibility stamp (Part B)
     stamp: Dict[str, Any] = field(default_factory=dict)
@@ -223,12 +225,18 @@ class Workspace:
         return f"{base} + ens" if has_ens else base
 
     def get_comparable_result(self, method_name: str) -> Optional[MethodResult]:
-        """Return a completed MethodResult for single methods or the cached Ensemble."""
+        """Return a completed MethodResult for single methods, Ensemble, or Cascade."""
         if method_name == "Ensemble":
             ens = self.ensemble_results.get("latest")
             if ens is not None and getattr(ens, "method_result", None) is not None:
                 if ens.method_result.status == "done":
                     return ens.method_result
+            return None
+        if method_name == "Cascade":
+            casc = self.cascade_results.get("latest")
+            if casc is not None and getattr(casc, "method_result", None) is not None:
+                if casc.method_result.status == "done" and (self.data_is_fresh() or self.kind == "csv"):
+                    return casc.method_result
             return None
         if not self.data_is_fresh():
             return None
@@ -257,6 +265,7 @@ class Workspace:
         self.stability_results = {}
         self.verify_results = {}
         self.ensemble_results = {}
+        self.cascade_results = {}
         self.last_run_at = 0.0
         self.settings_changed_notice = bool(mark_settings_changed and had_data)
 
@@ -285,11 +294,11 @@ class Workspace:
         self.refresh_stamp()
 
     def score_for_method(self, method_name: str) -> Optional[ScoreSummary]:
-        """Compute ScoreSummary for a completed method or Ensemble in this workspace."""
+        """Compute ScoreSummary for a completed method, Ensemble, or Cascade in this workspace."""
         if not self.has_truth:
             return None
-        if method_name == "Ensemble":
-            res = self.get_comparable_result("Ensemble")
+        if method_name in ("Ensemble", "Cascade"):
+            res = self.get_comparable_result(method_name)
             if res is None:
                 return None
             return score_graph(res.adj, self.current_truth(), res.undecided)
@@ -386,6 +395,7 @@ def duplicate_workspace(ws: Workspace, existing_names: Iterable[str] = ()) -> Wo
     ws_id = f"ws_{uuid.uuid4().hex[:8]}"
     new_sw = SimSwitches(**ws.switches.to_dict())
     new_ov = copy.deepcopy(ws.method_overrides)
+    new_casc = copy.deepcopy(getattr(ws, "cascade_config", {}))
     if ws.kind == "csv":
         return Workspace(
             ws_id=ws_id,
@@ -395,6 +405,7 @@ def duplicate_workspace(ws: Workspace, existing_names: Iterable[str] = ()) -> Wo
             has_truth=ws.has_truth,
             csv_meta=copy.deepcopy(ws.csv_meta),
             method_overrides=new_ov,
+            cascade_config=new_casc,
             sim_result=ws.sim_result,
             sim_signature=ws.sim_signature,
         )
@@ -405,6 +416,7 @@ def duplicate_workspace(ws: Workspace, existing_names: Iterable[str] = ()) -> Wo
         kind=ws.kind,
         has_truth=ws.has_truth,
         method_overrides=new_ov,
+        cascade_config=new_casc,
     )
 
 
@@ -579,6 +591,7 @@ def methods_run_in_any(workspaces: Sequence[Workspace]) -> List[str]:
         if r.status == "done"
     }
     has_ens = any(ws.get_comparable_result("Ensemble") is not None for ws in workspaces)
+    has_casc = any(ws.get_comparable_result("Cascade") is not None for ws in workspaces)
     ordered = [m for m in ALL_DISCOVERY_METHODS if m in seen]
     for m in sorted(seen):
         if m not in ordered:
@@ -586,6 +599,9 @@ def methods_run_in_any(workspaces: Sequence[Workspace]) -> List[str]:
     if has_ens and "Ensemble" not in ordered:
         b_idx = next((i for i, m in enumerate(ordered) if str(m).startswith("Baseline:")), len(ordered))
         ordered.insert(b_idx, "Ensemble")
+    if has_casc and "Cascade" not in ordered:
+        b_idx = next((i for i, m in enumerate(ordered) if str(m).startswith("Baseline:")), len(ordered))
+        ordered.insert(b_idx, "Cascade")
     return ordered
 
 
@@ -617,8 +633,8 @@ def build_compare_scores(
             if not getattr(ws, "has_truth", True):
                 wide_rec[ws.name] = "no truth (CSV)"
                 continue
-            if m_name == "Ensemble":
-                sc = ws.score_for_method("Ensemble")
+            if m_name in ("Ensemble", "Cascade"):
+                sc = ws.score_for_method(m_name)
             elif ws.data_is_fresh() and ws.sim_result is not None:
                 if m_name in ws.method_results and ws.method_results[m_name].status == "done":
                     sc = ws.score_for_method(m_name)
@@ -786,6 +802,7 @@ def save_workspaces(
             "settings_summary": ws.settings_summary(),
             "switches": ws.switches.to_dict(),
             "method_overrides": ws.method_overrides,
+            "cascade_config": ws.cascade_config,
             "status_label": ws.status_label(),
         }
         (ws_dir / "settings.json").write_text(
@@ -812,6 +829,7 @@ def save_workspaces(
             "stability_results": {k: v for k, v in ws.stability_results.items() if k != "_job"},
             "verify_results": {k: v for k, v in ws.verify_results.items() if k != "_job"},
             "ensemble_results": {k: v for k, v in ws.ensemble_results.items() if k != "_job"},
+            "cascade_results": {k: v for k, v in ws.cascade_results.items() if k != "_job"},
         }
         with open(ws_dir / "state.pkl", "wb") as f:
             pickle.dump(state_payload, f, protocol=pickle.HIGHEST_PROTOCOL)
@@ -903,6 +921,7 @@ def load_workspaces(
             csv_meta=dict(settings.get("csv_meta", {})),
             created_at=settings.get("created_at", ""),
             method_overrides=settings.get("method_overrides", {}),
+            cascade_config=settings.get("cascade_config", {}),
             sim_result=state.get("sim_result"),
             sim_signature=state.get("sim_signature"),
             sim_interv_data=state.get("sim_interv_data"),
@@ -918,6 +937,7 @@ def load_workspaces(
             stability_results=state.get("stability_results", {}),
             verify_results=state.get("verify_results", {}),
             ensemble_results=state.get("ensemble_results", {}),
+            cascade_results=state.get("cascade_results", {}),
             stamp=saved_stamp,
         )
         loaded.append(ws)

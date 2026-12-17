@@ -169,6 +169,18 @@ DEFAULT_PARAMS: Dict[str, Any] = {
     "ensemble_default_group_aware": True,
     "ensemble_default_group_agg": "any",
     "ensemble_default_auto_weights": False,
+    # Cascade defaults (Part A — chain methods as filters)
+    "cascade_default_split": True,          # Split: first half screens, second half confirms
+    "cascade_screen_alpha": 0.20,
+    "cascade_confirm_alpha": 0.05,
+    "cascade_min_samples_warn": 300,
+    "cascade_default_preset": "granger_pcmciplus",
+    "cascade_hmm_k_min": 2,
+    "cascade_hmm_k_max": 4,
+    "cascade_cusum_drift": 0.50,
+    "cascade_cusum_thresh": 8.0,
+    "cascade_window_margin_before": 50,
+    "cascade_window_margin_after": 150,
     # Interventions (Step 5)
     "interv_step_size": 1.0,
     "interv_n_repeats": 30,
@@ -360,6 +372,7 @@ METHOD_DATA_TYPE: Dict[str, str] = {
     "Baseline: all": "any",
     "Baseline: empty": "any",
     "Ensemble": "any",
+    "Cascade": "any",
 }
 
 # Evidence groups for group-aware Ensemble voting (Part A / Part B; baselines excluded -> None)
@@ -399,6 +412,7 @@ METHOD_EVIDENCE_GROUP: Dict[str, Optional[str]] = {
     "Baseline: all": None,
     "Baseline: empty": None,
     "Ensemble": None,
+    "Cascade": None,  # Dynamically takes the evidence group of its last stage
 }
 
 

@@ -341,6 +341,26 @@ def run_icp(
             }
             continue
 
+        cand_links = cfg.get("candidate_links")
+        if cand_links is not None:
+            cand_set = {(str(s), str(d), int(l)) for s, d, l in cand_links}
+            allowed_f = [
+                f_i for f_i, (vi, lag, _) in enumerate(feat_meta)
+                if vi == j or (variables[vi], target_name, lag) in cand_set
+            ]
+            has_cross = any(feat_meta[f_i][0] != j for f_i in allowed_f)
+            if not has_cross:
+                per_target[target_name] = {
+                    "status": "accepted",
+                    "n_accepted_sets": 0,
+                    "parents": [],
+                    "candidates": [],
+                    "reason": "no candidate links from previous cascade stage",
+                }
+                continue
+            Z = Z[:, allowed_f]
+            feat_meta = [feat_meta[f_i] for f_i in allowed_f]
+
         cand_idxs = _preselect_candidates_lasso(Z, y, feat_meta, j, max_candidates=max_cand)
         cand_names = [feat_meta[idx][2] for idx in cand_idxs]
 

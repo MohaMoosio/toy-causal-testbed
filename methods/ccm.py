@@ -215,9 +215,18 @@ def run_ccm(
     weights = np.zeros((n_vars, n_vars), dtype=float)
     pair_details: Dict[str, Dict[str, Any]] = {}
 
+    cand_links = cfg.get("candidate_links")
+    allowed_pairs: Optional[set[Tuple[str, str]]] = (
+        {(str(s), str(d)) for s, d, _ in cand_links if s != d}
+        if cand_links is not None
+        else None
+    )
+
     # 3. For each target Y (index j): build M_Y ONCE, compute L_max and L_min simplex weights ONCE,
-    #    then cross-map ALL causes X_i + their 50 surrogates in vectorized matrix ops!
+    #    then cross-map candidate causes X_i + their 50 surrogates in vectorized matrix ops!
     for j in range(n_vars):
+        if allowed_pairs is not None and not any(d == variables[j] for _, d in allowed_pairs):
+            continue
         Ej = E_by_var[variables[j]]
         emb_Y, start = _delay_embed(X[:, j], E=Ej, tau=tau)
         M = len(emb_Y)
@@ -249,6 +258,8 @@ def run_ccm(
         # Test every candidate cause X_i -> Y_j
         for i in range(n_vars):
             if i == j:
+                continue
+            if allowed_pairs is not None and (variables[i], variables[j]) not in allowed_pairs:
                 continue
             x_aligned = X[start : start + M, i]
             surr_aligned = surrogates_all[i][start : start + M, :]  # (M, n_surr)
