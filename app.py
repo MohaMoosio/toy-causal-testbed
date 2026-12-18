@@ -45,6 +45,11 @@ from cascade import (
     stages_from_config,
     validate_cascade,
 )
+from cascade_recommend import (
+    RecommendationReport,
+    lookup_saved_benchmark_score,
+    recommend_cascades,
+)
 from config import (
     ALL_VARS,
     COLORS,
@@ -3858,10 +3863,10 @@ elif active_tab == "Cascade":
         avail_casc_links = list(non_base_casc)
     non_alpha_methods = {"SINDy", "VAR-LiNGAM", "DYNOTEARS", "DirectLiNGAM", "GES"}
 
-    # --- Top Builder Controls: Preset Loader & Split Option ---
+    # --- Top Builder Controls: Preset Loader, Recommend Button & Split Option ---
     if not pres_mode:
         with st.container(border=True):
-            pc1, pc2, pc3 = st.columns([2.2, 0.90, 2.2], vertical_alignment="top")
+            pc1, pc2, pc_rec, pc3 = st.columns([2.05, 0.72, 0.98, 2.05], gap="small", vertical_alignment="top")
             pk_key = _ws_key(active_id, "casc_preset_pick")
             cur_pk = casc_cfg.get("preset_key")
             st.session_state.setdefault(pk_key, cur_pk if cur_pk in CASCADE_PRESET_ORDER else CASCADE_PRESET_ORDER[0])
@@ -3875,6 +3880,25 @@ elif active_tab == "Cascade":
             if pc2.button("Load", width="stretch", key=_ws_key(active_id, "casc_load_preset_btn")):
                 ws.cascade_config = default_cascade_config(preset_key=picked_preset)
                 _clear_cascade_widget_keys(active_id)
+                st.rerun()
+            pc_rec.markdown("<div style='height:1.72rem;'></div>", unsafe_allow_html=True)
+            if pc_rec.button(
+                "✨ Recommend",
+                width="stretch",
+                disabled=not data_is_fresh,
+                key=_ws_key(active_id, "casc_recommend_btn"),
+                help="Run 7 quick statistical checks on the observed data (no ground truth used) and suggest cascades.",
+            ):
+                with st.spinner("Running data checks (no truth used)…"):
+                    rep = recommend_cascades(
+                        ws.sim_result.data_obs,
+                        is_static=bool(current_switches.static),
+                        meta=ws.sim_result.meta,
+                        interv_data=ws.sim_interv_data,
+                        tau_ref=3,
+                        seed=int(current_switches.seed),
+                    )
+                ws.cascade_results["_recommend"] = rep
                 st.rerun()
             pc1.caption(CASCADE_PRESETS[picked_preset]["description"])
 
@@ -3897,6 +3921,119 @@ elif active_tab == "Cascade":
                 SPLIT_EXPLANATION
                 + (" With a time filter, the split happens inside the selected windows." if has_tf_stage else "")
             )
+
+    # --- Part B: Recommendation Panel (shown after user clicks "✨ Recommend") ---
+    rec_rep: RecommendationReport | None = ws.cascade_results.get("_recommend")
+    if rec_rep is not None:
+        with st.container(border=True):
+            rh_l, rh_r = st.columns([4.0, 0.85], vertical_alignment="center")
+            rh_l.markdown(
+                f"#### ✨ Recommended cascades — *data checks only, no truth used* "
+                f"<span style='display:inline-block;white-space:nowrap;font-size:0.82rem;color:#64748B;font-weight:400;'>"
+                f"({rec_rep.n_samples:,} rows × {rec_rep.n_vars} vars · {fmt_runtime(rec_rep.runtime_sec)})</span>",
+                unsafe_allow_html=True,
+            )
+            if not pres_mode and rh_r.button("Hide", width="stretch", key=_ws_key(active_id, "casc_rec_hide_btn")):
+                ws.cascade_results.pop("_recommend", None)
+                st.rerun()
+            st.caption(
+                "All 7 checks inspect only the observed data — never the true graph or preset ID. "
+                "Rules come from reasoning about method assumptions, not from tuning on benchmark scores."
+            )
+
+            import html as _html
+            tr_parts: List[str] = []
+            for ch in rec_rep.checks:
+                if not ch.applicable:
+                    badge_html = (
+                        "<span style='display:inline-block;white-space:nowrap;background:#F1F5F9;color:#475569;"
+                        "border:1px solid #CBD5E1;border-radius:999px;padding:1px 8px;font-size:0.78rem;'>— n/a</span>"
+                    )
+                    row_bg = "#FFFFFF"
+                elif ch.triggered:
+                    badge_html = (
+                        "<span style='display:inline-block;white-space:nowrap;background:#FEF3C7;color:#92400E;"
+                        "border:1px solid #FCD34D;border-radius:999px;padding:1px 8px;font-size:0.78rem;font-weight:600;'>⚠️ Triggered</span>"
+                    )
+                    row_bg = "#FFFDF5"
+                else:
+                    badge_html = (
+                        "<span style='display:inline-block;white-space:nowrap;background:#ECFDF5;color:#065F46;"
+                        "border:1px solid #A7F3D0;border-radius:999px;padding:1px 8px;font-size:0.78rem;'>✓ Clear</span>"
+                    )
+                    row_bg = "#FFFFFF"
+                tr_parts.append(
+                    f"<tr style='background:{row_bg};border-top:1px solid #E2E8F0;'>"
+                    f"<td style='padding:6px 9px;font-weight:600;color:#0F172A;vertical-align:top;width:22%;'>{_html.escape(ch.label)}</td>"
+                    f"<td style='padding:6px 8px;vertical-align:top;width:12%;'>{badge_html}</td>"
+                    f"<td style='padding:6px 9px;color:#334155;vertical-align:top;width:31%;'>{_html.escape(ch.metric_text)}</td>"
+                    f"<td style='padding:6px 9px;color:#1E293B;vertical-align:top;width:35%;'>{_html.escape(ch.suggestion)}</td>"
+                    f"</tr>"
+                )
+            st.markdown(
+                "<div style='border:1px solid #E2E8F0;border-radius:7px;overflow:hidden;margin:0.2rem 0 0.45rem 0;'>"
+                "<table style='width:100%;border-collapse:collapse;font-size:0.84rem;line-height:1.35;'>"
+                "<thead><tr style='background:#F8FAFC;color:#475569;text-align:left;font-size:0.8rem;'>"
+                "<th style='padding:6px 9px;font-weight:600;'>Check</th>"
+                "<th style='padding:6px 8px;font-weight:600;'>Result</th>"
+                "<th style='padding:6px 9px;font-weight:600;'>Observed statistic</th>"
+                "<th style='padding:6px 9px;font-weight:600;'>Implication</th>"
+                "</tr></thead>"
+                f"<tbody>{''.join(tr_parts)}</tbody></table></div>",
+                unsafe_allow_html=True,
+            )
+
+            # General rules (always shown)
+            gr_html = "".join(f"<li>{r_txt}</li>" for r_txt in rec_rep.general_rules)
+            st.markdown(
+                '<div style="background:#F8FAFC;border:1px solid #CBD5E1;border-radius:6px;'
+                'padding:7px 12px;margin:0.35rem 0 0.65rem 0;font-size:0.85rem;color:#334155;">'
+                f'<strong>General rules (always apply):</strong><ul style="margin:3px 0 0 18px;padding:0;">{gr_html}</ul></div>',
+                unsafe_allow_html=True,
+            )
+
+            # Ranked suggestion cards
+            for rec in rec_rep.recommendations:
+                badge = "★ Primary suggestion" if rec.rank == 1 else f"Option #{rec.rank}"
+                sp_pill = "Split ON" if rec.split_data else "Split OFF"
+                with st.container(border=True):
+                    sc_l, sc_r = st.columns([3.8, 1.1], vertical_alignment="center")
+                    sc_l.markdown(
+                        f"**{badge}:** `{rec.title}` &nbsp; "
+                        f"<span style='display:inline-block;white-space:nowrap;background:#EEF4FC;color:{COLORS['truth']};border:1px solid #BFDBFE;"
+                        f"border-radius:999px;padding:1px 8px;font-size:0.78rem;'>{sp_pill}</span>",
+                        unsafe_allow_html=True,
+                    )
+                    sc_l.markdown(f"<span style='font-size:0.9rem;color:#1E293B;'>{rec.reason}</span>", unsafe_allow_html=True)
+                    sc_l.caption(rec.split_reason)
+                    for rw in rec.warnings:
+                        sc_l.caption(f"ℹ️ {rw}")
+                    if not is_csv_ws:
+                        bm = lookup_saved_benchmark_score(current_switches.step_id, rec)
+                        if bm is not None and bm.get("metrics_cell"):
+                            ci_bit = ""
+                            if bm.get("f1_strict_ci_lo") is not None and bm.get("f1_strict_ci_hi") is not None:
+                                ci_bit = f" (95% CI {bm['f1_strict_ci_lo']:.2f}–{bm['f1_strict_ci_hi']:.2f})"
+                            rt_bit = f" · {fmt_runtime(bm['runtime_sec'])}" if pd.notna(bm.get("runtime_sec")) else ""
+                            sc_l.markdown(
+                                f"<div style='display:inline-block;background:#FFFBEB;border:1px solid #FCD34D;"
+                                f"border-radius:5px;padding:2px 8px;font-size:0.8rem;color:#78350F;margin-top:2px;'>"
+                                f"<strong>Step {current_switches.step_id} saved 20-seed score:</strong> "
+                                f"<code>{bm['metrics_cell']}</code>{ci_bit}{rt_bit} — "
+                                f"<em>benchmark result, not used to choose</em></div>",
+                                unsafe_allow_html=True,
+                            )
+                    if not pres_mode and sc_r.button(
+                        "Use this cascade",
+                        type=("primary" if rec.rank == 1 else "secondary"),
+                        width="stretch",
+                        key=_ws_key(active_id, f"casc_rec_use_{rec.rank}"),
+                    ):
+                        import copy as _copy
+                        ws.cascade_config = _copy.deepcopy(rec.cascade_config)
+                        _clear_cascade_widget_keys(active_id)
+                        st.session_state["_pending_toast"] = f"Loaded: {rec.title} (press ▶ Run cascade to run)"
+                        st.rerun()
 
     # --- Live Chain Flow Strip ---
     stages_dicts: List[Dict[str, Any]] = casc_cfg.setdefault("stages", [])
@@ -4106,7 +4243,20 @@ elif active_tab == "Cascade":
                             help="Leave empty to auto-pick the state least like normal operation.",
                         )
                         params["selected_states"] = list(sel_st) if sel_st else None
-                        sp_cols[4].caption("Chooses K by BIC; default keeps the least-normal state.")
+                        md_k = _ws_key(active_id, f"casc_st_{sid}_mdsd")
+                        st.session_state.setdefault(md_k, float(params.get("min_mean_diff_sd", DEFAULT_PARAMS["cascade_hmm_min_mean_diff_sd"])))
+                        params["min_mean_diff_sd"] = float(
+                            sp_cols[3].number_input(
+                                "Min Δμ (SD)",
+                                min_value=0.0,
+                                max_value=3.0,
+                                step=0.1,
+                                format="%.1f",
+                                key=md_k,
+                                help="Minimum mean shift vs normal state on ≥1 variable; otherwise 'not run: no distinct regime'.",
+                            )
+                        )
+                        sp_cols[4].caption("Compares K=1..4 by BIC; stops if K=1 or max Δμ < threshold.")
                     else:
                         wm_k = _ws_key(active_id, f"casc_st_{sid}_wmode")
                         mb_k = _ws_key(active_id, f"casc_st_{sid}_mb")
@@ -4153,7 +4303,8 @@ elif active_tab == "Cascade":
                         st.session_state.setdefault(tm_k, int(params.get("tau_max", base_mcfg.get("tau_max", 2))))
                         st.session_state.setdefault(ms_k, int(params.get("max_samples", base_mcfg.get("max_samples", 500))))
                         params["cond_ind_test"] = str(sp_cols[0].selectbox("CI test", options=["GPDC", "CMIknn"], key=ci_k))
-                        params["tau_max"] = int(sp_cols[1].number_input("tau_max", min_value=1, max_value=3, step=1, key=tm_k))
+                        params["tau_max"] = int(sp_cols[1].number_input("tau_max", min_value=1, max_value=6, step=1, key=tm_k))
+                        params["allow_higher_tau"] = bool(params["tau_max"] > 3)
                         params["max_samples"] = int(sp_cols[2].number_input("max_samples", min_value=100, max_value=1000, step=50, key=ms_k))
                         if params["cond_ind_test"] == "CMIknn":
                             ss_k = _ws_key(active_id, f"casc_st_{sid}_sigs")
@@ -4346,8 +4497,11 @@ elif active_tab == "Cascade":
                     continue
                 st.warning(f"Stage {out.stage_idx} ({out.stage.method}): {w_msg}")
 
-        # --- Time-filter plots (if any time stage ran) ---
-        tf_outcomes = [o for o in casc_res.stage_outcomes if o.stage.filter_type == "time" and o.time_filter_info]
+        # --- Time-filter plots (if any time stage ran and selected windows) ---
+        tf_outcomes = [
+            o for o in casc_res.stage_outcomes
+            if o.stage.filter_type == "time" and o.time_filter_info and o.time_filter_info.get("status") != "not_applicable"
+        ]
         if tf_outcomes and ws.sim_result is not None:
             st.markdown("### Time-filter selected windows")
             for o in tf_outcomes:
@@ -4407,8 +4561,23 @@ elif active_tab == "Cascade":
                     unsafe_allow_html=True,
                 )
 
+        untested_map = getattr(casc_res, "untested_by_edge", None) or {}
+        if untested_map and casc_res.status == "done":
+            u_items = "".join(
+                f"<li><strong>{e_lbl}</strong> — {'; '.join(tags)}</li>"
+                for e_lbl, tags in sorted(untested_map.items())
+            )
+            st.markdown(
+                '<div style="background:#F8FAFC;border:1.5px solid #64748B;border-left:5px solid #475569;'
+                'border-radius:8px;padding:8px 14px;margin-bottom:0.75rem;color:#1E293B;font-size:0.9rem;">'
+                f'<strong>Passed through untested ({len(untested_map)}):</strong> '
+                "A stage only removes links it actually tested and rejected; these could not be tested and passed on unchanged."
+                f"<ul style='margin:5px 0 0 18px;padding:0;'>{u_items}</ul></div>",
+                unsafe_allow_html=True,
+            )
+
         _render_chart(
-            plot_cascade_funnel_chart(casc_res.stage_outcomes, has_truth=casc_res.has_truth, height=260),
+            plot_cascade_funnel_chart(casc_res.stage_outcomes, has_truth=casc_res.has_truth, height=280),
             width="stretch",
             key=_ws_key(active_id, f"casc_funnel_{int(casc_res.total_runtime_sec * 1000)}"),
         )
@@ -4420,12 +4589,22 @@ elif active_tab == "Cascade":
             role_a = "time" if o.stage.filter_type == "time" else (f"{o.stage.role} ({a_str})" if a_str != "—" else o.stage.role)
             if o.stage.filter_type == "time":
                 spd_short = "time"
-            elif "first links" in o.speed_note:
-                spd_short = "full"
-            elif o.speed_gain:
-                spd_short = "native ✓"
+                tkru_str = "—"
+            elif o.status != "done":
+                spd_short = o.status
+                tkru_str = "—"
             else:
-                spd_short = "no speedup"
+                if "first links" in o.speed_note:
+                    spd_short = "full"
+                elif o.speed_gain:
+                    spd_short = "native ✓"
+                else:
+                    spd_short = "no speedup"
+                tp_n = int(getattr(o, "tested_pairs", 0))
+                kp_n = int(getattr(o, "kept_pairs", o.pairs_out))
+                rp_n = int(getattr(o, "rejected_pairs", max(0, o.pairs_in - o.pairs_out)))
+                up_n = int(getattr(o, "untested_pairs", 0))
+                tkru_str = f"{tp_n} / {kp_n} / {rp_n} / {up_n}"
 
             row_f: Dict[str, Any] = {
                 "Stage": f"S{o.stage_idx}: {o.stage.method}",
@@ -4435,7 +4614,14 @@ elif active_tab == "Cascade":
                 "Rows used": f"{o.n_samples_used:,} / {o.n_samples_in:,}",
                 "Vars": o.n_vars_passed,
                 "Pairs in → out": f"{o.pairs_in} → {o.pairs_out}",
-                "Lag cands in → out": f"{o.candidates_in_lags} → {o.candidates_out_lags}",
+                "Tested pairs": int(getattr(o, "tested_pairs", 0)),
+                "Kept pairs": int(getattr(o, "kept_pairs", 0)),
+                "Rejected pairs": int(getattr(o, "rejected_pairs", 0)),
+                "Untested pairs": int(getattr(o, "untested_pairs", 0)),
+                "Tested lags": int(getattr(o, "tested_lags", 0)),
+                "Kept lags": int(getattr(o, "kept_lags", 0)),
+                "Rejected lags": int(getattr(o, "rejected_lags", 0)),
+                "Untested lags": int(getattr(o, "untested_lags", 0)),
                 "Status": o.status,
                 "Speed note": o.speed_note,
                 "Runtime": fmt_runtime(o.runtime_sec),
@@ -4446,7 +4632,7 @@ elif active_tab == "Cascade":
                 "Rows": f"{o.n_samples_used:,}",
                 "Vars": o.n_vars_passed,
                 "Pairs": f"{o.pairs_in} → {o.pairs_out}",
-                "Lag cands": f"{o.candidates_in_lags} → {o.candidates_out_lags}",
+                "T / K / R / U": tkru_str,
             }
             if casc_res.has_truth:
                 row_f["True kept"] = len(o.true_links_kept)
@@ -4458,15 +4644,24 @@ elif active_tab == "Cascade":
             funnel_rows.append(row_f)
             funnel_disp_rows.append(row_d)
         funnel_df = pd.DataFrame(funnel_rows)
-        st.dataframe(pd.DataFrame(funnel_disp_rows), width="stretch", hide_index=True)
+        st.dataframe(
+            pd.DataFrame(funnel_disp_rows),
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "T / K / R / U": st.column_config.Column(
+                    help="Directed pairs at this stage: Tested / Kept / Rejected / Untested (pass-through). Stage 1 untested pairs (e.g. skipped sources) are not emitted."
+                ),
+            },
+        )
 
         # --- 2. Small-Multiple Adjacency Matrices per Stage ---
         st.markdown("### 2. Graph after each stage")
         _render_color_legend()
         if casc_res.has_truth:
             st.caption(
-                "Bold red box (`✕ Sk`) = true direct link dropped at stage *k*; dotted red box = dropped earlier (can never return). "
-                "Rows = cause, columns = effect."
+                "Bold red box (`✕ Sk`) = true direct link rejected at stage *k* (dotted red = rejected earlier; can never return). "
+                "Dashed slate box (`U`) = link passed through untested (`untested by Sk`). Rows = cause, columns = effect."
             )
         link_outcomes = [o for o in casc_res.stage_outcomes if o.stage.filter_type == "links"]
         cards_to_draw: List[tuple[str, Any]] = []

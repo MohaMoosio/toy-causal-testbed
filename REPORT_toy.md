@@ -470,3 +470,154 @@ All numbers come directly from `results/part_b_summary_v2.csv` (`run_part_b_benc
 - `[Result]` **Step `1`, `k = 3 = 0.00` root cause & fix:** On Step 1 (Gaussian noise), Stage 1 frequencies were: `PC` (`v→T: 1.00, w→T: 1.00, T→y: 1.00`; undecided `v_ref—v: 1.00, u—w: 1.00`), `FCI` (`T→y: 1.00`; undecided `v_ref—v, u—w, v—T, w—T: 1.00`), `GES` (same as `PC`), and `DirectLiNGAM` (`v_ref→v: 0.45 / v→v_ref: 0.55`, `u→w: 0.55 / w→u: 0.45`, `v→T: 0.45 / T→v: 0.50`, `w→T: 0.50 / T→w: 0.45`, `T→y: 0.50 / y→T: 0.50`). Because Gaussian noise makes `DirectLiNGAM` flip directions 50/50 while detecting **95–100 % pair adjacency**, checking only single-direction `f_dir >= 0.60` dropped the entire `Noise shape` group to zero edges. Tracking exact pair-adjacency stability `freq_pair` (marking stable pairs with unstable direction as `undecided` instead of dropping them) fixes `k = 3` from `0.00` to `0.75 / 0.75 / 3/5 / W=0` (covered by a regression test in `tests/test_part_b_ensemble.py`).
 - `[Interpretation]` **Honest conclusion vs the fair oracle baseline:** When a single method is given the same 20-seed stability filter *and* you already know which method fits the preset (the winner switches among `PC`, `PCMCI+`, `VAR-LiNGAM`, and `SINDy`), that oracle usually beats Majority on strict F1 because heterogeneous groups share indirect chains (`F1 lenient` stays `0.91–1.00` on 12/18 rows). Majority's practical value is avoiding single-method blind spots (e.g. `PCMCI+` missing `v → T` on Steps `4, 5, 7, 8`; `SINDy`/`DYNOTEARS` missing `h → T` on `4e-nonlin`) with zero wrong arrows (`W = 0`) on 13 of 18 rows.
 
+---
+
+## 7. Cascade View: Sequential Filtering & Data-Only Recommendations
+
+### 7.1 Design & Four Fixes After STOP A v1
+
+A **Cascade** chains causal-discovery stages sequentially (`cascade.py`): each **links** stage filters the candidate `(source, target, lag)` set passed forward while **keeping every observed variable in the data** (so omitting a common cause never introduces spurious confounding downstream). Tigramite receives native `link_assumptions`; `Granger`, `SINDy`, and `ICP` restrict regressors/candidate sets directly; `CCM` tests only candidate pairs; methods that cannot filter natively (`PC`, `GES`, `FCI`, `DirectLiNGAM`, `VAR-LiNGAM`, `DYNOTEARS`) fit on full data, intersect the output with the incoming candidate set, and display `"no speed gain"`.
+
+Four fixes were applied after STOP A v1 (old v1 snapshot preserved in `results/cascade_stop_a_v1_summary.csv` and `results/cascade_stop_a_v1_table.md`):
+
+1. **Untested links pass through:** A stage may remove a link only if it actually tested and rejected it. Links it cannot test—lag `0` for lagged-only methods, lags `> tau_max`, skipped pairs (`Event study` non-intervened sources, `CCM` skipped pairs, restricted `Granger` low-df targets), and targets where `ICP` returns `"no invariant set"`—pass forward unchanged, marked `"untested by Sk"` (dashed outline and `U` badge in the matrix; `tested / kept / rejected / untested` counts in the funnel). A dedicated `open_lag0_pairs` tracker prevents spurious lag-0 pass-through between two consecutive lagged-only stages while still letting `Granger → PCMCI+` discover lag-0 `T → y` and letting `PCMCI+ → GPDC` preserve it.
+2. **Uniform `tau_max = 5` on `4d` and `8`:** Matches the Ensemble v2 lag-controlled protocol (`apply_uniform_tau_to_config()`): every stage and its standalone `"last alone"` baseline run at `tau_max = 5`, including `Granger` at fixed lag `5` (no BIC) and `PCMCI-nonlinear` with `allow_higher_tau = True`.
+3. **Strict HMM time-filter gate:** `run_hmm_time_filter()` compares `K = 2..4` BIC against a single-state `K = 1` baseline and requires at least one non-majority state to differ by `max |Δμ| ≥ 0.50 SD` from the majority (normal) state on at least one variable; otherwise it returns `"not run: no distinct regime"` and stops cleanly. `run_change_window_filter()` also reads simulator fault onsets, additive steps, and `do`-interventions.
+4. **Split ON vs OFF side by side:** All STOP A v2 runs were executed both with `split_data = True` (disjoint chronological halves/thirds across links stages) and `split_data = False` (same data for every stage).
+
+### 7.2 STOP A v2 — Five Example Cascades (20 Seeds, Split ON vs OFF)
+
+Source: `results/cascade_stop_a_v2_raw.csv`, `results/cascade_stop_a_v2_summary.csv`, `results/cascade_stop_a_v2_table.md` (`1,700` rows: `1,520` `done`, `180` `not_applicable` [ICP without regimes], `0` `failed`, `0` duplicates). Bonus rows marked `*` enable `regime_changes = True` so `SINDy → ICP` can run.
+
+| Step | Cascade | Split ON (F1s/F1l/Rec/W) | Split OFF (F1s/F1l/Rec/W) | Last alone (F1s/F1l/Rec/W) | Δ(ON−OFF) | Runtime (ON / OFF / alone) | Speedup (ON) | True lost / Untested (Split ON) |
+|---|---|---|---|---|---:|---|---:|---|
+| `2` | 1. Granger → PCMCI+ | `0.98 / 0.99 / 5.0/5 / W=0.0` | `0.99 / 0.99 / 5.0/5 / W=0.1` | `0.97 / 0.98 / 5.0/5 / W=0.2` | -0.00 | 0.38s / 0.53s / 1.06s | 2.80× | lost: S1:Granger: 0.0 | S2:PCMCI+: 0.1 (v→T 5%) |
+| `2` | 2. SINDy → ICP | `not run (no regimes)` | `not run (no regimes)` | `not run (no regimes)` | — | — / — / — | — | lost: — |
+| `2` | 3. PCMCI → PCMCI-nl (CMIknn) | `0.43 / 0.50 / 2.9/5 / W=3.4` | `0.44 / 0.48 / 2.8/5 / W=4.0` | `0.53 / 0.54 / 2.4/5 / W=1.1` | -0.01 | 38.4s / 41.7s / 1.33m | 2.07× | lost: S1:PCMCI: 0.0 | S2:PCMCI-nonlinear: 2.1 (v→T 80%, w→T 70%) · untested: S2:PCMCI-nonlinear: 5.6 (w→y 40%, T→u 30%) |
+| `2` | 4. HMM (time) → PCMCI+ | `0.68 / 0.71 / 3.3/5 / W=1.1` | `same (1 link st.)` | `0.97 / 0.98 / 5.0/5 / W=0.2` | +0.00 | 1.97s / 1.97s / 1.06s | 0.54× | lost: S2:PCMCI+: 1.1 (w→T 60%, v→T 45%) |
+| `2` | 5. Granger → PCMCI+ → PCMCI-nl (GPDC) | `0.93 / 0.97 / 4.9/5 / W=0.1` | `0.95 / 0.99 / 4.9/5 / W=0.0` | `0.59 / 0.74 / 5.0/5 / W=3.9` | -0.01 | 3.26s / 3.55s / 9.94s | 3.05× | lost: S1:Granger: 0.0 | S2:PCMCI+: 0.1 (T→y 5%, v→T 5%) | S3:PCMCI-nonlinear: 0.0 · untested: S3:PCMCI-nonlinear: 1.9 (T→y 90%, u→w 15%) |
+| `4` | 1. Granger → PCMCI+ | `0.89 / 0.93 / 5.2/6 / W=0.0` | `0.82 / 0.91 / 5.6/6 / W=0.7` | `0.87 / 0.96 / 5.7/6 / W=0.1` | +0.07 | 0.69s / 1.00s / 1.68s | 2.44× | lost: S1:Granger: 0.0 | S2:PCMCI+: 0.8 (v→T 75%) |
+| `4` | 2. SINDy → ICP | `not run (no regimes)` | `not run (no regimes)` | `not run (no regimes)` | — | — / — / — | — | lost: — |
+| `4` | 3. PCMCI → PCMCI-nl (CMIknn) | `0.49 / 0.78 / 5.0/6 / W=1.8` | `0.52 / 0.78 / 5.0/6 / W=1.8` | `0.51 / 0.64 / 3.0/6 / W=0.1` | -0.03 | 50.5s / 49.6s / 1.38m | 1.64× | lost: S1:PCMCI: 0.0 | S2:PCMCI-nonlinear: 1.1 (u→w 30%, v→T 25%) · untested: S2:PCMCI-nonlinear: 11.5 (y→u 85%, w→u 85%) |
+| `4` | 4. HMM (time) → PCMCI+ | `0.48 / 0.65 / 3.2/6 / W=0.5` | `same (1 link st.)` | `0.87 / 0.96 / 5.7/6 / W=0.1` | +0.00 | 2.08s / 2.08s / 1.68s | 0.81× | lost: S2:PCMCI+: 1.7 (w→T 60%, v→T 50%) |
+| `4` | 5. Granger → PCMCI+ → PCMCI-nl (GPDC) | `0.85 / 0.91 / 5.0/6 / W=0.1` | `0.79 / 0.93 / 5.8/6 / W=0.8` | `0.54 / 0.89 / 5.8/6 / W=1.2` | +0.05 | 3.12s / 3.99s / 8.98s | 2.88× | lost: S1:Granger: 0.0 | S2:PCMCI+: 0.8 (v→T 70%, T→y 10%) | S3:PCMCI-nonlinear: 0.1 (v→T 5%) · untested: S3:PCMCI-nonlinear: 2.5 (y→u 100%, T→y 90%) |
+| `4d` (τ=5) | 1. Granger → PCMCI+ | `0.74 / 0.78 / 3.9/6 / W=0.0` | `0.81 / 0.84 / 4.4/6 / W=0.1` | `0.80 / 0.88 / 4.8/6 / W=0.1` | -0.06 | 0.70s / 1.02s / 1.95s | 2.78× | lost: S1:Granger: 0.0 | S2:PCMCI+: 2.1 (v→T 100%, w→T 60%) |
+| `4d` (τ=5) | 2. SINDy → ICP | `0.14 / 0.15 / 1.1/6 / W=2.9` | `0.12 / 0.14 / 0.8/6 / W=1.9` | `0.13 / 0.14 / 0.6/6 / W=0.1` | +0.02 | 0.35s / 0.47s / 0.54s | 1.56× | lost: S1:SINDy: 0.0 | S2:ICP: 4.8 (T→y 100%, y→u 90%) · untested: S2:ICP: 3.9 (T→v_ref 45%, u→v_ref 45%) |
+| `4d` (τ=5) | 3. PCMCI → PCMCI-nl (CMIknn) | `0.28 / 0.31 / 1.1/6 / W=0.1` | `0.34 / 0.36 / 1.4/6 / W=0.1` | `0.31 / 0.37 / 1.8/6 / W=1.1` | -0.06 | 2.32m / 2.32m / 5.20m | 2.24× | lost: S1:PCMCI: 0.0 | S2:PCMCI-nonlinear: 4.8 (v→T 100%, v_ref→v 100%) |
+| `4d` (τ=5) | 4. HMM (time) → PCMCI+ | `0.55 / 0.62 / 2.8/6 / W=0.2` | `same (1 link st.)` | `0.80 / 0.88 / 4.8/6 / W=0.1` | +0.00 | 2.43s / 2.43s / 1.95s | 0.81× | lost: S2:PCMCI+: 1.8 (v→T 90%, w→T 45%) |
+| `4d` (τ=5) | 5. Granger → PCMCI+ → PCMCI-nl (GPDC) | `0.59 / 0.63 / 2.9/6 / W=0.1` | `0.63 / 0.65 / 3.0/6 / W=0.1` | `0.45 / 0.68 / 4.5/6 / W=2.6` | -0.04 | 7.36s / 7.98s / 29.7s | 4.03× | lost: S1:Granger: 0.0 | S2:PCMCI+: 1.4 (v→T 80%, w→T 30%) | S3:PCMCI-nonlinear: 1.6 (v_ref→v 55%, w→T 55%) · untested: S3:PCMCI-nonlinear: 3.0 (y→u 100%, T→y 90%) |
+| `4e-nonlin` | 1. Granger → PCMCI+ | `0.90 / 0.92 / 6.8/8 / W=0.1` | `0.90 / 0.92 / 7.0/8 / W=0.1` | `0.79 / 0.88 / 6.5/8 / W=0.3` | -0.01 | 0.62s / 0.99s / 1.59s | 2.56× | lost: S1:Granger: 0.3 (h→T 35%) | S2:PCMCI+: 0.8 (h→T 60%, v→T 10%) |
+| `4e-nonlin` | 2. SINDy → ICP | `not run (no regimes)` | `not run (no regimes)` | `not run (no regimes)` | — | — / — / — | — | lost: — |
+| `4e-nonlin` | 3. PCMCI → PCMCI-nl (CMIknn) | `0.48 / 0.61 / 5.9/8 / W=5.7` | `0.45 / 0.55 / 5.2/8 / W=6.2` | `0.36 / 0.37 / 2.1/8 / W=1.0` | +0.03 | 49.9s / 49.7s / 1.55m | 1.86× | lost: S1:PCMCI: 0.1 (h→T 5%) | S2:PCMCI-nonlinear: 2.0 (v_ref→v 65%, u→w 55%) · untested: S2:PCMCI-nonlinear: 14.7 (T→y 95%, v→T 95%) |
+| `4e-nonlin` | 4. HMM (time) → PCMCI+ | `0.73 / 0.75 / 5.7/8 / W=1.4` | `same (1 link st.)` | `0.79 / 0.88 / 6.5/8 / W=0.3` | +0.00 | 2.31s / 2.31s / 1.59s | 0.69× | lost: S2:PCMCI+: 1.9 (h→T 65%, v→T 60%) |
+| `4e-nonlin` | 5. Granger → PCMCI+ → PCMCI-nl (GPDC) | `0.86 / 0.88 / 6.5/8 / W=0.2` | `0.87 / 0.92 / 7.0/8 / W=0.2` | `0.57 / 0.69 / 7.7/8 / W=7.0` | -0.02 | 4.49s / 5.38s / 13.0s | 2.90× | lost: S1:Granger: 0.2 (h→T 25%) | S2:PCMCI+: 1.0 (h→T 65%, w→T 10%) | S3:PCMCI-nonlinear: 0.1 (h→T 5%) · untested: S3:PCMCI-nonlinear: 1.6 (T→y 85%, h→w 15%) |
+| `8` (τ=5) | 1. Granger → PCMCI+ | `0.75 / 0.79 / 8.6/13 / W=0.1` | `0.79 / 0.83 / 9.4/13 / W=0.1` | `0.79 / 0.84 / 9.7/13 / W=0.5` | -0.05 | 2.35s / 3.89s / 5.88s | 2.50× | lost: S1:Granger: 1.1 (v_ref→w 60%, y→a 30%) | S2:PCMCI+: 2.2 (v→T 100%, v→u 45%) |
+| `8` (τ=5) | 2. SINDy → ICP | `0.14 / 0.17 / 1.9/13 / W=3.5` | `0.16 / 0.20 / 1.9/13 / W=1.4` | `0.06 / 0.07 / 0.5/13 / W=0.1` | -0.02 | 0.53s / 0.75s / 0.86s | 1.62× | lost: S1:SINDy: 1.2 (v_ref→w 95%, a→u 25%) | S2:ICP: 9.8 (T→y 100%, T→y2 100%) · untested: S2:ICP: 6.2 (T→a 30%, s→a 30%) |
+| `8` (τ=5) | 3. PCMCI → PCMCI-nl (CMIknn) | `0.36 / 0.41 / 3.7/13 / W=1.4` | `0.37 / 0.41 / 3.7/13 / W=1.2` | `0.31 / 0.37 / 3.9/13 / W=4.1` | -0.00 | 4.65m / 4.72m / 11.77m | 2.53× | lost: S1:PCMCI: 0.5 (v_ref→w 30%, s→u 15%) | S2:PCMCI-nonlinear: 8.8 (v_ref→v 100%, y→u 100%) |
+| `8` (τ=5) | 4. HMM (time) → PCMCI+ | `0.58 / 0.60 / 6.2/13 / W=1.4` | `same (1 link st.)` | `0.79 / 0.84 / 9.7/13 / W=0.5` | +0.00 | 7.48s / 7.48s / 5.88s | 0.79× | lost: S2:PCMCI+: 3.4 (v→T 80%, v→u 55%) |
+| `8` (τ=5) | 5. Granger → PCMCI+ → PCMCI-nl (GPDC) | `0.61 / 0.63 / 6.2/13 / W=0.2` | `0.72 / 0.75 / 8.1/13 / W=0.4` | `0.41 / 0.60 / 9.3/13 / W=8.7` | -0.11 | 13.4s / 17.0s / 1.08m | 4.83× | lost: S1:Granger: 1.6 (v_ref→w 85%, y→a 50%) | S2:PCMCI+: 2.0 (v→T 75%, v→u 50%) | S3:PCMCI-nonlinear: 1.6 (w→T 55%, v_ref→v 45%) · untested: S3:PCMCI-nonlinear: 7.5 (y→u 100%, s→u 95%) |
+| `2+regimes` * | 2. SINDy → ICP | `0.42 / 0.47 / 3.5/5 / W=6.0` | `0.44 / 0.50 / 4.0/5 / W=7.2` | `0.69 / 0.84 / 3.8/5 / W=0.1` | -0.03 | 0.37s / 0.54s / 0.55s | 1.48× | lost: S1:SINDy: 0.0 | S2:ICP: 1.6 (T→y 100%, u→w 25%) · untested: S2:ICP: 6.0 (T→v_ref 75%, y→v_ref 70%) |
+| `4+regimes` * | 2. SINDy → ICP | `0.39 / 0.46 / 2.9/6 / W=3.5` | `0.46 / 0.54 / 3.5/6 / W=3.7` | `0.47 / 0.52 / 2.2/6 / W=0.1` | -0.06 | 0.35s / 0.46s / 0.57s | 1.65× | lost: S1:SINDy: 0.0 | S2:ICP: 3.1 (T→y 100%, w→T 85%) · untested: S2:ICP: 4.7 (w→v_ref 75%, v→v_ref 70%) |
+
+#### What Changed vs STOP A v1
+
+- `[Result]` **Untested pass-through (Fix 1) strongly lifted Preset #5 (`Granger → PCMCI+ → GPDC`) on every preset** because lagged-only `GPDC` no longer wiped out instantaneous `T → y` (and closed-loop `y → u`, `a → u`, `s → u`):
+  - Step `2`: `0.85 → 0.93` (Split OFF `0.95`, `3.05×` faster than `GPDC` alone `0.59`).
+  - Step `4`: `0.75 → 0.85` (Split OFF `0.79`, vs `GPDC` alone `0.54`).
+  - Step `4e-nonlin`: `0.84 → 0.86` (Split OFF `0.87`, vs `GPDC` alone `0.57`).
+  - Step `4d (τ=5)`: `0.35 → 0.59` (Split OFF `0.63`, combined with Fix 2).
+  - Step `8 (τ=5)`: `0.41 → 0.61` (Split OFF `0.72`, `4.83×` faster than `GPDC` alone `0.41`).
+- `[Interpretation]` **Two honest trade-offs exposed by Fix 1:** when a *loose* screen feeds a downstream stage with *narrower* coverage, unverified loose-screen false positives survive as `"untested"`:
+  1. **Preset #3 (`PCMCI [τ=2] → CMIknn [τ=1]`)** on `2, 4, 4e-nonlin`: lag-2 links from loose `PCMCI` (`5.6`, `11.5`, `14.7` mean pairs) pass through `CMIknn` untested, boosting recall but also wrong arrows (`W = 3.4, 1.8, 5.7`), dropping F1 strict (`2`: `0.59 → 0.43`; `4`: `0.61 → 0.49`; `4e-nonlin`: `0.51 → 0.48`). On `4d` and `8`, where Fix 2 aligns both stages to `τ = 5`, zero lag-2 links pass through untested.
+  2. **Preset #2 (`SINDy → ICP`)** on `2+regimes` and `4+regimes`: `ICP` rightly reports `"no invariant set"` on the directly intervened root `v_ref`, so loose `SINDy`'s reverse candidates (`T → v_ref`, `y → v_ref`) pass through untested (`W: 0.1 → 6.0` and `0.1 → 3.5`; F1 `0.66 → 0.42` and `0.51 → 0.39`).
+- `[Result]` **Uniform `tau_max = 5` (Fix 2) & STOP gate B timing note:** Lifting `τ` from `3 → 5` raised `Granger → PCMCI+` (`4d`: `0.71 → 0.74`, OFF `0.81`; `8`: `0.72 → 0.75`, OFF `0.79`) and standalone `PCMCI+` (`4d`: `0.76 → 0.80`; `8`: `0.73 → 0.79`). On an idle machine, standalone `CMIknn` at `tau_max = 5` on Step `8` takes `251.9 s` (`< 300 s` STOP gate B; `4d`: `117.4 s`; `GPDC` `8`: `34.9 s`, `4d`: `20.1 s`); under 6-worker parallel hyperthreading contention, `seed 42` stretched `2.24×` (`251.9 s → 563.8 s`, mean `11.77 min` vs cascade `4.65 min`, `2.53×` faster; the slowest single seed `43` took `733.6 s` parallel, `~327 s` estimated idle).
+- `[Result]` **Split ON vs OFF (Fix 4):** Across the `19` multi-links-stage pairs (excluding 1-links-stage `HMM → PCMCI+`), `mean(ON − OFF) = -0.019` (median `-0.016`; `ON > OFF` by `> 0.02`: `3`, `OFF > ON` by `> 0.02`: `8`, ties `|Δ| ≤ 0.02`: `8`).
+  - On clean `τ ≤ 3` presets (`2, 4, 4e-nonlin`): `mean = +0.007` — Split ON wins on Step `4` (`+0.07` on `Granger → PCMCI+`, `+0.05` on Preset #5). Mechanistically, at `N = 5,000` (Split OFF), Granger's BIC on Step `4` picked lag `4` or `5` (`> PCMCI+`'s `τ = 3`), passing `3.9` mean lag-4/5 pairs through `PCMCI+` untested (`W = 0.7`), whereas on `N = 2,500` (Split ON) BIC stayed `≤ 3` (`0` untested, `W = 0.0`).
+  - On complex `τ = 5` presets (`4d, 8`, which also carry the `F10` ramp): `mean = -0.041` (2-stage overall `-0.016`, 3-stage overall `-0.027`), peaking at `−0.11` on Step `8` 3-stage `Granger → PCMCI+ → GPDC` where `N / 3 = 1,667` samples/stage and the `F10` ramp divides across stages.
+
+#### Fix 3 — HMM Time Filter on Event & Regime Steps (`5`, `7`, `2+regimes`)
+
+Source: `results/cascade_stop_a_v2_events_table.md` (`20` seeds each).
+
+| Step / Event | Done / 20 | Mean K (BIC) | Max Δμ (SD) | Mean rows kept | Cascade 4: HMM → PCMCI+ | PCMCI+ alone (α=0.05, τ=3) | ΔF1s | Runtime (casc / alone) |
+|---|---:|---:|---:|---:|---|---|---:|---|
+| `5` | 20/20 | 3.9 | 1.95 | 855 / 5000 | `0.48 / 0.65 / 3.2/6 / W=0.5` | `0.87 / 0.96 / 5.7/6 / W=0.1` | -0.39 | 2.10s / 1.66s |
+| `5+step_Tref` | 20/20 | 3.9 | 2.03 | 925 / 5000 | `0.47 / 0.65 / 3.1/6 / W=0.3` | `0.73 / 0.90 / 5.0/6 / W=0.1` | -0.26 | 2.09s / 1.70s |
+| `5+step_vref` | 20/20 | 4.0 | 1.96 | 841 / 5000 | `0.48 / 0.62 / 3.0/6 / W=0.3` | `0.80 / 0.92 / 5.2/6 / W=0.1` | -0.32 | 1.96s / 1.59s |
+| `7` | 20/20 | 4.0 | 1.90 | 836 / 5000 | `0.46 / 0.63 / 3.0/6 / W=0.4` | `0.68 / 0.82 / 5.3/6 / W=1.6` | -0.21 | 2.57s / 2.51s |
+| `7+wear` | 20/20 | 3.9 | 1.93 | 730 / 5000 | `0.44 / 0.58 / 2.8/6 / W=0.5` | `0.66 / 0.84 / 5.3/6 / W=1.4` | -0.22 | 1.67s / 2.01s |
+| `7+bias` | 20/20 | 4.0 | 1.94 | 801 / 5000 | `0.43 / 0.59 / 2.7/6 / W=0.3` | `0.53 / 0.73 / 4.3/6 / W=1.6` | -0.10 | 1.93s / 2.80s |
+| `2+regimes` | 20/20 | 3.9 | 2.02 | 1057 / 5000 | `0.75 / 0.80 / 4.0/5 / W=0.8` | `0.98 / 0.98 / 5.0/5 / W=0.2` | -0.22 | 1.61s / 1.16s |
+
+- `[Result]` On stationary i.i.d. Gaussian noise (verified in unit tests), the `K = 1` BIC gate cleanly rejects and returns `"not run: no distinct regime"`. On all simulator event steps above, the piecewise-constant random-step `v_ref` excitation (`N(0, 1)` held for 50–150 samples) still creates multi-modal signal levels that make a raw-level diagonal `GaussianHMM` select `K = 3.9–4.0` with `max |Δμ| = 1.90–2.03 SD ≥ 0.50` (`20/20` runs pass), keeping `730–1,057 / 5,000` samples.
+- `[Interpretation]` Discarding `~80 %` of rows leaves `HMM → PCMCI+` below full-data `PCMCI+` on F1 strict across every event step (`ΔF1s = −0.10` to `−0.39`), though on faulted Step `7` variants it cuts wrong arrows sharply (`7`: `W = 0.4` vs `1.6`; `7+wear`: `0.5` vs `1.4`; `7+bias`: `0.3` vs `1.6`, `ΔF1s = −0.10`). Isolating true *fault* regimes rather than setpoint shifts requires fitting the HMM on controller/model residuals (or using the `Change / fault windows` time filter).
+
+### 7.3 Part B — Truth-Free Recommendation Rules & 16-Preset Benchmark
+
+`cascade_recommend.py` (`recommend_cascades()`) inspects **only** observed data `df_obs` (plus optional labeled environments/event timestamps); its function signature never accepts a true graph, preset ID, or switches. All seven diagnostic checks and the split threshold were written **from reasoning about method assumptions, never tuned on benchmark scores** (also documented in `README.md`):
+
+- **Seven checks:** many variables (`d > 10` → cheap Granger screen), nonlinearity (quadratic residual partial `R² ≥ 0.15, p < 10⁻⁴` → end with nonlinear PCMCI `GPDC`/`CMIknn`), non-Gaussian residuals (Shapiro-Wilk → `VAR-LiNGAM`/`DirectLiNGAM` orientation stage), regime changes (labeled environments + HMM/CUSUM → offer `ICP` / time filter), long delays (partial cross-correlation peak after projecting out lags `1..τ_ref` at lag `> τ_ref` → raise `tau_max` uniformly in every stage), closed loop suspected (strong two-way multivariate VAR Granger links, `p < 10⁻³` → classic `PCMCI` screen instead of `PCMCI+`), and short data (`N < 1,000` → max 2 stages, Split OFF).
+- **Split rule (reasoning-based, incorporating STOP A v2 insight):** Recommend **Split ON** only when each links stage receives at least `max(1,000, 40 × d × τ_max)` samples (the standard `~40` observations-per-lagged-regressor rule of thumb under autocorrelation), plus an explicit warning whenever labeled ramps/regimes are present that a chronological split may place different regimes in different stages (`ICP` stratifies across regimes automatically).
+- **Decoupled benchmark lookup (simulator only):** `lookup_saved_benchmark_score()` runs *after* a suggestion is chosen and renders the saved 20-seed score in a separate pill explicitly labelled **`benchmark result, not used to choose`**.
+
+#### 16-Preset Benchmark (20 Seeds, Mean ± 95% CI)
+
+Source: `results/cascade_benchmark_raw.csv`, `results/cascade_summary.csv`, `results/cascade_benchmark_table.md` (`run_cascade_benchmark.py`, `4,340` rows: `3,858` `done`, `480` `not_applicable` [`ICP` without regimes], `2` `failed`, `0` duplicates; uniform `tau_max = 5` on `4d` and `8`; `980` matching rows reused from STOP A v2 and `100` verified byte-identical observational Step `4` rows copied to Step `5`).
+
+| Step | Best example cascade (mean ± 95% CI) | Best single method (mean ± 95% CI) | Recommended cascade (mean ± 95% CI) | Rec. within 0.05 of best | Runtime (rec vs best single) |
+|---|---|---|---|---:|---|
+| `1` | PC → GES: `0.65 ± 0.06` (`0.65 / 0.65 / 2.5/5 / W=0.0`) | PC (α=0.01): `0.75 ± 0.00` (`0.75 / 0.75 / 3.0/5 / W=0.0`) | PC (screen) → GES (confirm): `0.65 ± 0.06` (`0.65 / 0.65 / 2.5/5 / W=0.0`) | 18/20 (90%) | 0.03s / 0.01s |
+| `2` | 1. Granger → PCMCI+: `0.98 ± 0.03` (`0.98 / 0.99 / 5.0/5 / W=0.0`) | PCMCI+ (α=0.05): `0.97 ± 0.03` (`0.97 / 0.98 / 5.0/5 / W=0.2`) | 1. Granger (screen, α 0.2) → PCMCI+ (confirm): `0.98 ± 0.03` (`0.98 / 0.99 / 5.0/5 / W=0.0`) | 19/20 (95%) | 0.31s / 1.06s |
+| `2b` | 1. Granger → PCMCI+: `0.82 ± 0.02` (`0.82 / 0.99 / 5.0/5 / W=0.1`) | PCMCI+ (α=0.05): `0.82 ± 0.01` (`0.82 / 1.00 / 5.0/5 / W=0.1`) | Granger (screen) → VAR-LiNGAM (confirm): `0.75 ± 0.04` (`0.75 / 0.93 / 5.0/5 / W=0.8`) | 6/20 (30%) | 0.14s / 2.04s |
+| `3a` | 1. Granger → PCMCI+: `0.81 ± 0.03` (`0.81 / 0.99 / 3.0/3 / W=0.0`) | PCMCI+ (α=0.05): `0.73 ± 0.06` (`0.73 / 0.93 / 2.9/3 / W=0.3`) | 1. Granger (screen, α 0.2) → PCMCI+ (confirm) (τ=6): `0.82 ± 0.02` (`0.82 / 1.00 / 3.0/3 / W=0.0`) | 14/20 (70%) | 0.98s / 1.00s |
+| `3b` | 1. Granger → PCMCI+: `0.98 ± 0.02` (`0.98 / 0.99 / 5.0/5 / W=0.1`) | PCMCI+ (α=0.05): `0.94 ± 0.04` (`0.94 / 0.96 / 5.0/5 / W=0.4`) | PCMCI (screen) → PCMCI+ (confirm) (τ=6): `0.91 ± 0.06` (`0.91 / 0.95 / 4.6/5 / W=0.0`) | 13/20 (65%) | 3.04s / 1.60s |
+| `3b-strong` | 1. Granger → PCMCI+: `0.96 ± 0.03` (`0.96 / 0.97 / 5.0/5 / W=0.2`) | PCMCI+ (α=0.05): `0.95 ± 0.03` (`0.95 / 0.97 / 5.0/5 / W=0.3`) | PCMCI (screen) → PCMCI+ (confirm): `0.93 ± 0.05` (`0.93 / 0.96 / 4.7/5 / W=0.1`) | 14/20 (70%) | 1.87s / 1.39s |
+| `4` | 1. Granger → PCMCI+: `0.89 ± 0.03` (`0.89 / 0.93 / 5.2/6 / W=0.0`) | PCMCI+ (α=0.05): `0.87 ± 0.03` (`0.87 / 0.96 / 5.7/6 / W=0.1`) | PCMCI (screen) → PCMCI+ (confirm): `0.82 ± 0.05` (`0.82 / 0.92 / 5.2/6 / W=0.0`) | 8/20 (40%) | 1.71s / 1.68s |
+| `4b` | 5. Granger → PCMCI+ → PCMCI-nl (GPDC): `0.86 ± 0.04` (`0.86 / 0.95 / 6.5/7 / W=0.1`) | PCMCI+ (α=0.05): `0.87 ± 0.04` (`0.87 / 0.97 / 6.7/7 / W=0.1`) | PCMCI (screen) → PCMCI+ (confirm) (τ=5): `0.85 ± 0.04` (`0.85 / 0.94 / 6.2/7 / W=0.0`) | 11/20 (55%) | 2.50s / 1.13s |
+| `4b-hidden` | 1. Granger → PCMCI+: `0.88 ± 0.04` (`0.88 / 0.99 / 3.0/3 / W=0.0`) | PCMCI+ (α=0.05): `0.87 ± 0.02` (`0.87 / 1.00 / 3.0/3 / W=0.0`) | PCMCI (screen) → PCMCI+ (confirm) (τ=5): `0.85 ± 0.04` (`0.85 / 0.98 / 2.9/3 / W=0.0`) | 10/20 (50%) | 1.08s / 0.42s |
+| `4c` | 5. Granger → PCMCI+ → PCMCI-nl (GPDC): `0.81 ± 0.04` (`0.81 / 0.90 / 6.5/8 / W=0.0`) | PCMCI+ (α=0.05): `0.84 ± 0.04` (`0.84 / 0.96 / 7.7/8 / W=0.3`) | PCMCI (screen) → PCMCI+ (confirm) (τ=6): `0.76 ± 0.05` (`0.76 / 0.90 / 6.7/8 / W=0.1`) | 8/19 (42%) | 24.3s / 2.80s |
+| `4d` (τ=5) | 1. Granger → PCMCI+: `0.74 ± 0.05` (`0.74 / 0.78 / 3.9/6 / W=0.0`) | PCMCI+ (α=0.05): `0.80 ± 0.03` (`0.80 / 0.88 / 4.8/6 / W=0.1`) | PCMCI (screen) → PCMCI+ (confirm) (τ=5): `0.76 ± 0.05` (`0.76 / 0.81 / 4.2/6 / W=0.1`) | 13/20 (65%) | 2.71s / 1.95s |
+| `4e-nonlin` | 1. Granger → PCMCI+: `0.90 ± 0.03` (`0.90 / 0.92 / 6.8/8 / W=0.1`) | VAR-LiNGAM (thr=0.05): `0.89 ± 0.05` (`0.89 / 0.92 / 7.7/8 / W=1.1`) | 5. Granger (screen) → PCMCI+ (screen) → PCMCI-nonlinear (confirm) (τ=5): `0.85 ± 0.03` (`0.85 / 0.89 / 6.6/8 / W=0.1`) | 8/20 (40%) | 8.38s / 0.20s |
+| `5` | 1. Granger → PCMCI+: `0.89 ± 0.03` (`0.89 / 0.93 / 5.2/6 / W=0.0`) | PCMCI+ (α=0.05): `0.87 ± 0.03` (`0.87 / 0.96 / 5.7/6 / W=0.1`) | PCMCI (screen) → PCMCI+ (confirm): `0.82 ± 0.05` (`0.82 / 0.92 / 5.2/6 / W=0.0`) | 8/20 (40%) | 1.60s / 1.66s |
+| `6` | 5. Granger → PCMCI+ → PCMCI-nl (GPDC): `0.65 ± 0.05` (`0.65 / 0.96 / 2.9/3 / W=0.1`) | PCMCI+ (α=0.05): `0.60 ± 0.05` (`0.60 / 0.96 / 2.9/3 / W=0.1`) | PCMCI (screen) → PCMCI+ (confirm): `0.59 ± 0.07` (`0.59 / 0.92 / 2.6/3 / W=0.0`) | 7/20 (35%) | 1.07s / 0.86s |
+| `7` | 1. Granger → PCMCI+: `0.80 ± 0.05` (`0.80 / 0.87 / 5.1/6 / W=0.7`) | PCMCI+ (α=0.05): `0.68 ± 0.07` (`0.68 / 0.82 / 5.3/6 / W=1.6`) | PCMCI (screen) → PCMCI+ (confirm): `0.67 ± 0.05` (`0.67 / 0.83 / 4.8/6 / W=0.8`) | 2/20 (10%) | 2.92s / 2.51s |
+| `8` (τ=5) | 1. Granger → PCMCI+: `0.75 ± 0.03` (`0.75 / 0.79 / 8.6/13 / W=0.1`) | PCMCI+ (α=0.05): `0.79 ± 0.02` (`0.79 / 0.84 / 9.7/13 / W=0.5`) | PCMCI (screen) → PCMCI+ (confirm) (τ=5): `0.74 ± 0.06` (`0.74 / 0.77 / 8.5/13 / W=0.4`) | 12/20 (60%) | 17.6s / 5.88s |
+| **Overall** | — | — | — | **171/319 (54%)** | — |
+
+- `[Result]` **STOP gate B — `2` failed rows (out of `4,340`):** On Step `4c`, `seed 50` (`3. PCMCI → CMIknn`) and `seed 45` (`recommended`, which chose `3. PCMCI → CMIknn (τ=6)`) failed inside `tigramite`'s `CMIknn._get_block_length()` (`ValueError: array must not contain infs or NaNs` from `scipy.optimize.curve_fit` on the autocorrelation of the sparse binary alarm `a`, which fired only `4/300` and `9/300` times in the second-half slice). Per STOP gate B, both rows are excluded from averages (never scored as `F1 = 0`), giving `19/20` seeds for those two entries.
+- `[Result]` **Recommended cascade within `0.05` F1 of best example cascade:**
+  - **Mean-level (recommended 20-seed mean vs best example cascade 20-seed mean):** **`10 / 16`** presets (ties or beats best example cascade on **`4 / 16`**: `1`, `2`, `3a`, `4d`).
+  - **Per-seed vs per-seed oracle best example cascade** (column in table above): **`171 / 319` (`54 %`)**.
+  - **Per-seed vs fixed best-mean example cascade:** **`203 / 319` (`64 %`)** — per step: `1` 20/20, `2` 20/20, `2b` 8/20, `3a` 18/20, `3b` 13/20, `3b-strong` 15/20, `4` 10/20, `4b` 14/20, `4b-hidden` 17/20, `4c` 10/19, `4d` 13/20, `4e-nonlin` 8/20, `5` 10/20, `6` 10/20, `7` 3/20, `8` 14/20.
+  - **Best example cascade vs best single method (mean F1 strict):** cascades beat the best single method on **`10 / 16`** presets; the truth-free recommended cascade beats the oracle best single method on **`2 / 16`** (`2` and `3a`).
+- `[Result]` **Cascade vs last method alone across all 15 time-series presets:**
+  - `1. Granger → PCMCI+` vs `PCMCI+` alone: **`1.52×–3.27×`** faster (median **`2.50×`**), `mean ΔF1s = +0.014` (wins **`10/15`**).
+  - `5. Granger → PCMCI+ → GPDC` vs `GPDC` alone: **`2.03×–4.83×`** faster (median **`2.90×`**), `mean ΔF1s = +0.279` (wins **`15/15`**).
+  - `3. PCMCI → CMIknn` vs `CMIknn` alone: **`1.52×–2.53×`** faster (median **`1.86×`**), `mean ΔF1s = -0.027` (wins **`5/15`**).
+  - `4. HMM (time) → PCMCI+` vs `PCMCI+` alone: **`0.54×–1.26×`** runtime (median **`0.81×`**), `mean ΔF1s = -0.231` (wins **`0/15`**).
+- `[Interpretation]` **Where the truth-free recommender diverged from the best example cascade:** On `2b` (`k = 5`), subsampling random-step inputs made residuals look non-Gaussian to Shapiro-Wilk, routing to `Granger → VAR-LiNGAM` (`0.75` vs `Granger → PCMCI+` `0.82`). On `4`, `5`, and `7`, the two-way Granger rule selected `PCMCI → PCMCI+` instead of `Granger → PCMCI+`: classic `PCMCI` faithfully preserves closed-loop `v → T` into Stage 2, only for `PCMCI+` in Stage 2 to still drop it while retaining more indirect chains (`0.82` vs `0.89` on Step `4`, both `5.2/6, W=0.0`; `0.67` vs `0.80` on Step `7`). On `4c` (`3/20` seeds) and `8` (`1/20` seed), the sharp binary alarm threshold `y > 1.0` triggered the quadratic nonlinearity check and escalated to slow `PCMCI → CMIknn` (lifting mean runtime on `4c` to `24.3 s`). On `4e-nonlin` (`d = 7`, 3 stages, `1,666` rows/stage), the `max(1,000, 40 × d × τ)` split rule automatically chose `Split ON` on the `10/20` seeds where `τ = 5` (`1,400 ≤ 1,666`) and `Split OFF` on the `10/20` seeds where `τ = 6` (`1,680 > 1,666`).
+
+#### Where Cascades Help and Where They Hurt
+
+`[Interpretation]` **Cascades help most when a fast, well-calibrated multivariate screen prunes false positives before a slower or noisier confirm stage:** across all 15 time-series presets, `Granger → PCMCI+ → GPDC` beats standalone `GPDC` on **all 15/15** presets (`mean ΔF1s = +0.279`, median `2.90×` faster, cutting wrong arrows dramatically—e.g. Step `8` `W = 8.7 → 0.2`, `4e-nonlin` `W = 7.0 → 0.2`), and `Granger → PCMCI+` beats standalone `PCMCI+` on **10/15** presets (median `2.50×` faster) while slashing fault-induced false positives on Step `7` (`W = 1.6 → 0.7`, `F1 = 0.80` vs `0.68`). **Cascades hurt in three specific ways:** (1) an early stage can drop a true link that downstream stages can never recover—for instance linear screens drop multiplicative `h → T` on `4e-nonlin` in `25–35 %` of seeds before `GPDC` sees it, and any stage with `τ < d` loses delayed `v → T` and `w → T`; (2) when a loose screen precedes a confirm stage with narrower lag or target coverage (e.g. `PCMCI [τ=2] → CMIknn [τ=1]`, `SINDy → ICP` on an intervened root `v_ref`, or Granger BIC picking lag `> 3` before `PCMCI+ [τ=3]`), untested pass-through honestly preserves the screen's unverified false positives, so `tau_max` should be matched across stages; and (3) aggressive row filtering (`HMM → PCMCI+` on random-step excitation) or chronological splitting on small, high-lag, multi-stage or ramped runs (Step `8` 3-stage `τ = 5`, `Δ = −0.11`) starves later stages of statistical power.
+
+#### Trivial Baselines Reference (All 16 Presets)
+
+| Step | True direct | Baseline: draw all (`F1s / F1l / Rec / W`) | Baseline: draw nothing (`F1s / F1l / Rec / W`) |
+|---|---:|---|---|
+| `1` | 5 | `0.29 / 0.34 / 5/5 / W=19` | `0.00 / 0.00 / 0/5 / W=0` |
+| `2` | 5 | `0.29 / 0.34 / 5/5 / W=19` | `0.00 / 0.00 / 0/5 / W=0` |
+| `2b` | 5 | `0.29 / 0.34 / 5/5 / W=19` | `0.00 / 0.00 / 0/5 / W=0` |
+| `3a` | 3 | `0.26 / 0.33 / 3/3 / W=12` | `0.00 / 0.00 / 0/3 / W=0` |
+| `3b` | 5 | `0.29 / 0.34 / 5/5 / W=19` | `0.00 / 0.00 / 0/5 / W=0` |
+| `3b-strong` | 5 | `0.29 / 0.34 / 5/5 / W=19` | `0.00 / 0.00 / 0/5 / W=0` |
+| `4` | 6 | `0.33 / 0.57 / 6/6 / W=9` | `0.00 / 0.00 / 0/6 / W=0` |
+| `4b` | 7 | `0.38 / 0.61 / 7/7 / W=9` | `0.00 / 0.00 / 0/7 / W=0` |
+| `4b-hidden` | 3 | `0.40 / 0.55 / 3/3 / W=5` | `0.00 / 0.00 / 0/3 / W=0` |
+| `4c` | 8 | `0.32 / 0.59 / 8/8 / W=11` | `0.00 / 0.00 / 0/8 / W=0` |
+| `4d` | 6 | `0.33 / 0.57 / 6/6 / W=9` | `0.00 / 0.00 / 0/6 / W=0` |
+| `4e-nonlin` | 8 | `0.32 / 0.37 / 8/8 / W=27` | `0.00 / 0.00 / 0/8 / W=0` |
+| `5` | 6 | `0.33 / 0.57 / 6/6 / W=9` | `0.00 / 0.00 / 0/6 / W=0` |
+| `6` | 3 | `0.26 / 0.46 / 3/3 / W=7` | `0.00 / 0.00 / 0/3 / W=0` |
+| `7` | 6 | `0.33 / 0.57 / 6/6 / W=9` | `0.00 / 0.00 / 0/6 / W=0` |
+| `8` | 13 | `0.31 / 0.50 / 13/13 / W=26` | `0.00 / 0.00 / 0/13 / W=0` |

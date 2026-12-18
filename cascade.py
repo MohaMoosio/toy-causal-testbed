@@ -153,6 +153,15 @@ class StageOutcome:
     notes: str = ""
     warnings: List[str] = field(default_factory=list)
     time_filter_info: Optional[Dict[str, Any]] = None
+    tested_pairs: int = 0
+    kept_pairs: int = 0
+    rejected_pairs: int = 0
+    untested_pairs: int = 0
+    tested_lags: int = 0
+    kept_lags: int = 0
+    rejected_lags: int = 0
+    untested_lags: int = 0
+    untested_edges: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -181,6 +190,7 @@ class CascadeResult:
     last_alone_result: Optional[MethodResult] = None
     notes: str = ""
     stamp: Dict[str, Any] = field(default_factory=dict)
+    untested_by_edge: Dict[str, List[str]] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -334,6 +344,37 @@ def stages_from_config(cfg: Optional[Dict[str, Any]]) -> List[CascadeStage]:
     ]
 
 
+def apply_uniform_tau_to_config(cfg: Dict[str, Any], tau_max: int) -> Dict[str, Any]:
+    """Return a deep-copied cascade config with uniform max lag `tau_max` on every stage.
+
+    Matches ensemble v2 (`run_part_b_benchmark_v2.py` TAU5_OVERRIDES): Granger gets fixed lag
+    `tau_max` (no BIC shortcut), VAR-LiNGAM gets `lags=tau_max`, and PCMCI-nonlinear sets
+    `allow_higher_tau=True` when `tau_max > 3`.
+    """
+    t = max(1, int(tau_max))
+    out = copy.deepcopy(cfg)
+    for sd in out.get("stages", []):
+        if sd.get("filter_type", "links") != "links":
+            continue
+        m = str(sd.get("method", ""))
+        if m in SUMMARY_ONLY_METHODS:
+            continue
+        params = sd.setdefault("params", {})
+        if m == "Granger":
+            params["maxlags"] = t
+            params["ic"] = None
+            params["fixed_lag"] = t
+        elif m == "VAR-LiNGAM":
+            params["lags"] = t
+        elif m == "PCMCI-nonlinear":
+            params["tau_max"] = t
+            if t > 3:
+                params["allow_higher_tau"] = True
+        else:
+            params["tau_max"] = t
+    return out
+
+
 def cascade_flow_label(stages: Sequence[CascadeStage]) -> str:
     """Render concise chain summary: 'Granger (screen) → PCMCI+ (confirm)'."""
     if not stages:
@@ -424,16 +465,23 @@ def run_hmm_time_filter(
     k_min: int = 2,
     k_max: int = 4,
     selected_states: Optional[Sequence[int]] = None,
+    min_mean_diff_sd: Optional[float] = None,
     seed: int = 42,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """Fit GaussianHMM (K in k_min..k_max), choose K by BIC, and select regime windows.
+    """Fit GaussianHMM (K in 1..k_max), choose K by BIC, and select regime windows.
 
-    Default selection (when selected_states is None): the single state that is least like
-    normal operation (largest distance + excess variance from the largest-occupancy state).
+    Rejects and returns `not run: no distinct regime` when BIC prefers K = 1, or (unless
+    states are manually forced) when every non-majority state's mean is within
+    `min_mean_diff_sd` (default 0.5 SD) of the majority/normal state on every variable.
     """
     df = sim_res.data_obs
     X_raw = df.to_numpy(dtype=float)
     n, d = X_raw.shape
+    thresh_sd = float(
+        DEFAULT_PARAMS["cascade_hmm_min_mean_diff_sd"]
+        if min_mean_diff_sd is None
+        else min_mean_diff_sd
+    )
     # Keep continuous columns for clean Gaussian HMM; fallback to all if none
     cont_cols = [j for j in range(d) if len(np.unique(np.round(X_raw[:, j], 8))) > 4]
     use_cols = cont_cols if cont_cols else list(range(d))
@@ -447,6 +495,21 @@ def run_hmm_time_filter(
     lo_k = max(2, int(k_min))
     hi_k = max(lo_k, min(4, int(k_max)))
     bic_by_k: Dict[int, float] = {}
+
+    # Always score K = 1 (single-regime baseline) on the same diagonal-Gaussian HMM scale
+    bic_1: Optional[float] = None
+    if n >= 15:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                m1 = GaussianHMM(n_components=1, covariance_type="diag", n_iter=20, random_state=int(seed) + 17)
+                m1.fit(Xs)
+                ll1 = float(m1.score(Xs))
+                bic_1 = -2.0 * ll1 + (2 * d_u) * float(np.log(max(n, 2)))
+                bic_by_k[1] = bic_1
+            except Exception:
+                bic_1 = None
+
     best_model = None
     best_k = lo_k
     best_bic = float("inf")
@@ -475,21 +538,31 @@ def run_hmm_time_filter(
             except Exception:
                 continue
 
-    if best_model is None:
-        mask = np.ones(n, dtype=bool)
+    if best_model is None or (bic_1 is not None and bic_1 <= best_bic):
+        mask = np.zeros(n, dtype=bool)
+        reason = (
+            "not run: no distinct regime (BIC prefers 1 state)"
+            if (bic_1 is not None and (best_model is None or bic_1 <= best_bic))
+            else "not run: no distinct regime (HMM fit failed)"
+        )
         return mask, {
             "kind": "hmm",
+            "status": "not_applicable",
+            "distinct_regime": False,
             "chosen_k": 1,
-            "bic_by_k": bic_by_k,
+            "bic_by_k": {int(k): round(float(v), 1) for k, v in bic_by_k.items()},
             "states": np.zeros(n, dtype=int),
-            "selected_states": [0],
+            "selected_states": [],
+            "normal_state": 0,
             "state_counts": {0: n},
             "state_scores": {0: 0.0},
-            "windows": [(0, n)],
+            "max_mean_diff_sd": 0.0,
+            "min_mean_diff_sd": thresh_sd,
+            "windows": [],
             "n_seams": 0,
             "change_points": [],
             "mask": mask,
-            "description": "HMM fit failed; kept all samples.",
+            "description": reason,
         }
 
     states = best_model.predict(Xs).astype(int)
@@ -499,15 +572,23 @@ def run_hmm_time_filter(
     var_maj = np.var(Xs[states == maj_state], axis=0) if counts[maj_state] > 1 else np.ones(d_u)
 
     state_scores: Dict[int, float] = {}
+    state_max_diff: Dict[int, float] = {}
     for c in range(best_k):
         if counts[c] == 0:
             state_scores[c] = -1.0
+            state_max_diff[c] = 0.0
             continue
         mu_c = np.mean(Xs[states == c], axis=0)
         var_c = np.var(Xs[states == c], axis=0) if counts[c] > 1 else var_maj
         dist = float(np.linalg.norm(mu_c - mu_maj) / np.sqrt(d_u))
         ex_var = float(np.mean(np.maximum(0.0, var_c - var_maj)))
         state_scores[c] = round(dist + 0.5 * ex_var, 4)
+        state_max_diff[c] = round(float(np.max(np.abs(mu_c - mu_maj))), 4)
+
+    max_diff_any = max(
+        (state_max_diff[c] for c in range(best_k) if c != maj_state and counts[c] > 0),
+        default=0.0,
+    )
 
     if selected_states:
         chosen_states = sorted({int(c) for c in selected_states if 0 <= int(c) < best_k and counts.get(int(c), 0) > 0})
@@ -516,18 +597,51 @@ def run_hmm_time_filter(
         chosen_states = []
         sel_reason = "auto (least like normal operation)"
 
+    if not chosen_states and max_diff_any < thresh_sd:
+        mask = np.zeros(n, dtype=bool)
+        reason = (
+            f"not run: no distinct regime (max state-mean difference {max_diff_any:.2f} SD "
+            f"< {thresh_sd:.2f} SD on every variable)"
+        )
+        return mask, {
+            "kind": "hmm",
+            "status": "not_applicable",
+            "distinct_regime": False,
+            "chosen_k": best_k,
+            "bic_by_k": {int(k): round(float(v), 1) for k, v in bic_by_k.items()},
+            "states": states,
+            "selected_states": [],
+            "normal_state": int(maj_state),
+            "state_counts": counts,
+            "state_scores": state_scores,
+            "state_max_diff_sd": state_max_diff,
+            "max_mean_diff_sd": max_diff_any,
+            "min_mean_diff_sd": thresh_sd,
+            "windows": [],
+            "n_seams": 0,
+            "change_points": [],
+            "mask": mask,
+            "description": reason,
+        }
+
     if not chosen_states:
-        # Pick the state with highest anomaly score (preferring non-tiny states >= 30 rows if possible)
-        non_tiny = [c for c in range(best_k) if c != maj_state and counts[c] >= 30]
-        pool = non_tiny if non_tiny else [c for c in range(best_k) if c != maj_state and counts[c] > 0]
+        # Pick the state with highest anomaly score (preferring non-tiny states >= 30 rows with >= thresh_sd if possible)
+        non_tiny = [c for c in range(best_k) if c != maj_state and counts[c] >= 30 and state_max_diff[c] >= thresh_sd]
+        pool = non_tiny or [c for c in range(best_k) if c != maj_state and counts[c] >= 30]
+        pool = pool or [c for c in range(best_k) if c != maj_state and counts[c] > 0]
         pick = max(pool, key=lambda c: state_scores[c]) if pool else maj_state
         chosen_states = [int(pick)]
-        sel_reason = f"least like normal state {maj_state} (anomaly score={state_scores[pick]:.2f})"
+        sel_reason = (
+            f"least like normal state {maj_state} "
+            f"(max Δμ={state_max_diff[pick]:.2f} SD, anomaly={state_scores[pick]:.2f})"
+        )
 
     mask = np.isin(states, chosen_states)
     windows = _mask_to_windows(mask)
     info = {
         "kind": "hmm",
+        "status": "done",
+        "distinct_regime": True,
         "chosen_k": best_k,
         "bic_by_k": {int(k): round(float(v), 1) for k, v in bic_by_k.items()},
         "states": states,
@@ -535,6 +649,9 @@ def run_hmm_time_filter(
         "normal_state": int(maj_state),
         "state_counts": counts,
         "state_scores": state_scores,
+        "state_max_diff_sd": state_max_diff,
+        "max_mean_diff_sd": max_diff_any,
+        "min_mean_diff_sd": thresh_sd,
         "windows": windows,
         "n_seams": max(0, len(windows) - 1),
         "change_points": [],
@@ -568,10 +685,22 @@ def run_change_window_filter(
     source_used = "cusum"
 
     if window_mode in ("auto", "known"):
-        # 1. Known fault onset
+        # 1. Known fault onset (supports both legacy meta['fault_onset'] and simulate.py meta['fault'])
         if meta.get("fault_onset") is not None:
             change_points.append(int(meta["fault_onset"]))
             source_used = "known fault onset"
+        elif isinstance(meta.get("fault"), dict) and meta["fault"].get("onset") is not None:
+            change_points.append(int(meta["fault"]["onset"]))
+            source_used = f"known fault onset ({meta['fault'].get('type', 'fault')})"
+        # 1b. Known additive steps or do-interventions injected via simulate()
+        elif meta.get("additive_steps") or meta.get("do_interventions"):
+            pts: List[int] = []
+            for v in (meta.get("additive_steps") or {}).values():
+                pts.append(int(v[0]) if isinstance(v, (tuple, list)) else int(v))
+            for v in (meta.get("do_interventions") or {}).values():
+                pts.append(int(v[0]) if isinstance(v, (tuple, list)) else int(v))
+            change_points.extend(sorted({t for t in pts if 0 <= t < n}))
+            source_used = "known intervention step"
         # 2. Known CSV logged intervention events
         elif meta.get("csv_events"):
             change_points.extend(sorted({int(e["index"]) for e in meta["csv_events"] if 0 <= int(e["index"]) < n}))
@@ -733,21 +862,137 @@ def _build_stage_cfg_override(
     return cfg
 
 
-def _extract_output_candidates(
+def _stage_lag_bounds(
+    stage: CascadeStage,
+    cfg_ov: Dict[str, Any],
+    is_static: bool,
+) -> Tuple[int, Optional[int]]:
+    """Return (tau_min, tau_max_eff) testable by this stage; tau_max_eff=None for summary-only."""
+    m = stage.method
+    if is_static or m in SUMMARY_ONLY_METHODS:
+        return (0, None)
+    base = METHOD_CONFIG.get(m, {})
+    tau_min = 1 if m in LAGGED_ONLY_METHODS else 0
+    if m == "Granger":
+        if cfg_ov.get("fixed_lag") is not None:
+            t_max = int(cfg_ov["fixed_lag"])
+        else:
+            t_max = int(cfg_ov.get("maxlags", base.get("maxlags", 5)))
+    elif m == "VAR-LiNGAM":
+        t_max = int(cfg_ov.get("lags", base.get("lags", 2)))
+    elif m == "PCMCI-nonlinear":
+        cap = 10 if bool(cfg_ov.get("allow_higher_tau", False)) else 3
+        t_max = min(cap, max(1, int(cfg_ov.get("tau_max", base.get("tau_max", 2)))))
+    else:
+        t_max = int(cfg_ov.get("tau_max", base.get("tau_max", 3)))
+    return (tau_min, max(1, t_max))
+
+
+def _partition_candidates_pre_run(
+    prev_candidates: Set[Tuple[str, str, int]],
+    tau_min: int,
+    tau_max_eff: Optional[int],
+    is_static: bool,
+    open_lag0_pairs: Set[Tuple[str, str]],
+) -> Tuple[Set[Tuple[str, str, int]], Set[Tuple[str, str, int]], Dict[Tuple[str, str, int], str]]:
+    """Split upstream detected candidates into testable vs pre-run untested (lag-0 / lag > tau_max).
+
+    Returns:
+      - testable_orig: subset of prev_candidates (lag >= 0 or -1 wildcard) this stage CAN test.
+      - method_cands: expanded (src, dst, lag >= 0) tuples to pass into the method's cfg_override
+        (includes open lag-0 slots ONLY when tau_min == 0 so lagged-only -> PCMCI+ can test lag 0,
+        while lagged-only -> lagged-only never treats untested speculative lag 0 as a detected edge).
+      - pre_untested: dict {(src, dst, lag): reason} for links this stage cannot test.
+    """
+    testable_orig: Set[Tuple[str, str, int]] = set()
+    method_cands: Set[Tuple[str, str, int]] = set()
+    pre_untested: Dict[Tuple[str, str, int], str] = {}
+    prev_pairs = {(s, d) for s, d, _ in prev_candidates}
+
+    for c in prev_candidates:
+        src, dst, lg = c
+        if is_static or tau_max_eff is None:
+            # Summary-only / i.i.d. tests all lags of a pair together
+            testable_orig.add(c)
+            method_cands.add((src, dst, 0 if lg < 0 else lg))
+        elif lg < 0:
+            # Wildcard lag from a summary-only upstream stage (e.g. CCM) -> expand to testable lags
+            testable_orig.add(c)
+            for l_i in range(tau_min, tau_max_eff + 1):
+                method_cands.add((src, dst, l_i))
+        elif lg == 0 and tau_min >= 1:
+            pre_untested[c] = "lag 0 (lagged-only)"
+        elif lg > tau_max_eff:
+            pre_untested[c] = f"lag {lg} > tau_max={tau_max_eff}"
+        else:
+            testable_orig.add(c)
+            method_cands.add(c)
+
+    # Allow a lag-0-capable downstream stage to test lag 0 on pairs emitted by an upstream lagged-only stage
+    if (not is_static) and tau_min == 0:
+        for (src, dst) in (open_lag0_pairs & prev_pairs):
+            method_cands.add((src, dst, 0))
+
+    return testable_orig, method_cands, pre_untested
+
+
+def _detect_post_untested(
     res: MethodResult,
     method_name: str,
-    max_lag_universe: int,
-    prev_candidates: Optional[Set[Tuple[str, str, int]]],
+    testable_orig: Set[Tuple[str, str, int]],
+) -> Dict[Tuple[str, str, int], str]:
+    """Identify links that were passed to the stage but skipped / left undecided by it."""
+    extra = res.extra or {}
+    skipped: Dict[Tuple[str, str, int], str] = {}
+
+    if method_name == "ICP":
+        no_inv = set(extra.get("no_invariant_targets") or [])
+        if no_inv:
+            for c in testable_orig:
+                if c[1] in no_inv:
+                    skipped[c] = "ICP: no invariant set"
+    elif method_name.startswith("Event study"):
+        tv = extra.get("tested_vars")
+        if tv is not None:
+            tv_set = set(tv)
+            for c in testable_orig:
+                if c[0] not in tv_set:
+                    skipped[c] = "not intervened (skipped)"
+    elif method_name == "Granger" and extra.get("restricted_candidates"):
+        tp = extra.get("tested_pairs")
+        if tp is not None:
+            tp_set = {(str(a), str(b)) for a, b in tp}
+            for c in testable_orig:
+                if (c[0], c[1]) not in tp_set:
+                    skipped[c] = "skipped (too few df)"
+    elif method_name == "CCM":
+        pd_map = extra.get("pair_details")
+        if isinstance(pd_map, dict) and testable_orig:
+            tested_ccm = set()
+            for k in pd_map.keys():
+                if " -> " in k:
+                    a, b = k.split(" -> ", 1)
+                    tested_ccm.add((a, b))
+            for c in testable_orig:
+                if (c[0], c[1]) not in tested_ccm:
+                    skipped[c] = "CCM: pair skipped"
+    return skipped
+
+
+def _extract_detected_from_result(
+    res: MethodResult,
+    method_name: str,
+    is_static: bool,
+    tau_min: int,
+    tau_max_eff: Optional[int],
 ) -> Tuple[Set[Tuple[str, str]], Set[Tuple[str, str, int]]]:
-    """Extract surviving directed pairs & (src, dst, lag) tuples; undecided -> both directions."""
+    """Extract ONLY genuinely detected (src, dst) pairs & (src, dst, lag) tuples (no fake lag 0)."""
     vars_list = list(res.variables)
     n = len(vars_list)
     pairs: Set[Tuple[str, str]] = set()
     cands: Set[Tuple[str, str, int]] = set()
     lag_info = res.lag_info or {}
-    is_summary_only = method_name in SUMMARY_ONLY_METHODS
-    is_lagged_only = method_name in LAGGED_ONLY_METHODS
-    all_lags = list(range(0, max_lag_universe + 1))
+    is_summary = is_static or (method_name in SUMMARY_ONLY_METHODS) or (tau_max_eff is None)
 
     for i in range(n):
         for j in range(n):
@@ -761,30 +1006,27 @@ def _extract_output_candidates(
 
             if is_dir:
                 pairs.add((src, dst))
-                if is_summary_only:
-                    lgs = all_lags
+                if is_summary:
+                    cands.add((src, dst, 0 if is_static else -1))
                 else:
-                    lgs = list(lag_info.get((src, dst), []))
+                    lgs = [int(lg) for lg in lag_info.get((src, dst), []) if tau_min <= int(lg) <= int(tau_max_eff)]
                     if not lgs:
-                        lgs = list(range(1, max_lag_universe + 1)) if is_lagged_only else all_lags
-                    if is_lagged_only and 0 not in lgs:
-                        # Upstream stage could not test lag 0; keep lag 0 open ONLY for surviving pairs
-                        lgs = [0] + lgs
-                for lg in lgs:
-                    if 0 <= int(lg) <= max_lag_universe:
-                        cands.add((src, dst, int(lg)))
+                        # Method marked pair significant without per-lag detail -> wildcard within its tested range
+                        lgs = [lg for lg in range(tau_min, int(tau_max_eff) + 1)]
+                    for lg in lgs:
+                        cands.add((src, dst, lg))
             elif is_undec:
                 # Undecided edges pass downstream as BOTH directions
                 for a_v, b_v in ((src, dst), (dst, src)):
                     pairs.add((a_v, b_v))
-                    for lg in all_lags:
-                        cands.add((a_v, b_v, lg))
-
-    if prev_candidates is not None:
-        prev_pairs = {(s, d) for s, d, _ in prev_candidates}
-        pairs &= prev_pairs
-        cands &= prev_candidates
-        cands = {(s, d, l) for (s, d, l) in cands if (s, d) in pairs}
+                    if is_summary:
+                        cands.add((a_v, b_v, 0 if is_static else -1))
+                    else:
+                        cands.add((a_v, b_v, 0))
+                        # Also carry any logged lagged undecided marks if present
+                        for lg in lag_info.get((a_v, b_v), []):
+                            if tau_min <= int(lg) <= int(tau_max_eff):
+                                cands.add((a_v, b_v, int(lg)))
     return pairs, cands
 
 
@@ -891,8 +1133,11 @@ def run_cascade(
     active_mask = np.ones(n_rows_total, dtype=bool)
     current_pairs: Set[Tuple[str, str]] = set(all_pairs)
     current_candidates: Optional[Set[Tuple[str, str, int]]] = None
+    open_lag0_pairs: Set[Tuple[str, str]] = set()
     outcomes: List[StageOutcome] = []
     lost_true_by_stage: Dict[str, str] = {}
+    untested_by_edge: Dict[str, List[str]] = {}
+    var_idx_map: Dict[str, int] = {v: i for i, v in enumerate(obs_vars)}
 
     # Maintain dynamic split plan for upcoming links stages (recomputed after any time filter)
     remaining_links = [s for s in stage_list if s.filter_type == "links"]
@@ -947,6 +1192,7 @@ def run_cascade(
                     k_min=int(stage.params.get("k_min", DEFAULT_PARAMS["cascade_hmm_k_min"])),
                     k_max=int(stage.params.get("k_max", DEFAULT_PARAMS["cascade_hmm_k_max"])),
                     selected_states=stage.params.get("selected_states"),
+                    min_mean_diff_sd=stage.params.get("min_mean_diff_sd"),
                     seed=int(sim_res.switches.seed),
                 )
             else:
@@ -958,6 +1204,32 @@ def run_cascade(
                     cusum_drift=float(stage.params.get("cusum_drift", DEFAULT_PARAMS["cascade_cusum_drift"])),
                     cusum_thresh=float(stage.params.get("cusum_thresh", DEFAULT_PARAMS["cascade_cusum_thresh"])),
                 )
+
+            if tf_info.get("status") == "not_applicable":
+                tf_info = dict(tf_info)
+                tf_info["full_mask"] = np.zeros(n_rows_total, dtype=bool)
+                tf_info["full_windows"] = []
+                outcomes.append(
+                    StageOutcome(
+                        stage_idx=s_idx, stage=stage, status="not_applicable",
+                        runtime_sec=time.perf_counter() - t_st,
+                        n_samples_in=n_in_rows, n_samples_used=0,
+                        n_vars_passed=n_vars, row_indices=np.empty(0, dtype=int),
+                        candidates_in_lags=cands_in_n, candidates_out_lags=cands_in_n,
+                        pairs_in=pairs_in_n, pairs_out=pairs_in_n,
+                        true_links_kept=sorted(f"{u} → {v}" for u, v in (true_direct_pairs & current_pairs)),
+                        true_links_lost=[],
+                        adj=final_adj.copy(), undecided=final_und.copy(),
+                        lag_info=dict(final_lags),
+                        speed_gain=True, speed_note="time filter (row selection)",
+                        notes=str(tf_info.get("description") or "not run: no distinct regime"),
+                        warnings=[],
+                        time_filter_info=tf_info,
+                    )
+                )
+                final_status = "not_applicable"
+                final_notes_parts.append(f"S{s_idx} {stage.method}: {tf_info.get('description', 'not run: no distinct regime')}")
+                break
 
             new_active_idx = active_idx[sub_mask]
             new_full_mask = np.zeros(n_rows_total, dtype=bool)
@@ -1029,21 +1301,40 @@ def run_cascade(
                     m_extra["maxlags"] = lg
                 elif stage.method == "VAR-LiNGAM":
                     m_extra["lags"] = lg
+                elif stage.method == "PCMCI-nonlinear":
+                    m_extra["tau_max"] = lg
+                    if lg > 3:
+                        m_extra["allow_higher_tau"] = True
                 else:
                     m_extra["tau_max"] = lg
 
-        cfg_ov = _build_stage_cfg_override(stage, current_candidates, extra_override=m_extra)
+        cfg_ov_base = _build_stage_cfg_override(stage, None, extra_override=m_extra)
         if m_extra and "alpha" in m_extra:
             # Override stage alpha when sweeping alpha
             a_ov = float(m_extra["alpha"])
             if stage.method in ("PCMCI+", "LPCMCI", "PCMCI+ (ParCorr, matched)", "PCMCI+ (CMIknn)"):
-                cfg_ov["pc_alpha"] = a_ov
+                cfg_ov_base["pc_alpha"] = a_ov
             elif stage.method in ("PCMCI", "PCMCI-nonlinear"):
-                cfg_ov["alpha_level"] = a_ov
+                cfg_ov_base["alpha_level"] = a_ov
             else:
-                cfg_ov["alpha"] = a_ov
+                cfg_ov_base["alpha"] = a_ov
 
+        tau_min_s, tau_max_s = _stage_lag_bounds(stage, cfg_ov_base, bool(sim_res.switches.static))
         is_restricted = current_candidates is not None
+
+        if is_restricted:
+            assert current_candidates is not None
+            testable_orig, method_cands, pre_untested = _partition_candidates_pre_run(
+                current_candidates, tau_min_s, tau_max_s, bool(sim_res.switches.static), open_lag0_pairs
+            )
+            cfg_ov = dict(cfg_ov_base)
+            cfg_ov["candidate_links"] = set(method_cands)
+        else:
+            testable_orig = set()
+            method_cands = set()
+            pre_untested = {}
+            cfg_ov = dict(cfg_ov_base)
+
         if is_restricted and stage.method in NATIVE_SPEED_GAIN_NOTES:
             speed_gain = True
             speed_note = NATIVE_SPEED_GAIN_NOTES[stage.method]
@@ -1061,6 +1352,15 @@ def run_cascade(
                 undecided=np.zeros((n_vars, n_vars), dtype=int),
                 runtime_sec=0.0, status="not_applicable",
                 notes=f"Not run: only {len(stage_row_idx)} samples available in this stage.",
+            )
+        elif is_restricted and len(method_cands) == 0:
+            # Every incoming link was outside this stage's testable lags (e.g. lag 0 on lagged-only)
+            res = MethodResult(
+                name=stage.method, variables=obs_vars,
+                adj=np.zeros((n_vars, n_vars), dtype=int),
+                undecided=np.zeros((n_vars, n_vars), dtype=int),
+                runtime_sec=0.0, status="done", lag_info={},
+                notes="All incoming candidate links were untested by this stage — passed through unchanged.",
             )
         else:
             res = run_method(
@@ -1090,11 +1390,152 @@ def run_cascade(
             )
             break
 
-        # Enforce strict monotonicity against current_pairs / current_candidates
-        st_adj, st_und, st_lags = _mask_result_to_pairs(res, current_pairs)
-        next_pairs, next_cands = _extract_output_candidates(res, stage.method, max_lag_u, current_candidates)
+        # Extract genuinely detected links & merge untested pass-through links unchanged
+        det_pairs, det_cands = _extract_detected_from_result(
+            res, stage.method, bool(sim_res.switches.static), tau_min_s, tau_max_s
+        )
+        stage_untested_edges: Dict[str, str] = {}
 
-        # True-link survival tracking (simulator only)
+        if not is_restricted:
+            # First links stage: screens from scratch (no prior selected edges to force into adj)
+            st_adj, st_und, st_lags = _mask_result_to_pairs(res, all_pairs)
+            next_pairs = set(det_pairs)
+            next_cands = set(det_cands)
+
+            # Track skipped pairs on stage 1 for funnel accounting (without altering adj)
+            s1_untested_pairs: Set[Tuple[str, str]] = set()
+            if stage.method == "ICP":
+                no_inv_1 = set((res.extra or {}).get("no_invariant_targets") or [])
+                s1_untested_pairs = {(u, v) for u, v in all_pairs if v in no_inv_1}
+            elif stage.method.startswith("Event study"):
+                tv_1 = (res.extra or {}).get("tested_vars")
+                if tv_1 is not None:
+                    tv_set_1 = set(tv_1)
+                    s1_untested_pairs = {(u, v) for u, v in all_pairs if u not in tv_set_1}
+            tested_pairs_set = all_pairs - s1_untested_pairs
+            kept_pairs_set = set(next_pairs)
+            rejected_pairs_set = tested_pairs_set - kept_pairs_set
+            untested_pass_pairs: Set[Tuple[str, str]] = set(s1_untested_pairs)
+
+            n_lags_per_pair = 1 if (sim_res.switches.static or tau_max_s is None) else (tau_max_s - tau_min_s + 1)
+            tested_lags_n = len(tested_pairs_set) * n_lags_per_pair
+            kept_lags_n = len(next_cands)
+            rejected_lags_n = max(0, tested_lags_n - kept_lags_n)
+            untested_lags_n = len(s1_untested_pairs) * n_lags_per_pair
+            cands_in_n = tested_lags_n + untested_lags_n
+
+            if (not sim_res.switches.static) and tau_min_s >= 1:
+                open_lag0_pairs = set(next_pairs)
+            else:
+                open_lag0_pairs = set()
+        else:
+            assert current_candidates is not None
+            prev_adj = final_adj.copy()
+            prev_und = final_und.copy()
+            prev_pairs = {(s, d) for s, d, _ in current_candidates}
+
+            post_untested = _detect_post_untested(res, stage.method, testable_orig)
+            untested_cands: Dict[Tuple[str, str, int], str] = {**pre_untested, **post_untested}
+            actually_tested_orig = testable_orig - set(post_untested.keys())
+            tested_orig_pairs = {(s, d) for s, d, _ in actually_tested_orig}
+            tested_wildcard_pairs = {(s, d) for s, d, l in actually_tested_orig if l < 0}
+            skipped_pairs_post = {(s, d) for s, d, _ in post_untested.keys()}
+            tested_open_lag0 = (open_lag0_pairs & prev_pairs) - skipped_pairs_post if ((not sim_res.switches.static) and tau_min_s == 0) else set()
+
+            # Intersect method's detections strictly against what it was allowed to test
+            kept_cands: Set[Tuple[str, str, int]] = set()
+            for (s, d, lg) in det_cands:
+                if (s, d) in skipped_pairs_post:
+                    continue
+                if sim_res.switches.static or tau_max_s is None or lg < 0:
+                    # Summary-only method confirms/rejects all actually-tested lags of the pair
+                    for orig_c in actually_tested_orig:
+                        if orig_c[0] == s and orig_c[1] == d:
+                            kept_cands.add(orig_c)
+                else:
+                    if (s, d, lg) in actually_tested_orig:
+                        kept_cands.add((s, d, lg))
+                    elif (s, d) in tested_wildcard_pairs and tau_min_s <= lg <= int(tau_max_s):
+                        kept_cands.add((s, d, lg))
+                    elif lg == 0 and (s, d) in tested_open_lag0:
+                        kept_cands.add((s, d, 0))
+
+            kept_pairs_set = {(s, d) for s, d, _ in kept_cands}
+            # Build stage summary matrix from tested-and-kept links first
+            st_adj, st_und, st_lags = _mask_result_to_pairs(res, kept_pairs_set)
+            # Populate st_lags strictly from kept_cands (preserving upstream lags for summary-only stages)
+            st_lags = {}
+            for pair in kept_pairs_set:
+                keep_lgs = sorted({l for (s, d, l) in kept_cands if (s, d) == pair and l >= 0})
+                if keep_lgs:
+                    st_lags[pair] = keep_lgs
+
+            # Merge untested pass-through links UNCHANGED and mark them "untested by Sk"
+            reasons_by_pair: Dict[Tuple[str, str], List[str]] = {}
+            for (s, d, lg), rsn in untested_cands.items():
+                reasons_by_pair.setdefault((s, d), [])
+                if rsn not in reasons_by_pair[(s, d)]:
+                    reasons_by_pair[(s, d)].append(rsn)
+                i_u, j_u = var_idx_map[s], var_idx_map[d]
+                if (s, d) in kept_pairs_set:
+                    if lg >= 0:
+                        existing = set(st_lags.get((s, d), []))
+                        existing.add(lg)
+                        st_lags[(s, d)] = sorted(existing)
+                else:
+                    if prev_adj[i_u, j_u] > 0:
+                        st_adj[i_u, j_u] = 1
+                        if lg >= 0:
+                            existing = set(st_lags.get((s, d), []))
+                            existing.add(lg)
+                            st_lags[(s, d)] = sorted(existing)
+                    elif prev_und[i_u, j_u] > 0 and st_adj[j_u, i_u] == 0 and st_adj[i_u, j_u] == 0:
+                        st_und[i_u, j_u] = 1
+                        st_und[j_u, i_u] = 1
+
+            # Record human-readable "untested by Sk (...)" markers
+            for (s, d), rsn_list in sorted(reasons_by_pair.items()):
+                lbl = f"{s} → {d}"
+                tag = f"untested by S{s_idx} ({', '.join(rsn_list)})"
+                stage_untested_edges[lbl] = tag
+                untested_by_edge.setdefault(lbl, [])
+                if tag not in untested_by_edge[lbl]:
+                    untested_by_edge[lbl].append(tag)
+
+            # Drop redundant reverse untested copy if an undecided pair got cleanly oriented
+            kept_untested_keys = {
+                (s, d, lg)
+                for (s, d, lg) in untested_cands.keys()
+                if not (
+                    prev_adj[var_idx_map[s], var_idx_map[d]] == 0
+                    and prev_und[var_idx_map[s], var_idx_map[d]] > 0
+                    and st_adj[var_idx_map[d], var_idx_map[s]] > 0
+                )
+            }
+            next_cands = set(kept_cands) | kept_untested_keys
+            next_pairs = {(s, d) for s, d, _ in next_cands}
+
+            # Mutually exclusive pair-level funnel counts (tested = kept + rejected; in = tested + untested; out = kept + untested)
+            untested_pass_pairs = {(s, d) for s, d, _ in untested_cands.keys()} - kept_pairs_set
+            rejected_pairs_set = prev_pairs - kept_pairs_set - untested_pass_pairs
+            tested_pairs_set = kept_pairs_set | rejected_pairs_set
+
+            # Lag-candidate-level counts
+            tested_lags_n = len(actually_tested_orig) + len(
+                {(s, d, 0) for (s, d) in tested_open_lag0 if (s, d, 0) not in actually_tested_orig}
+            )
+            kept_lags_n = len(kept_cands)
+            rejected_lags_n = max(0, tested_lags_n - kept_lags_n)
+            untested_lags_n = len(untested_cands)
+            cands_in_n = len(current_candidates)
+
+            # Refresh open_lag0_pairs: once a lag-0-capable stage tests a pair, its lag-0 slot is no longer speculative
+            if (not sim_res.switches.static) and tau_min_s == 0:
+                open_lag0_pairs = (open_lag0_pairs & next_pairs) - tested_open_lag0
+            else:
+                open_lag0_pairs = open_lag0_pairs & next_pairs
+
+        # True-link survival tracking (simulator only) — untested pass-through links are NOT lost!
         if has_truth:
             prev_true = true_direct_pairs & current_pairs
             kept_true_set = true_direct_pairs & next_pairs
@@ -1116,6 +1557,8 @@ def run_cascade(
         note_s = res.notes
         if not speed_gain:
             note_s = f"{note_s} [no speed gain]"
+        if untested_pass_pairs:
+            note_s = f"{note_s} [{len(untested_pass_pairs)} pair(s) untested pass-through]"
         outcomes.append(
             StageOutcome(
                 stage_idx=s_idx, stage=stage, status="done",
@@ -1128,9 +1571,21 @@ def run_cascade(
                 adj=st_adj, undecided=st_und, lag_info=st_lags,
                 speed_gain=speed_gain, speed_note=speed_note,
                 notes=note_s, warnings=st_warns,
+                tested_pairs=len(tested_pairs_set),
+                kept_pairs=len(kept_pairs_set),
+                rejected_pairs=len(rejected_pairs_set),
+                untested_pairs=len(untested_pass_pairs),
+                tested_lags=tested_lags_n,
+                kept_lags=kept_lags_n,
+                rejected_lags=rejected_lags_n,
+                untested_lags=untested_lags_n,
+                untested_edges=stage_untested_edges,
             )
         )
-        final_notes_parts.append(f"S{s_idx} {stage.method}: {pairs_in_n}→{len(next_pairs)} pairs ({res.runtime_sec:.2f}s)")
+        final_notes_parts.append(
+            f"S{s_idx} {stage.method}: T={len(tested_pairs_set)} K={len(kept_pairs_set)} "
+            f"R={len(rejected_pairs_set)} U={len(untested_pass_pairs)} ({res.runtime_sec:.2f}s)"
+        )
 
     if progress_cb is not None:
         progress_cb(len(stage_list), len(stage_list), "Done.")
@@ -1151,6 +1606,7 @@ def run_cascade(
             "evidence_group": ev_group,
             "flow": cascade_flow_label(stage_list),
             "split_data": bool(split_data),
+            "untested_by_edge": copy.deepcopy(untested_by_edge),
         },
     )
 
@@ -1188,6 +1644,7 @@ def run_cascade(
         last_alone_result=last_res,
         notes=notes_all,
         stamp=dict(stamp or build_stamp(workspace_name=name, switches=sim_res.switches)),
+        untested_by_edge=untested_by_edge,
     )
 
 

@@ -177,6 +177,9 @@ DEFAULT_PARAMS: Dict[str, Any] = {
     "cascade_default_preset": "granger_pcmciplus",
     "cascade_hmm_k_min": 2,
     "cascade_hmm_k_max": 4,
+    "cascade_hmm_min_mean_diff_sd": 0.50,   # Require >= 0.5 SD shift vs normal state on >= 1 variable
+    "cascade_recommend_split_min_n": 2000,  # Baseline 2-stage floor (>= 1000 samples/stage)
+    "cascade_recommend_split_obs_per_param": 40,  # Also require >= 40 obs per (d * tau_max) lagged parameter per stage
     "cascade_cusum_drift": 0.50,
     "cascade_cusum_thresh": 8.0,
     "cascade_window_margin_before": 50,

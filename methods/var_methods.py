@@ -123,7 +123,11 @@ def run_granger_var(
                 f"Restricted Granger OLS (lag≤{p}, {len(pairs_r)} candidate pairs tested, "
                 f"alpha={alpha}, {cfg['correction']})."
             ),
-            extra={"lag_order": p, "restricted_candidates": True},
+            extra={
+                "lag_order": p,
+                "restricted_candidates": True,
+                "tested_pairs": [(variables[si], variables[j]) for si, j in pairs_r],
+            },
         )
 
     with warnings.catch_warnings():

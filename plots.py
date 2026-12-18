@@ -1417,7 +1417,7 @@ def _wrap_plotly_title(text: str, max_line: int = 28) -> str:
     line1, line2 = [], []
     cur = 0
     for w in words:
-        if cur == 0 or cur + 1 + len(w) <= max_line:
+        if not line2 and (cur == 0 or cur + 1 + len(w) <= max_line):
             line1.append(w)
             cur += len(w) + (1 if cur else 0)
         else:
@@ -2570,57 +2570,96 @@ def plot_cascade_time_windows(
 def plot_cascade_funnel_chart(
     outcomes: List[Any],
     has_truth: bool = True,
-    height: int = 260,
+    height: int = 280,
 ) -> go.Figure:
-    """Bar chart tracking candidate pairs remaining (and true links kept vs lost) per stage."""
+    """Stacked bar chart tracking tested-kept vs untested pass-through pairs per stage."""
     fig = go.Figure()
     if not outcomes:
         return fig
     labels = ["Start"]
-    pairs_vals = [int(outcomes[0].pairs_in)]
-    bar_cols = ["#94A3B8"]
-    txt_vals = [f"{outcomes[0].pairs_in} pairs"]
+    kept_vals = [int(outcomes[0].pairs_in)]
+    untested_vals = [0]
+    kept_cols = ["#94A3B8"]
+    top_txts = [f"{outcomes[0].pairs_in} pairs"]
+    hovers = [f"<b>Start</b><br>All {outcomes[0].pairs_in} directed pairs"]
 
     for oc in outcomes:
         st = oc.stage
         lbl = f"S{oc.stage_idx}: {st.method}"
         if st.filter_type == "time":
-            lbl += " (time)"
-            labels.append(lbl)
-            pairs_vals.append(int(oc.pairs_out))
-            bar_cols.append("#60A5FA")
-            txt_vals.append(f"{oc.n_samples_used} rows")
+            labels.append(f"{lbl} (time)")
+            kept_vals.append(int(oc.pairs_out))
+            untested_vals.append(0)
+            kept_cols.append("#60A5FA" if oc.status == "done" else "#CBD5E1")
+            top_txts.append(f"{oc.n_samples_used} rows" if oc.status == "done" else oc.status)
+            hovers.append(f"<b>{lbl}</b><br>{oc.n_samples_used} / {oc.n_samples_in} rows kept<br>{oc.notes}")
         else:
             labels.append(f"{lbl} ({st.role})")
-            pairs_vals.append(int(oc.pairs_out))
-            bar_cols.append("#DC2626" if (has_truth and oc.true_links_lost) else COLORS["found"])
+            kp = int(getattr(oc, "kept_pairs", oc.pairs_out))
+            up = int(getattr(oc, "untested_pairs", 0))
+            tp = int(getattr(oc, "tested_pairs", kp))
+            rp = int(getattr(oc, "rejected_pairs", max(0, oc.pairs_in - oc.pairs_out)))
+            # On stage 1, untested pairs (e.g. skipped sources) are NOT emitted in pairs_out
+            is_s1_full = "first links stage" in str(oc.speed_note)
+            bar_u = 0 if is_s1_full else up
+            kept_vals.append(kp)
+            untested_vals.append(bar_u)
+            kept_cols.append("#DC2626" if (has_truth and oc.true_links_lost) else COLORS["found"])
             lost_s = f" · −{len(oc.true_links_lost)} true!" if (has_truth and oc.true_links_lost) else ""
-            txt_vals.append(f"{oc.pairs_out}{lost_s}")
+            top_txts.append(f"T:{tp} K:{kp} R:{rp} U:{up}{lost_s}")
+            hovers.append(
+                f"<b>{lbl} ({st.role})</b><br>"
+                f"Tested: {tp} · Kept: {kp} · Rejected: {rp} · Untested: {up}<br>"
+                f"Surviving pairs: {oc.pairs_out} / {oc.pairs_in}"
+                + (f"<br>True lost: {', '.join(oc.true_links_lost)}" if (has_truth and oc.true_links_lost) else "")
+            )
 
+    totals = [k + u for k, u in zip(kept_vals, untested_vals)]
     fig.add_trace(
         go.Bar(
+            name="Tested & kept",
             x=labels,
-            y=pairs_vals,
-            marker_color=bar_cols,
-            text=txt_vals,
-            textposition="outside",
-            cliponaxis=False,
-            textfont=dict(size=11.5, color=COLORS["truth"]),
+            y=kept_vals,
+            marker_color=kept_cols,
+            hovertext=hovers,
+            hoverinfo="text",
         )
     )
+    if any(u > 0 for u in untested_vals):
+        fig.add_trace(
+            go.Bar(
+                name="Untested pass-through",
+                x=labels,
+                y=untested_vals,
+                marker=dict(color="#CBD5E1", pattern=dict(shape="/", fgcolor="#475569", size=6)),
+                hovertext=hovers,
+                hoverinfo="text",
+            )
+        )
+    for lbl, tot, txt in zip(labels, totals, top_txts):
+        fig.add_annotation(
+            x=lbl,
+            y=tot,
+            text=txt,
+            showarrow=False,
+            yshift=11,
+            font=dict(size=10.5, color=COLORS["truth"]),
+        )
     sub = _matrix_subtitle_html(
-        "Red bar = at least one true direct arrow dropped at this stage (cannot be recovered downstream)"
+        "Labels show T (tested), K (kept), R (rejected), U (untested pass-through). Red bar = ≥1 true direct link rejected."
         if has_truth
-        else "Candidate directed pairs surviving after each stage",
-        font_px=11.5,
+        else "Labels show T (tested), K (kept), R (rejected), U (untested pass-through).",
+        font_px=11.0,
     )
     fig.update_layout(
+        barmode="stack",
         title=dict(text=f"<b>Candidate-Link Funnel Across Stages</b>{sub}", font=dict(size=14.5, color=COLORS["truth"])),
-        yaxis=dict(title="Surviving directed pairs", rangemode="tozero", range=[0, max(1, max(pairs_vals)) * 1.24]),
+        yaxis=dict(title="Surviving directed pairs", rangemode="tozero", range=[0, max(1, max(totals)) * 1.28]),
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0, font=dict(size=10.5)),
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",
         height=height,
-        margin=dict(l=48, r=18, t=72, b=42),
+        margin=dict(l=48, r=18, t=78, b=42),
     )
     return fig
 
@@ -2698,6 +2737,36 @@ def plot_cascade_stage_matrix(
                 text=f"<b>{tag_txt}</b>",
                 showarrow=False,
                 font=dict(size=(11 if focus else 9.5), color="#991B1B"),
+            )
+
+    # Outline edges that passed through this stage untested ("untested by Sk")
+    untested_edges = getattr(outcome, "untested_edges", None) or {}
+    if untested_edges:
+        vars_list = truth.variables
+        v_idx = {v: i for i, v in enumerate(vars_list)}
+        for edge_lbl, tag_u in untested_edges.items():
+            if " → " not in edge_lbl:
+                continue
+            src, dst = edge_lbl.split(" → ", 1)
+            if src not in v_idx or dst not in v_idx:
+                continue
+            i, j = v_idx[src], v_idx[dst]
+            fig.add_shape(
+                type="rect",
+                x0=j - 0.46, x1=j + 0.46, y0=i - 0.46, y1=i + 0.46,
+                fillcolor="rgba(0,0,0,0)",
+                line=dict(color="#334155", width=2.0, dash="dash"),
+                layer="above",
+            )
+            fig.add_annotation(
+                x=dst,
+                y=src,
+                text=f"<b>U</b>",
+                showarrow=False,
+                xshift=(14 if focus else 10),
+                yshift=(14 if focus else 10),
+                font=dict(size=(9 if focus else 7.5), color="#0F172A"),
+                bgcolor="rgba(241,245,249,0.88)",
             )
     return fig
 

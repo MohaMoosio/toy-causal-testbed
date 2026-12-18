@@ -13,6 +13,7 @@ from cascade import (
     CASCADE_PRESETS,
     CASCADE_PRESET_ORDER,
     TOO_LITTLE_DATA_WARNING,
+    apply_uniform_tau_to_config,
     cascade_data_type,
     cascade_evidence_group,
     cascade_flow_label,
@@ -73,7 +74,9 @@ def test_stage_never_adds_dropped_link_real_and_adversarial(monkeypatch):
     assert res.status == "done"
     o1, o2 = res.stage_outcomes
     assert o2.pairs_out <= o1.pairs_out
-    assert o2.candidates_out_lags <= o1.candidates_out_lags
+    assert o2.kept_pairs + o2.rejected_pairs == o2.tested_pairs
+    assert o2.tested_pairs + o2.untested_pairs == o2.pairs_in
+    assert o2.kept_pairs + o2.untested_pairs == o2.pairs_out
     for i in range(len(res.variables)):
         for j in range(len(res.variables)):
             if o2.adj[i, j] == 1 or o2.undecided[i, j] == 1:
@@ -305,7 +308,7 @@ def test_time_filters_and_short_data_warning():
     mask_h, info_h = run_hmm_time_filter(sim_res, k_min=2, k_max=3, seed=42)
     assert mask_h.shape == (600,) and mask_h.dtype == bool
     assert 2 <= info_h["chosen_k"] <= 3
-    assert set(info_h["bic_by_k"].keys()) == {2, 3}
+    assert set(info_h["bic_by_k"].keys()) == {1, 2, 3}
     assert len(info_h["states"]) == 600
 
     # CUSUM fallback when no known events
@@ -458,3 +461,221 @@ def test_workspace_save_load_compare_sweep_ensemble_and_plots(tmp_path: Path):
     ws1.clear_results()
     assert ws1.cascade_results == {}
     assert ws1.cascade_config["name"] == "G→P+"
+
+
+def test_lagged_only_last_stage_keeps_lag0_link(monkeypatch):
+    """Required test: a lagged-only last stage keeps a lag-0 link from the previous stage."""
+    sim_res = _sim("2", N=600, seed=42)
+    vars_obs = list(sim_res.data_obs.columns)
+    n = len(vars_obs)
+    i_T, i_y = vars_obs.index("T"), vars_obs.index("y")
+    i_vr, i_v = vars_obs.index("v_ref"), vars_obs.index("v")
+
+    def _fake_run(method_name: str, sim_stage, interv_data=None, cfg_override=None):
+        adj = np.zeros((n, n), dtype=int)
+        und = np.zeros((n, n), dtype=int)
+        if method_name == "PCMCI+":
+            adj[i_T, i_y] = 1
+            adj[i_vr, i_v] = 1
+            return MethodResult(
+                name=method_name, variables=vars_obs, adj=adj, undecided=und,
+                runtime_sec=0.01, status="done",
+                lag_info={("T", "y"): [0], ("v_ref", "v"): [1]},
+            )
+        # Lagged-only PCMCI rejects v_ref->v (lag 1) and must NEVER see lag 0 T->y
+        cands = (cfg_override or {}).get("candidate_links") or set()
+        assert ("T", "y", 0) not in cands
+        assert ("v_ref", "v", 1) in cands
+        return MethodResult(
+            name=method_name, variables=vars_obs, adj=adj, undecided=und,
+            runtime_sec=0.01, status="done", lag_info={},
+        )
+
+    monkeypatch.setattr(cascade, "run_method", _fake_run)
+    res = run_cascade(
+        sim_res,
+        [
+            make_stage("PCMCI+", role="screen", params={"tau_max": 3}),
+            make_stage("PCMCI", role="confirm", params={"tau_max": 3}),
+        ],
+        split_data=False,
+    )
+    assert res.status == "done"
+    assert res.adj[i_T, i_y] == 1
+    assert res.lag_info.get(("T", "y")) == [0]
+    assert res.adj[i_vr, i_v] == 0
+    assert "T → y" not in res.lost_true_by_stage
+    assert "v_ref → v" in res.lost_true_by_stage
+    assert "T → y" in res.untested_by_edge
+    assert any("untested by S2" in t for t in res.untested_by_edge["T → y"])
+    o2 = res.stage_outcomes[1]
+    assert (o2.tested_pairs, o2.kept_pairs, o2.rejected_pairs, o2.untested_pairs) == (1, 0, 1, 1)
+
+    # Also verify real (un-monkeypatched) PCMCI+ -> PCMCI on Step 2 preserves T -> y at lag 0
+    monkeypatch.undo()
+    res_real = run_cascade(
+        _sim("2", N=1500, seed=42),
+        [
+            make_stage("PCMCI+", role="screen", alpha=0.05, params={"tau_max": 3}),
+            make_stage("PCMCI", role="confirm", alpha=0.05, params={"tau_max": 2}),
+        ],
+        split_data=True,
+    )
+    assert res_real.status == "done"
+    assert res_real.adj[i_T, i_y] == 1
+    assert 0 in res_real.lag_info.get(("T", "y"), [])
+    assert "T → y" not in res_real.lost_true_by_stage
+
+
+def test_lag_above_tau_max_and_no_fake_lag0_between_lagged_stages(monkeypatch):
+    """Lags > tau_max pass through untested; lagged-only -> lagged-only does NOT leak fake lag 0."""
+    sim_res = _sim("4d", N=600, seed=42)
+    vars_obs = list(sim_res.data_obs.columns)
+    n = len(vars_obs)
+    i_v, i_T = vars_obs.index("v"), vars_obs.index("T")
+    i_vr = vars_obs.index("v_ref")
+
+    def _fake_run(method_name: str, sim_stage, interv_data=None, cfg_override=None):
+        adj = np.zeros((n, n), dtype=int)
+        und = np.zeros((n, n), dtype=int)
+        if method_name == "Granger":
+            adj[i_v, i_T] = 1
+            adj[i_vr, i_v] = 1
+            return MethodResult(
+                name=method_name, variables=vars_obs, adj=adj, undecided=und,
+                runtime_sec=0.01, status="done",
+                lag_info={("v", "T"): [4], ("v_ref", "v"): [1]},
+            )
+        # PCMCI with tau_max=2 rejects everything it tests (only v_ref->v lag 1)
+        return MethodResult(
+            name=method_name, variables=vars_obs, adj=adj, undecided=und,
+            runtime_sec=0.01, status="done", lag_info={},
+        )
+
+    monkeypatch.setattr(cascade, "run_method", _fake_run)
+    res = run_cascade(
+        sim_res,
+        [
+            make_stage("Granger", role="screen", params={"maxlags": 5}),
+            make_stage("PCMCI", role="confirm", params={"tau_max": 2}),
+        ],
+        split_data=False,
+    )
+    # v->T (lag 4 > 2) passes through untested; v_ref->v (lag 1 <= 2) is cleanly dropped (no fake lag 0!)
+    assert res.adj[i_v, i_T] == 1
+    assert res.lag_info.get(("v", "T")) == [4]
+    assert any("lag 4 > tau_max=2" in t for t in res.untested_by_edge.get("v → T", []))
+    assert res.adj[i_vr, i_v] == 0
+    assert "v_ref → v" not in res.untested_by_edge
+
+
+def test_icp_no_invariant_set_and_event_study_skipped_pass_through(monkeypatch):
+    """ICP no-invariant targets and Event study non-intervened sources pass through unchanged."""
+    sim_res = _sim("2", N=600, seed=42)
+    vars_obs = list(sim_res.data_obs.columns)
+    n = len(vars_obs)
+    i_vr, i_v, i_T = vars_obs.index("v_ref"), vars_obs.index("v"), vars_obs.index("T")
+
+    def _fake_icp(method_name: str, sim_stage, interv_data=None, cfg_override=None):
+        adj = np.zeros((n, n), dtype=int)
+        und = np.zeros((n, n), dtype=int)
+        if method_name == "SINDy":
+            adj[i_vr, i_v] = 1
+            adj[i_v, i_T] = 1
+            return MethodResult(
+                name=method_name, variables=vars_obs, adj=adj, undecided=und,
+                runtime_sec=0.01, status="done",
+                lag_info={("v_ref", "v"): [1], ("v", "T"): [1]},
+            )
+        return MethodResult(
+            name="ICP", variables=vars_obs, adj=adj, undecided=und,
+            runtime_sec=0.01, status="done", lag_info={},
+            extra={"no_invariant_targets": ["T"]},
+        )
+
+    monkeypatch.setattr(cascade, "run_method", _fake_icp)
+    r_icp = run_cascade(
+        sim_res,
+        [make_stage("SINDy", role="screen"), make_stage("ICP", role="confirm")],
+        split_data=False,
+    )
+    assert r_icp.adj[i_vr, i_v] == 0
+    assert r_icp.adj[i_v, i_T] == 1
+    assert any("ICP: no invariant set" in t for t in r_icp.untested_by_edge.get("v → T", []))
+
+    def _fake_ev(method_name: str, sim_stage, interv_data=None, cfg_override=None):
+        adj = np.zeros((n, n), dtype=int)
+        und = np.zeros((n, n), dtype=int)
+        if method_name == "Granger":
+            adj[i_vr, i_v] = 1
+            adj[i_v, i_T] = 1
+            return MethodResult(
+                name=method_name, variables=vars_obs, adj=adj, undecided=und,
+                runtime_sec=0.01, status="done",
+                lag_info={("v_ref", "v"): [1], ("v", "T"): [1]},
+            )
+        return MethodResult(
+            name=method_name, variables=vars_obs, adj=adj, undecided=und,
+            runtime_sec=0.01, status="done",
+            extra={"tested_vars": ["v_ref", "u"]},
+        )
+
+    monkeypatch.setattr(cascade, "run_method", _fake_ev)
+    r_ev = run_cascade(
+        sim_res,
+        [make_stage("Granger", role="screen"), make_stage("Event study (actuators only, placebo)", role="confirm")],
+        split_data=False,
+    )
+    assert r_ev.adj[i_vr, i_v] == 0
+    assert r_ev.adj[i_v, i_T] == 1
+    assert any("not intervened" in t for t in r_ev.untested_by_edge.get("v → T", []))
+
+
+def test_hmm_rejects_no_distinct_regime_and_change_window_hooks():
+    """HMM returns 'not run: no distinct regime' when BIC prefers K=1 or max diff < 0.5 SD."""
+    import pandas as pd
+    from simulate import SimResult
+
+    base_sim = _sim("2", N=1000, seed=42)
+    rng = np.random.default_rng(123)
+    # 1. Pure i.i.d. Gaussian -> BIC prefers K=1
+    df_gauss = pd.DataFrame(rng.normal(size=(1000, 6)), columns=base_sim.data_obs.columns)
+    sim_gauss = SimResult(data_full=df_gauss, data_obs=df_gauss, truth=base_sim.truth, switches=base_sim.switches, meta={})
+    mask_g, info_g = run_hmm_time_filter(sim_gauss, k_min=2, k_max=3, seed=42)
+    assert info_g["status"] == "not_applicable"
+    assert info_g["chosen_k"] == 1
+    assert "not run: no distinct regime" in info_g["description"]
+    assert int(mask_g.sum()) == 0
+    r_g = run_cascade(
+        sim_gauss,
+        [make_stage("HMM regimes", filter_type="time"), make_stage("PCMCI+", role="confirm")],
+        split_data=False,
+    )
+    assert r_g.status == "not_applicable"
+    assert "no distinct regime" in r_g.notes
+
+    # 2. High min_mean_diff_sd gate -> triggers no distinct regime even when K >= 2
+    _, info_hi = run_hmm_time_filter(base_sim, k_min=2, k_max=3, min_mean_diff_sd=10.0, seed=42)
+    assert info_hi["status"] == "not_applicable"
+    assert "not run: no distinct regime" in info_hi["description"]
+
+    # 3. Change window picks up simulate() fault & additive_steps hooks
+    sw7 = get_preset_switches("7")
+    sim_f = simulate(SimSwitches(**{**sw7.to_dict(), "N": 600}), fault={"type": "roller_wear", "onset": 300, "value": 0.35})
+    mask_f, info_f = run_change_window_filter(sim_f, window_mode="known", margin_before=20, margin_after=40)
+    assert 300 in info_f["change_points"] and int(mask_f.sum()) == 60
+    sw5 = get_preset_switches("5")
+    sim_st = simulate(SimSwitches(**{**sw5.to_dict(), "N": 600}), additive_steps={"T_ref": (250, 1.0)})
+    mask_st, info_st = run_change_window_filter(sim_st, window_mode="known", margin_before=20, margin_after=40)
+    assert 250 in info_st["change_points"] and int(mask_st.sum()) == 60
+
+
+def test_apply_uniform_tau_to_config():
+    """apply_uniform_tau_to_config sets tau_max=5 everywhere (Granger fixed lag 5, allow_higher_tau)."""
+    cfg = default_cascade_config(preset_key="granger_pcmciplus_nl")
+    c5 = apply_uniform_tau_to_config(cfg, 5)
+    assert c5["stages"][0]["params"]["fixed_lag"] == 5
+    assert c5["stages"][0]["params"]["ic"] is None
+    assert c5["stages"][1]["params"]["tau_max"] == 5
+    assert c5["stages"][2]["params"]["tau_max"] == 5
+    assert c5["stages"][2]["params"]["allow_higher_tau"] is True
