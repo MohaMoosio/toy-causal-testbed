@@ -51,6 +51,7 @@ MAX_LAG_DEFAULT = 3
 MAX_LAG_MIN = 1
 MAX_LAG_MAX = 10
 PCMCI_NL_MAX_TAU = 3
+PHYSICS_OVERRIDE_KEY = "_physics"
 TAU_MAX_METHODS: Tuple[str, ...] = ("PCMCI", "PCMCI+", "LPCMCI", "ICP", "SINDy", "DYNOTEARS")
 MAX_LAG_PARAM_BY_METHOD: Dict[str, str] = {
     **{m: "tau_max" for m in TAU_MAX_METHODS},
@@ -58,6 +59,81 @@ MAX_LAG_PARAM_BY_METHOD: Dict[str, str] = {
     "VAR-LiNGAM": "lags",
     "PCMCI-nonlinear": "tau_max",
 }
+
+
+def default_forbidden_inputs(
+    switches: SimSwitches,
+    observed_vars: Sequence[str],
+    kind: str = "toy",
+) -> List[str]:
+    """Default 'Inputs: no arrows into these variables' selection for a workspace.
+
+    CSV workspaces start empty; toy steps preset exogenous inputs (s, v_ref when not
+    driven by s, u when loop open and not driven by s, and observed h).
+    """
+    if kind == "csv":
+        return []
+    obs = set(observed_vars)
+    out: List[str] = []
+    has_observed_s = bool(switches.F3_common_driver and not switches.hide_s and "s" in obs)
+    if has_observed_s:
+        out.append("s")
+    if "v_ref" in obs and not has_observed_s:
+        out.append("v_ref")
+    if "u" in obs and not switches.controller_closed and not has_observed_s:
+        out.append("u")
+    if "h" in obs:
+        out.append("h")
+    return out
+
+
+def get_forbidden_targets(method_overrides: Optional[Dict[str, Dict[str, Any]]]) -> List[str]:
+    """Return ordered list of variable names locked as 'no arrows into'."""
+    if not method_overrides:
+        return []
+    raw = (method_overrides.get(PHYSICS_OVERRIDE_KEY) or {}).get("forbidden_targets") or []
+    seen = set()
+    out: List[str] = []
+    for v in raw:
+        sv = str(v).strip()
+        if sv and sv not in seen:
+            seen.add(sv)
+            out.append(sv)
+    return out
+
+
+def set_forbidden_targets(
+    method_overrides: Optional[Dict[str, Dict[str, Any]]],
+    targets: Sequence[str],
+) -> Dict[str, Dict[str, Any]]:
+    """Return updated method_overrides storing physics 'no arrows into' knowledge."""
+    out: Dict[str, Dict[str, Any]] = copy.deepcopy(method_overrides or {})
+    seen = set()
+    cleaned: List[str] = []
+    for v in targets:
+        sv = str(v).strip()
+        if sv and sv not in seen:
+            seen.add(sv)
+            cleaned.append(sv)
+    if cleaned:
+        out[PHYSICS_OVERRIDE_KEY] = {"forbidden_targets": cleaned}
+    else:
+        out.pop(PHYSICS_OVERRIDE_KEY, None)
+    return out
+
+
+def get_method_cfg_override(
+    method_overrides: Optional[Dict[str, Dict[str, Any]]],
+    method_name: str,
+) -> Optional[Dict[str, Any]]:
+    """Merge per-method hyperparameter overrides with physics forbidden_targets."""
+    if not method_overrides:
+        return None
+    base = dict(method_overrides.get(method_name) or {})
+    forb = get_forbidden_targets(method_overrides)
+    if forb and not str(method_name).startswith("Baseline:"):
+        base["forbidden_targets"] = list(forb)
+    return base or None
 
 
 def apply_max_lag_override(
@@ -231,6 +307,8 @@ def summarize_switches(sw: SimSwitches, method_overrides: Optional[Dict[str, Dic
         if unified_lag is not None and unified_lag != MAX_LAG_DEFAULT:
             ov_bits.append(f"max_lag={unified_lag}")
         for m, cfg in method_overrides.items():
+            if m == PHYSICS_OVERRIDE_KEY:
+                continue
             for k, v in cfg.items():
                 if unified_lag is not None and MAX_LAG_PARAM_BY_METHOD.get(m) == k:
                     if m == "PCMCI-nonlinear" and v == min(PCMCI_NL_MAX_TAU, unified_lag):
@@ -238,6 +316,9 @@ def summarize_switches(sw: SimSwitches, method_overrides: Optional[Dict[str, Dic
                     if m != "PCMCI-nonlinear" and v == unified_lag:
                         continue
                 ov_bits.append(f"{m}.{k}={v}")
+        forb = get_forbidden_targets(method_overrides)
+        if forb:
+            ov_bits.append(f"no_in={','.join(forb)}")
         if ov_bits:
             parts.append("; ".join(ov_bits))
     return " · ".join(parts)
@@ -313,6 +394,11 @@ class Workspace:
             n_ev = int(self.csv_meta.get("n_events", 0))
             if n_ev > 0:
                 parts.append(f"{n_ev} logged events")
+            if self.csv_meta.get("use_diff"):
+                parts.append("Δx")
+            forb = get_forbidden_targets(self.method_overrides)
+            if forb:
+                parts.append(f"no_in={','.join(forb)}")
             return " · ".join(parts)
         return summarize_switches(self.switches, self.method_overrides)
 
@@ -653,6 +739,7 @@ def build_settings_diff_table(
             f"method:{m}.{k}"
             for ws in workspaces
             for m, cfg in ws.method_overrides.items()
+            if m != PHYSICS_OVERRIDE_KEY
             for k in cfg
         }
     )
@@ -673,6 +760,19 @@ def build_settings_diff_table(
             for ws, v in zip(workspaces, src_vals):
                 row_src[ws.name] = v
             rows.append(row_src)
+
+        diff_vals = [
+            ("yes (Δx)" if ws.csv_meta.get("use_diff") else "no") if ws.kind == "csv" else "—"
+            for ws in workspaces
+        ]
+        diff_differs = len(set(diff_vals)) > 1
+        if diff_differs:
+            diff_labels.append("Use changes (Δx)")
+        if show_all or diff_differs:
+            row_dx: Dict[str, Any] = {"Setting": "Use changes (Δx)"}
+            for ws, v in zip(workspaces, diff_vals):
+                row_dx[ws.name] = v
+            rows.append(row_dx)
 
     for k in keys:
         vals = [d.get(k) for d in all_dicts]
@@ -701,6 +801,16 @@ def build_settings_diff_table(
         for ws, lv in zip(workspaces, unified_lags):
             row_lag[ws.name] = str(lv)
         rows.append(row_lag)
+
+    forb_lists = [", ".join(get_forbidden_targets(ws.method_overrides)) or "none" for ws in workspaces]
+    forb_differs = len(set(forb_lists)) > 1
+    if forb_differs:
+        diff_labels.append("Inputs (no arrows into)")
+    if show_all or forb_differs:
+        row_forb: Dict[str, Any] = {"Setting": "Inputs (no arrows into)"}
+        for ws, fv in zip(workspaces, forb_lists):
+            row_forb[ws.name] = fv
+        rows.append(row_forb)
 
     for ok in ov_keys:
         _, rest = ok.split(":", 1)

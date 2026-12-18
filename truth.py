@@ -237,6 +237,9 @@ def explain_cell(
     if src in truth.hidden_vars or dst in truth.hidden_vars:
         return f"Involves hidden variable ({src if src in truth.hidden_vars else dst}); unobserved by methods."
 
+    if status == "forbidden":
+        return f"Ruled out by physics knowledge: no arrows allowed into {dst}."
+
     lags = truth.lagged_edges.get((src, dst), [])
     path = truth.shortest_path(src, dst)
 

@@ -73,6 +73,7 @@ STATUS_CODES: Dict[str, int] = {
     "found": 7,
     "drawn": 8,
     "truth": 9,
+    "forbidden": 10,
 }
 
 # Accessible lighter blue for Found/Drawn (WCAG AA >= 4.5:1 with white text,
@@ -90,6 +91,7 @@ STATUS_COLOR_MAP: Dict[str, str] = {
     "found": FOUND_ACCESSIBLE_COLOR,
     "drawn": FOUND_ACCESSIBLE_COLOR,
     "truth": COLORS["truth"],
+    "forbidden": "#E2E8F0",
 }
 
 STATUS_SYMBOLS: Dict[str, str] = {
@@ -100,6 +102,7 @@ STATUS_SYMBOLS: Dict[str, str] = {
     "chain": "⇢",
     "undecided": "○",
     "missed": "",
+    "forbidden": "🔒",
 }
 
 STATUS_SYMBOL_COLORS: Dict[str, str] = {
@@ -110,6 +113,7 @@ STATUS_SYMBOL_COLORS: Dict[str, str] = {
     "chain": "#0E2A52",
     "undecided": "#0E2A52",
     "missed": "#0E2A52",
+    "forbidden": "#475569",
 }
 
 
@@ -121,7 +125,7 @@ def _matrix_subtitle_html(caption: str, font_px: float = 11.5) -> str:
 
 
 def _discrete_colorscale() -> List[List[Any]]:
-    ordered = ["empty", "diag", "hidden", "missed", "undecided", "chain", "wrong", "found", "drawn", "truth"]
+    ordered = ["empty", "diag", "hidden", "missed", "undecided", "chain", "wrong", "found", "drawn", "truth", "forbidden"]
     n = len(ordered)
     scale: List[List[Any]] = []
     for idx, key in enumerate(ordered):
@@ -469,26 +473,35 @@ def plot_adjacency_matrix(
     method_lag_info: Optional[Dict[Tuple[str, str], List[int]]] = None,
     height: int = 360,
     focus: bool = False,
+    forbidden_targets: Optional[List[str]] = None,
 ) -> go.Figure:
     """Colour- and symbol-coded adjacency matrix with hover explanations (Tab 3: Graphs)."""
     vars_list = truth.variables
     n = len(vars_list)
+    forb_set = set(forbidden_targets or [])
     z = np.zeros((n, n), dtype=float)
     hover_text: List[List[str]] = [["" for _ in range(n)] for _ in range(n)]
+    eff_status: List[List[str]] = [["" for _ in range(n)] for _ in range(n)]
 
     for i, src in enumerate(vars_list):
         for j, dst in enumerate(vars_list):
-            st = status_matrix[i][j]
+            raw_st = status_matrix[i][j]
+            is_forb_cell = bool(src != dst and dst in forb_set and raw_st in ("empty", "missed"))
+            st = "forbidden" if (is_forb_cell and raw_st == "empty") else raw_st
+            eff_status[i][j] = st
             z[i, j] = STATUS_CODES.get(st, 0) + 0.5
             true_lags = truth.lagged_edges.get((src, dst), [])
             m_lags = method_lag_info.get((src, dst), []) if method_lag_info else []
-            reason = explain_cell(src, dst, st, truth, switches)
+            if is_forb_cell and raw_st == "missed":
+                reason = f"True direct arrow, but forbidden by physics knowledge (no arrows into {dst})."
+            else:
+                reason = explain_cell(src, dst, st, truth, switches)
             lag_str = f"True lags: {true_lags}" if true_lags else "True lags: none"
             if m_lags:
                 lag_str += f" | Method lags: {m_lags}"
             hover_text[i][j] = (
                 f"<b>{src} → {dst}</b><br>"
-                f"Status: <b>{st}</b><br>"
+                f"Status: <b>{'forbidden (missed)' if (is_forb_cell and raw_st == 'missed') else st}</b><br>"
                 f"{lag_str}<br>"
                 f"{reason}"
             )
@@ -509,10 +522,11 @@ def plot_adjacency_matrix(
         )
     )
 
-    sym_size = (17 if n <= 7 else 14) if focus else (13.5 if n <= 7 else 11.5)
+    sym_size = (17 if n <= 7 else 13) if focus else (13.5 if n <= 7 else (9.5 if n >= 10 else 11.5))
     for i, src in enumerate(vars_list):
         for j, dst in enumerate(vars_list):
-            st = status_matrix[i][j]
+            st = eff_status[i][j]
+            is_forb_missed = bool(src != dst and dst in forb_set and status_matrix[i][j] == "missed")
             if st == "truth":
                 # Crisp white inner inset border distinguishes navy Truth from lighter blue Found
                 fig.add_shape(
@@ -525,35 +539,49 @@ def plot_adjacency_matrix(
                     line=dict(color="#FFFFFF", width=(2.0 if focus else 1.5)),
                     layer="above",
                 )
-            sym = STATUS_SYMBOLS.get(st, "")
+            sym = "🔒" if is_forb_missed else STATUS_SYMBOLS.get(st, "")
             if sym:
+                ann_sz = max(8.0, sym_size - (1.5 if sym == "🔒" else 0.0))
                 fig.add_annotation(
                     x=dst,
                     y=src,
-                    text=f"<b>{sym}</b>",
+                    text=sym if sym == "🔒" else f"<b>{sym}</b>",
                     showarrow=False,
-                    font=dict(size=sym_size, color=STATUS_SYMBOL_COLORS.get(st, "#0E2A52")),
+                    font=dict(size=ann_sz, color=STATUS_SYMBOL_COLORS.get("forbidden" if sym == "🔒" else st, "#0E2A52")),
                 )
 
     sub_px = 13.0 if focus else 11.5
     subtitle = _matrix_subtitle_html(caption, font_px=sub_px)
     title_txt = _wrap_plotly_title(title, max_line=(46 if focus else 28))
     title_sz = 16.5 if focus else 13.5
-    tick_sz = 14 if focus else 12
-    top_m = (142 if "<br>" in title_txt else 118) if focus else (140 if "<br>" in title_txt else 112)
-    xaxis_cfg: Dict[str, Any] = dict(side="top", tickfont=dict(size=tick_sz))
-    yaxis_cfg: Dict[str, Any] = dict(autorange="reversed", tickfont=dict(size=tick_sz))
+    max_var_len = max((len(str(v)) for v in vars_list), default=0)
+    tall_x_ticks = bool(n >= 8 or max_var_len >= 8)
+    extra_top = (min(92, max(28, max_var_len * 5)) if tall_x_ticks else 0)
+    if focus:
+        tick_sz = 12 if n >= 10 else 14
+    else:
+        tick_sz = 10 if n >= 10 else 12
+    base_top_m = (142 if "<br>" in title_txt else 118) if focus else (140 if "<br>" in title_txt else 112)
+    top_m = base_top_m + extra_top
+    xaxis_cfg: Dict[str, Any] = dict(
+        side="top",
+        tickfont=dict(size=tick_sz),
+        dtick=1,
+    )
+    if tall_x_ticks:
+        xaxis_cfg["tickangle"] = -55
+    yaxis_cfg: Dict[str, Any] = dict(autorange="reversed", tickfont=dict(size=tick_sz), dtick=1)
     if focus:
         xaxis_cfg["constrain"] = "domain"
         yaxis_cfg.update(scaleanchor="x", scaleratio=1.0, constrain="domain")
     fig.update_layout(
-        title=dict(text=f"<b>{title_txt}</b>{subtitle}", font=dict(size=title_sz, color=COLORS["truth"]), y=0.97, yanchor="top"),
+        title=dict(text=f"<b>{title_txt}</b>{subtitle}", font=dict(size=title_sz, color=COLORS["truth"]), y=0.98, yanchor="top"),
         xaxis=xaxis_cfg,
         yaxis=yaxis_cfg,
         plot_bgcolor="#D9E2EC",
         paper_bgcolor="#FFFFFF",
         margin=dict(l=(44 if focus else 30), r=16, t=top_m, b=16),
-        height=height,
+        height=int(height) + extra_top,
     )
     return fig
 
@@ -2815,14 +2843,18 @@ def _draw_mpl_status_matrix(
                 )
                 ax.add_patch(inset)
             sym = smap.get(st, "")
+            if sym == "🔒":
+                # Matplotlib DejaVu Sans lacks emoji lock; draw clean ASCII lock marker
+                sym = "x" if st != "forbidden" else "lock"
             if sym:
                 if color_map is not None:
                     scol = "#0E2A52" if st == "only_a" else "#FFFFFF"
                 else:
                     scol = STATUS_SYMBOL_COLORS.get(st, "#0E2A52")
+                fsz = (5.5 if sym == "lock" else (8.5 if nv >= 8 else 9.5))
                 ax.text(
                     j + 0.5, i + 0.5, sym,
-                    ha="center", va="center", fontsize=(8.5 if nv >= 8 else 9.5), color=scol, fontweight="bold",
+                    ha="center", va="center", fontsize=fsz, color=scol, fontweight="bold",
                 )
 
     ax.set_xticks(np.arange(nv) + 0.5)
@@ -2864,6 +2896,12 @@ def _render_adjacency_grid_figure(
         title, st_mat, caption = panels[ax_idx]
         _draw_mpl_status_matrix(ax, vars_list, st_mat, title, caption)
 
+    has_forb = any(
+        st == "forbidden"
+        for _, st_mat, _ in panels
+        for row in st_mat
+        for st in row
+    )
     legend_handles = [
         Patch(facecolor=COLORS["truth"], edgecolor="#FFFFFF", linewidth=1.2, label="● Truth"),
         Patch(facecolor=FOUND_ACCESSIBLE_COLOR, label="✓ Found (TP)"),
@@ -2873,9 +2911,11 @@ def _render_adjacency_grid_figure(
         Patch(facecolor=COLORS["undecided"], hatch="///", label="○ Undecided"),
         Patch(facecolor=COLORS["hidden"], label="Hidden var"),
     ]
+    if has_forb:
+        legend_handles.append(Patch(facecolor=STATUS_COLOR_MAP["forbidden"], label="lock Forbidden (no in)"))
     fig.suptitle(suptitle + "  (Rows = cause, columns = effect)", fontsize=12.5, fontweight="bold", color=COLORS["truth"], y=0.985)
     leg_y = 0.032 if stamp_line else 0.0
-    fig.legend(handles=legend_handles, loc="lower center", ncol=7, frameon=False, fontsize=8.5, bbox_to_anchor=(0.5, leg_y))
+    fig.legend(handles=legend_handles, loc="lower center", ncol=len(legend_handles), frameon=False, fontsize=8.0 if has_forb else 8.5, bbox_to_anchor=(0.5, leg_y))
     if stamp_line:
         fig.text(0.5, 0.006, stamp_line, ha="center", va="bottom", fontsize=7.5, color="#64748B")
     plt.tight_layout(rect=[0, 0.075 if stamp_line else 0.05, 1, 0.94], h_pad=3.2)

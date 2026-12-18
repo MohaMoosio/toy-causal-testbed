@@ -1,18 +1,42 @@
 """Static (i.i.d.) causal discovery methods: PC, FCI, GES, DirectLiNGAM."""
 from __future__ import annotations
 
+import contextlib
+import io
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
+from causallearn.graph.GraphNode import GraphNode
 from causallearn.search.ConstraintBased.FCI import fci
 from causallearn.search.ConstraintBased.PC import pc
 from causallearn.search.ScoreBased.GES import ges
+from causallearn.utils.PCUtils.BackgroundKnowledge import BackgroundKnowledge
 import lingam
 
 from config import METHOD_CONFIG
 from methods import MethodResult
+
+
+def _build_causallearn_bk(
+    variables: List[str],
+    forbidden_targets: Optional[Sequence[str]],
+) -> Tuple[Optional[BackgroundKnowledge], List[str]]:
+    """Build causal-learn BackgroundKnowledge forbidding any arrows into forbidden_targets."""
+    forb_present = [v for v in dict.fromkeys(str(x) for x in (forbidden_targets or [])) if v in variables]
+    if not forb_present:
+        return None, []
+    nodes = [GraphNode(nm) for nm in variables]
+    bk = BackgroundKnowledge()
+    forb_set = set(forb_present)
+    for j, dst in enumerate(variables):
+        if dst not in forb_set:
+            continue
+        for i in range(len(variables)):
+            if i != j:
+                bk.add_forbidden_by_node(nodes[i], nodes[j])
+    return bk, forb_present
 
 
 def _parse_causallearn_graph(G_mat: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -55,7 +79,16 @@ def run_pc(df_obs: pd.DataFrame, cfg_override: Optional[Dict[str, Any]] = None) 
     variables = list(df_obs.columns)
     X = df_obs.to_numpy(dtype=float)
     t0 = time.perf_counter()
-    cg = pc(X, alpha=float(cfg["alpha"]), indep_test=cfg["indep_test"], show_progress=False)
+    bk, forb_present = _build_causallearn_bk(variables, cfg.get("forbidden_targets"))
+    pc_kwargs: Dict[str, Any] = {
+        "alpha": float(cfg["alpha"]),
+        "indep_test": cfg["indep_test"],
+        "show_progress": False,
+    }
+    if bk is not None:
+        pc_kwargs["background_knowledge"] = bk
+        pc_kwargs["node_names"] = variables
+    cg = pc(X, **pc_kwargs)
     adj, undec = _parse_causallearn_graph(cg.G.graph)
     dt = time.perf_counter() - t0
     return MethodResult(
@@ -65,7 +98,10 @@ def run_pc(df_obs: pd.DataFrame, cfg_override: Optional[Dict[str, Any]] = None) 
         undecided=undec,
         runtime_sec=dt,
         status="done",
-        notes=f"PC ({cfg['indep_test']}, alpha={cfg['alpha']}); {int(undec.sum())} undecided marks.",
+        notes=(
+            f"PC ({cfg['indep_test']}, alpha={cfg['alpha']}); {int(undec.sum())} undecided marks."
+            + (f" [background_knowledge: no arrows into {', '.join(forb_present)}]" if forb_present else "")
+        ),
     )
 
 
@@ -74,13 +110,26 @@ def run_fci(df_obs: pd.DataFrame, cfg_override: Optional[Dict[str, Any]] = None)
     variables = list(df_obs.columns)
     X = df_obs.to_numpy(dtype=float)
     t0 = time.perf_counter()
-    G, _edges = fci(
-        X,
-        independence_test_method=cfg["indep_test"],
-        alpha=float(cfg["alpha"]),
-        verbose=False,
-        show_progress=False,
-    )
+    bk, forb_present = _build_causallearn_bk(variables, cfg.get("forbidden_targets"))
+    if bk is not None:
+        with contextlib.redirect_stdout(io.StringIO()):
+            G, _edges = fci(
+                X,
+                independence_test_method=cfg["indep_test"],
+                alpha=float(cfg["alpha"]),
+                background_knowledge=bk,
+                node_names=variables,
+                verbose=False,
+                show_progress=False,
+            )
+    else:
+        G, _edges = fci(
+            X,
+            independence_test_method=cfg["indep_test"],
+            alpha=float(cfg["alpha"]),
+            verbose=False,
+            show_progress=False,
+        )
     adj, undec = _parse_causallearn_graph(G.graph)
     dt = time.perf_counter() - t0
     return MethodResult(
@@ -90,7 +139,10 @@ def run_fci(df_obs: pd.DataFrame, cfg_override: Optional[Dict[str, Any]] = None)
         undecided=undec,
         runtime_sec=dt,
         status="done",
-        notes=f"FCI ({cfg['indep_test']}, alpha={cfg['alpha']}); {int(undec.sum())} uncertain/PAG marks.",
+        notes=(
+            f"FCI ({cfg['indep_test']}, alpha={cfg['alpha']}); {int(undec.sum())} uncertain/PAG marks."
+            + (f" [background_knowledge: no arrows into {', '.join(forb_present)}]" if forb_present else "")
+        ),
     )
 
 

@@ -157,7 +157,9 @@ def stage1_cache_key(
     csv_sig: str = "",
 ) -> str:
     """Deterministic key tying Stage 1 method runs to exact settings & seeds."""
+    from workspace import get_forbidden_targets
     m_ov = (method_overrides or {}).get(method_name, {})
+    forb = get_forbidden_targets(method_overrides)
     payload = {
         "m": method_name,
         "sw": switches.signature(),
@@ -165,6 +167,7 @@ def stage1_cache_key(
         "seeds": [int(s) for s in seeds],
         "blk": int(block_len) if resampling == "bootstrap" else None,
         "ov": m_ov,
+        "forb": forb,
         "csv": csv_sig if is_csv else "",
     }
     return json.dumps(payload, sort_keys=True, default=str)
@@ -299,8 +302,10 @@ def collect_cached_stabilities(
     ):
         stab_ov = stab_latest.stamp.get("method_overrides", {}) if isinstance(stab_latest.stamp, dict) else {}
         extracted = extract_method_stabilities_from_sweep(stab_latest, source="cached")
+        forb_cur = (ws.method_overrides or {}).get("_physics", {})
+        forb_stab = stab_ov.get("_physics", {})
         for m_name, m_data in extracted.items():
-            if m_name != "Cascade" and stab_ov.get(m_name, {}) == ws.method_overrides.get(m_name, {}):
+            if m_name != "Cascade" and forb_stab == forb_cur and stab_ov.get(m_name, {}) == ws.method_overrides.get(m_name, {}):
                 stab_matches[m_name] = m_data
 
     cached: Dict[str, MethodStabilityData] = {}

@@ -201,16 +201,24 @@ def format_stamp_one_line(stamp: Dict[str, Any]) -> str:
     sig = sw.get("sigma", "?")
     ts = stamp.get("timestamp", "")
     ws_name = stamp.get("workspace_name", "")
+    forb = (stamp.get("method_overrides", {}).get("_physics", {}) or {}).get("forbidden_targets") or []
+    forb_tag = ""
+    if forb:
+        forb_joined = ",".join(str(x) for x in forb)
+        if len(forb_joined) > 40:
+            forb_joined = forb_joined[:37] + "..."
+        forb_tag = f" | no_in={forb_joined}"
     if str(preset) == "csv":
         extra = stamp.get("extra", {})
         fname = extra.get("filename", "csv")
+        diff_tag = " | Δx" if extra.get("use_diff") else ""
         return (
-            f"CausAICA Test Bed | ws='{ws_name}' | CSV ({fname}) | N={n_val} | "
+            f"CausAICA Test Bed | ws='{ws_name}' | CSV ({fname}{diff_tag}) | N={n_val}{forb_tag} | "
             f"git={c_short}{dirty_tag} | Py {py_ver} | {ts}"
         )
     return (
         f"CausAICA Toy Test Bed | ws='{ws_name}' | Step {preset} | {seed_txt} | "
-        f"N={n_val}, Kp={kp}, Ki={ki}, sigma={sig} | "
+        f"N={n_val}, Kp={kp}, Ki={ki}, sigma={sig}{forb_tag} | "
         f"git={c_short}{dirty_tag} | Py {py_ver} | {ts}"
     )
 

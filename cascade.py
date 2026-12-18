@@ -1083,6 +1083,7 @@ def run_cascade(
     has_truth: bool = True,
     include_comparison: bool = False,
     stage_extra_overrides: Optional[Dict[str, Any]] = None,
+    forbidden_targets: Optional[Sequence[str]] = None,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
     stamp: Optional[Dict[str, Any]] = None,
 ) -> CascadeResult:
@@ -1126,8 +1127,17 @@ def run_cascade(
             validation_warnings=val_warnings, notes=note, stamp=dict(stamp or {}),
         )
 
-    # Universe of initial candidates (before first links stage)
-    all_pairs: Set[Tuple[str, str]] = {(obs_vars[i], obs_vars[j]) for i in range(n_vars) for j in range(n_vars) if i != j}
+    raw_forb = forbidden_targets if forbidden_targets is not None else ((stage_extra_overrides or {}).get("forbidden_targets") or [])
+    forb_present = [v for v in dict.fromkeys(str(x) for x in raw_forb) if v in set(obs_vars)]
+    forb_set = set(forb_present)
+
+    # Universe of initial candidates (before first links stage, excluding physics-forbidden targets)
+    all_pairs: Set[Tuple[str, str]] = {
+        (obs_vars[i], obs_vars[j])
+        for i in range(n_vars)
+        for j in range(n_vars)
+        if i != j and obs_vars[j] not in forb_set
+    }
     n_lags_init = len(all_pairs) * (1 if sim_res.switches.static else (max_lag_u + 1))
 
     active_mask = np.ones(n_rows_total, dtype=bool)
@@ -1309,6 +1319,8 @@ def run_cascade(
                     m_extra["tau_max"] = lg
 
         cfg_ov_base = _build_stage_cfg_override(stage, None, extra_override=m_extra)
+        if forb_present:
+            cfg_ov_base["forbidden_targets"] = list(forb_present)
         if m_extra and "alpha" in m_extra:
             # Override stage alpha when sweeping alpha
             a_ov = float(m_extra["alpha"])
@@ -1607,6 +1619,7 @@ def run_cascade(
             "flow": cascade_flow_label(stage_list),
             "split_data": bool(split_data),
             "untested_by_edge": copy.deepcopy(untested_by_edge),
+            "forbidden_targets": list(forb_present),
         },
     )
 
@@ -1618,6 +1631,7 @@ def run_cascade(
             sim_res, stage_list, mr, sc, total_rt,
             has_truth=has_truth, interv_data=interv_data,
             stage_outcomes=outcomes, split_data=split_data,
+            forbidden_targets=forb_present,
         )
 
     return CascadeResult(
@@ -1663,6 +1677,7 @@ def build_cascade_comparison(
     interv_data: Optional[Dict[str, Any]] = None,
     stage_outcomes: Optional[Sequence[StageOutcome]] = None,
     split_data: bool = True,
+    forbidden_targets: Optional[Sequence[str]] = None,
 ) -> Tuple[pd.DataFrame, Optional[MethodResult], Optional[MethodResult]]:
     """Build comparison table: Cascade vs Last method alone vs First method alone vs Baselines."""
     links_stages = [s for s in stages if s.filter_type == "links"]
@@ -1670,9 +1685,12 @@ def build_cascade_comparison(
     last_st = links_stages[-1] if links_stages else None
     truth = sim_res.truth
     n_obs = len(truth.observed_vars)
+    forb_list = list(forbidden_targets or [])
 
     def _run_alone(st: CascadeStage) -> MethodResult:
         cfg_ov = _build_stage_cfg_override(st, candidate_links=None)
+        if forb_list:
+            cfg_ov["forbidden_targets"] = forb_list
         return run_method(
             st.method, sim_res,
             interv_data=interv_data if st.method.startswith("Event study") or st.method == "ICP" else None,

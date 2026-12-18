@@ -70,11 +70,13 @@ from config import (
 )
 from csv_loader import (
     find_companion_files,
+    format_csv_row_summary,
     inspect_csv_dataframe,
     list_data_csv_files,
     parse_interventions_csv,
     parse_truth_graph_csv,
     prepare_csv_dataset,
+    preview_csv_cleaning,
 )
 from ensemble import (
     ENSEMBLE_INFO_LINE,
@@ -190,6 +192,7 @@ from workspace import (
     MAX_LAG_MIN,
     MAX_LAG_PARAM_BY_METHOD,
     PCMCI_NL_MAX_TAU,
+    PHYSICS_OVERRIDE_KEY,
     apply_max_lag_override,
     auto_name_for_step,
     Workspace,
@@ -198,15 +201,19 @@ from workspace import (
     compute_two_workspace_diff,
     create_csv_workspace,
     create_workspace,
+    default_forbidden_inputs,
     delete_workspace,
     duplicate_workspace,
     format_method_lag_tag,
+    get_forbidden_targets,
     get_max_lag_override,
+    get_method_cfg_override,
     list_saved_workspace_sets,
     load_workspaces,
     methods_run_in_any,
     rename_workspace,
     save_workspaces,
+    set_forbidden_targets,
 )
 
 # ---------------------------------------------------------------------------
@@ -833,7 +840,7 @@ def _render_equations_latex(
     return r"\begin{aligned}" + r" \\ ".join(lines) + r"\end{aligned}"
 
 
-def _render_color_legend(has_truth: bool = True) -> None:
+def _render_color_legend(has_truth: bool = True, has_forbidden: bool = False) -> None:
     """Colour- and symbol-accessible legend with '?' tooltips (Parts 2.5 & 2.6)."""
     if has_truth:
         # (label, bg_hex, fg_hex, symbol, glossary_term_or_None, extra_box_css)
@@ -851,6 +858,8 @@ def _render_color_legend(has_truth: bool = True) -> None:
             ("Drawn arrow", FOUND_ACCESSIBLE_COLOR, "#FFFFFF", "●", None, ""),
             ("Undecided", COLORS["undecided"], "#0E2A52", "○", "undecided", ""),
         ]
+    if has_forbidden:
+        items.append(("Forbidden (no arrows in)", "#E2E8F0", "#475569", "🔒", None, ""))
     chips_list: List[str] = []
     for lbl, col, fg, mark, gterm, extra_css in items:
         lbl_html = term_badge_html(gterm, lbl) if gterm else lbl
@@ -1032,7 +1041,7 @@ def _execute_run_methods(
     timings: List[tuple[str, float]] = []
     for idx, m_name in enumerate(to_run):
         prog.progress(idx / len(to_run), text=f"Running {method_label(m_name)}...")
-        cfg_ov = ws.method_overrides.get(m_name)
+        cfg_ov = get_method_cfg_override(ws.method_overrides, m_name)
         res = run_method(m_name, sim_res, interv_data=interv_data, cfg_override=cfg_ov)
         if "interv_data" in res.extra and interv_data is None:
             interv_data = res.extra["interv_data"]
@@ -1502,13 +1511,18 @@ else:
         if is_csv_ws:
             st.markdown("## 📄 CSV workspace")
             cm = ws.csv_meta
+            diff_badge = " · **Δx** (x[t] − x[t−1])" if cm.get("use_diff") else ""
+            row_sum, row_warn = format_csv_row_summary(cm)
             st.info(
                 f"**File:** `{cm.get('filename', 'uploaded.csv')}`  \n"
                 f"**Rows × Vars:** {cm.get('n_rows', len(ws.sim_result.data_obs) if ws.sim_result else 0)} × "
-                f"{len(cm.get('variables', []))} (`{'i.i.d.' if ws.switches.static else 'time series'}`)  \n"
+                f"{len(cm.get('variables', []))} (`{'i.i.d.' if ws.switches.static else 'time series'}`){diff_badge}  \n"
+                f"**Import counts:** {row_sum}  \n"
                 f"**True graph:** {'supplied' if ws.has_truth else 'none (scores hidden)'}  \n"
                 f"**Logged events:** {cm.get('n_events', 0)}"
             )
+            if row_warn:
+                st.warning(row_warn)
             current_switches = ws.switches
             current_truth = ws.current_truth()
             data_is_fresh = ws.data_is_fresh()
@@ -1716,16 +1730,62 @@ else:
         else:
             st.caption("None selected — pick a family above or click ★ Recommended.")
 
-        # Method options (unified Max lag + SINDy + PCMCI-nonlinear + CCM)
+        # Method options (unified Max lag + Inputs: no arrows into + SINDy + PCMCI-nonlinear + CCM)
         cur_max_lag = get_max_lag_override(ws.method_overrides)
+        forb_opts = list(current_truth.observed_vars)
+        def_forb = default_forbidden_inputs(current_switches, forb_opts, kind=ws.kind)
+        forb_k = _ws_key(active_id, "opt_forb_targets")
+        prev_forb_k = _ws_key(active_id, "opt_forb_prev")
+        forb_sig_k = _ws_key(active_id, "opt_forb_sig")
+        forb_sig = (
+            ws.kind,
+            current_switches.step_id,
+            tuple(forb_opts),
+            bool(current_switches.controller_closed),
+            bool(current_switches.F3_common_driver),
+            bool(current_switches.hide_s),
+        )
+        old_ov_peek = ws.method_overrides
+        if st.session_state.get(forb_sig_k) != forb_sig:
+            st.session_state[forb_sig_k] = forb_sig
+            if PHYSICS_OVERRIDE_KEY in old_ov_peek:
+                init_forb = [v for v in get_forbidden_targets(old_ov_peek) if v in forb_opts]
+            elif ws.kind == "toy" and not ws.method_results:
+                init_forb = list(def_forb)
+            else:
+                init_forb = []
+            st.session_state[forb_k] = init_forb
+            st.session_state[prev_forb_k] = list(init_forb)
+        else:
+            cur_valid = [v for v in st.session_state.get(forb_k, []) if v in forb_opts]
+            if cur_valid != st.session_state.get(forb_k, []):
+                st.session_state[forb_k] = cur_valid
+            st.session_state.setdefault(prev_forb_k, list(st.session_state.get(forb_k, [])))
+
+        cur_forb_preview = list(st.session_state.get(forb_k, []))
         with st.expander(
             "Method options",
             expanded=(
                 cur_max_lag != MAX_LAG_DEFAULT
+                or len(cur_forb_preview) > 0
                 or "SINDy" in selected_methods
                 or "PCMCI-nonlinear" in selected_methods
             ),
         ):
+            chosen_forb = st.multiselect(
+                "Inputs: no arrows into these variables",
+                options=forb_opts,
+                key=forb_k,
+                help=(
+                    "Physics knowledge: forbids any method from drawing arrows into these exogenous inputs. "
+                    "Passed natively to tigramite (link_assumptions) and PC/FCI (background_knowledge); "
+                    "post-filtered for other methods. Forbidden cells appear grey with 🔒."
+                ),
+            )
+            forb_changed = list(chosen_forb) != list(st.session_state.get(prev_forb_k, []))
+            st.session_state[prev_forb_k] = list(chosen_forb)
+            st.divider()
+
             lag_k = _ws_key(active_id, "opt_max_lag")
             prev_lag_k = _ws_key(active_id, "opt_max_lag_prev")
             nl_tau_k = _ws_key(active_id, "opt_nl_tau")
@@ -1814,12 +1874,17 @@ else:
             )
 
             new_ov = apply_max_lag_override(old_ov, chosen_max_lag, nl_tau_override=int(nl_tau))
+            new_ov = set_forbidden_targets(new_ov, chosen_forb)
             new_ov["SINDy"]["threshold"] = round(float(sindy_th), 3)
             new_ov["SINDy"]["degree"] = int(sindy_deg)
             new_ov["PCMCI-nonlinear"]["cond_ind_test"] = nl_test
             new_ov["PCMCI-nonlinear"]["max_samples"] = int(nl_cap)
             new_ov["PCMCI-nonlinear"]["tau_max"] = min(PCMCI_NL_MAX_TAU, int(nl_tau))
 
+            if forb_changed:
+                for m_non_b in [k for k in list(ws.method_results.keys()) if not str(k).startswith("Baseline:")]:
+                    ws.method_results.pop(m_non_b, None)
+                    ws.verify_results.pop(m_non_b, None)
             if lag_changed:
                 for m_lag in MAX_LAG_PARAM_BY_METHOD:
                     ws.method_results.pop(m_lag, None)
@@ -1963,7 +2028,7 @@ if (not pres_mode) and st.session_state.get("csv_wizard_open", False):
 
             qc_info = inspect_csv_dataframe(df_raw_csv, time_col=time_col_val, selected_vars=sel_vars_csv)
 
-            # Cleaning & optional resampling
+            # Cleaning, Δx differencing & optional resampling
             cl1, cl2 = st.columns(2)
             miss_strat = cl1.selectbox(
                 "Missing values",
@@ -1978,17 +2043,41 @@ if (not pres_mode) and st.session_state.get("csv_wizard_open", False):
                 key="csv_wiz_resample",
             )
 
-            # Data-quality check summary shown BEFORE accepting
-            st.markdown("**Data checks (before loading)**")
+            use_diff_csv = False
+            if not is_static_csv:
+                use_diff_csv = st.checkbox(
+                    "Use changes (Δx = x[t] − x[t−1])",
+                    value=False,
+                    key=f"csv_wiz_diff_{csv_filename}",
+                    help="Replaces each selected variable with x[t] − x[t−1] and drops the first row. Keeps the same true graph.",
+                )
+                st.caption("Use this when inputs drift (random walks) or sensors drift slowly; methods assume the data doesn't wander.")
+
+            # Data-quality check & exact row-count preview shown BEFORE accepting
+            prev_rep = preview_csv_cleaning(
+                df_raw_csv,
+                time_col=time_col_val,
+                selected_vars=sel_vars_csv,
+                missing_strategy=miss_strat,
+                resample_rule=resample_in,
+                use_diff=(use_diff_csv and not is_static_csv),
+            )
+            row_summary_line, drop_warn_line = format_csv_row_summary(prev_rep)
+
+            st.markdown("**Data checks & row counts (before loading)**")
+            st.info(row_summary_line)
+            if drop_warn_line:
+                st.warning(drop_warn_line)
+
             qm1, qm2, qm3, qm4 = st.columns(4)
-            qm1.metric("Raw rows", str(qc_info["n_rows"]))
-            qm2.metric("Selected numeric vars", str(len(sel_vars_csv)))
-            qm3.metric("Rows with NaN", str(qc_info["total_rows_with_na"]))
+            qm1.metric("Rows in file", f"{prev_rep['raw_rows']:,}")
+            qm2.metric("Rows kept", f"{prev_rep['clean_rows']:,}")
+            qm3.metric("Selected numeric vars", str(len(sel_vars_csv)))
             qm4.metric("Constant cols (dropped)", str(len(qc_info["constant_cols"])))
             if qc_info["warnings"]:
                 for w_msg in qc_info["warnings"]:
                     st.warning(w_msg)
-            else:
+            elif not drop_warn_line:
                 dt_info = qc_info["sampling_info"]
                 dt_txt = f" · median dt = {dt_info['median_dt']:g}" if "median_dt" in dt_info else ""
                 st.success(f"All data checks passed ({len(sel_vars_csv)} numeric variables{dt_txt}).")
@@ -2037,7 +2126,9 @@ if (not pres_mode) and st.session_state.get("csv_wizard_open", False):
                         selected_vars=sel_vars_csv,
                         missing_strategy=miss_strat,
                         resample_rule=resample_in,
+                        use_diff=(use_diff_csv and not is_static_csv),
                     )
+                    row_summary_created, drop_warn_created = format_csv_row_summary(prep_report)
                     truth_obj = None
                     has_truth_flag = False
                     truth_src_name = None
@@ -2064,6 +2155,17 @@ if (not pres_mode) and st.session_state.get("csv_wizard_open", False):
                         "time_col": time_col_val,
                         "missing_strategy": miss_strat,
                         "resample_rule": prep_report["resample_rule"],
+                        "use_diff": bool(prep_report["use_diff"]),
+                        "raw_rows": int(prep_report["raw_rows"]),
+                        "clean_rows": int(prep_report["clean_rows"]),
+                        "dropped_rows": int(prep_report["dropped_rows"]),
+                        "dropped_missing_rows": int(prep_report["dropped_missing_rows"]),
+                        "dropped_missing_cols": dict(prep_report["dropped_missing_cols"]),
+                        "dropped_time_rows": int(prep_report["dropped_time_rows"]),
+                        "dropped_resample_rows": int(prep_report["dropped_resample_rows"]),
+                        "dropped_diff_rows": int(prep_report["dropped_diff_rows"]),
+                        "row_summary": row_summary_created,
+                        "drop_warning": drop_warn_created,
                         "dropped_constants": prep_report["dropped_constants"],
                         "warnings": prep_report["warnings"],
                         "truth_file": truth_src_name,
@@ -2789,7 +2891,13 @@ elif active_tab == "Bridge":
 # GROUP 2 — RESULTS
 # ===========================================================================
 elif active_tab == "Graphs":
-    _render_color_legend(has_truth=ws.has_truth)
+    forb_targets = get_forbidden_targets(ws.method_overrides)
+    _render_color_legend(has_truth=ws.has_truth, has_forbidden=bool(forb_targets))
+    if forb_targets:
+        st.caption(
+            f"🔒 Locked inputs (no arrows allowed into): **{', '.join(forb_targets)}** "
+            "(shaded grey with 🔒 — from setup knowledge, not data)."
+        )
     view_mode = st.radio(
         "Display mode",
         options=["Adjacency matrices", "Network view"],
@@ -2825,6 +2933,8 @@ elif active_tab == "Graphs":
             panels.append(
                 {
                     "title": "Truth",
+                    "is_truth": True,
+                    "is_baseline": False,
                     "status_mat": build_full_status_matrix(sim_res.truth, is_truth_matrix=True),
                     "caption": f"{len(sim_res.truth.direct_edges)} direct arrows",
                     "lag_info": None,
@@ -2857,6 +2967,8 @@ elif active_tab == "Graphs":
             panels.append(
                 {
                     "title": f"{method_label(m_name)} ({fmt_runtime(res.runtime_sec)})",
+                    "is_truth": False,
+                    "is_baseline": str(m_name).startswith("Baseline:"),
                     "status_mat": st_mat,
                     "caption": cap,
                     "lag_info": res.lag_info,
@@ -2882,6 +2994,7 @@ elif active_tab == "Graphs":
             cols = st.columns(ncols)
             for c_idx, panel in enumerate(panels[row_start : row_start + ncols]):
                 with cols[c_idx]:
+                    p_forb = [] if (panel.get("is_truth") or panel.get("is_baseline")) else forb_targets
                     if view_mode == "Adjacency matrices":
                         fig = plot_adjacency_matrix(
                             sim_res.truth,
@@ -2890,8 +3003,9 @@ elif active_tab == "Graphs":
                             panel["title"],
                             panel["caption"],
                             method_lag_info=panel["lag_info"],
+                            forbidden_targets=p_forb,
                         )
-                        focus_fn = lambda p=panel: plot_adjacency_matrix(
+                        focus_fn = lambda p=panel, pf=p_forb: plot_adjacency_matrix(
                             sim_res.truth,
                             p["status_mat"],
                             current_switches,
@@ -2900,6 +3014,7 @@ elif active_tab == "Graphs":
                             method_lag_info=p["lag_info"],
                             height=620,
                             focus=True,
+                            forbidden_targets=pf,
                         )
                     else:
                         fig = plot_network_view(
@@ -2928,9 +3043,21 @@ elif active_tab == "Graphs":
 
         if len(panels) > min_for_methods:
             stamp_line = format_stamp_one_line(ws.stamp)
+            vars_g = sim_res.truth.variables
+            forb_idx_g = {vars_g.index(v) for v in forb_targets if v in vars_g}
+
+            def _apply_forb_to_png_mat(p_dict: Dict[str, Any]) -> List[List[str]]:
+                mat_c = [list(r) for r in p_dict["status_mat"]]
+                if forb_idx_g and not (p_dict.get("is_truth") or p_dict.get("is_baseline")):
+                    for i_r in range(len(vars_g)):
+                        for j_c in forb_idx_g:
+                            if i_r != j_c and mat_c[i_r][j_c] == "empty":
+                                mat_c[i_r][j_c] = "forbidden"
+                return mat_c
+
             png_bytes = export_adjacency_grid_png_bytes(
                 sim_res.truth,
-                [(p["title"], p["status_mat"], p["caption"]) for p in panels],
+                [(p["title"], _apply_forb_to_png_mat(p), p["caption"]) for p in panels],
                 suptitle=(
                     f"{ws.name} (CSV)"
                     if is_csv_ws
@@ -3245,7 +3372,7 @@ elif active_tab == "Ensemble":
     if is_csv_ws:
         non_base_ens = [
             m for m in non_base_ens
-            if not _method_disabled_reason(m) and not m.startswith("Event study")
+            if not method_disabled_reason(ws, m) and not m.startswith("Event study")
         ]
     if current_switches.static:
         avail_ens_methods = [m for m in non_base_ens if METHOD_DATA_TYPE.get(m) == "i.i.d."]
@@ -3933,7 +4060,7 @@ elif active_tab == "Cascade":
     # Available links-filter methods for this workspace
     non_base_casc = [m for m in ALL_DISCOVERY_METHODS if not m.startswith("Baseline:")]
     if is_csv_ws:
-        non_base_casc = [m for m in non_base_casc if not _method_disabled_reason(m)]
+        non_base_casc = [m for m in non_base_casc if not method_disabled_reason(ws, m)]
     if current_switches.static:
         avail_casc_links = [m for m in non_base_casc if METHOD_DATA_TYPE.get(m) == "i.i.d."]
     else:
@@ -4525,6 +4652,7 @@ elif active_tab == "Cascade":
                 interv_data=ws.sim_interv_data,
                 has_truth=ws.has_truth,
                 include_comparison=inc_cmp_val,
+                forbidden_targets=get_forbidden_targets(ws.method_overrides),
                 progress_cb=_casc_cb,
                 stamp=ws.refresh_stamp(),
             )
@@ -5179,18 +5307,20 @@ elif active_tab == "Compare":
                                 m_lag_t = format_method_lag_tag(chosen_method, w.method_overrides)
                                 if m_lag_t:
                                     m_cap = f"{m_lag_t} · {m_cap}"
+                                w_forb = [] if str(chosen_method).startswith("Baseline:") else get_forbidden_targets(w.method_overrides)
                                 fig_m = (
                                     plot_adjacency_matrix(
                                         tg_m, m_st, w.switches, m_title, m_cap,
                                         method_lag_info=m_res.lag_info, height=360,
+                                        forbidden_targets=w_forb,
                                     )
                                     if cmp_view == "Adjacency matrices"
                                     else plot_network_view(tg_m, m_st, w.switches, m_title, m_cap, height=360)
                                 )
                                 _render_enlargeable_matrix(
                                     fig_m,
-                                    lambda _tg=tg_m, _st=m_st, _sw=w.switches, _mt=m_title, _mc=m_cap, _lg=m_res.lag_info, _cv=cmp_view: (
-                                        plot_adjacency_matrix(_tg, _st, _sw, _mt, _mc, method_lag_info=_lg, height=620, focus=True)
+                                    lambda _tg=tg_m, _st=m_st, _sw=w.switches, _mt=m_title, _mc=m_cap, _lg=m_res.lag_info, _cv=cmp_view, _wf=w_forb: (
+                                        plot_adjacency_matrix(_tg, _st, _sw, _mt, _mc, method_lag_info=_lg, height=620, focus=True, forbidden_targets=_wf)
                                         if _cv == "Adjacency matrices"
                                         else plot_network_view(_tg, _st, _sw, _mt, _mc, height=620, focus=True)
                                     ),
@@ -5379,7 +5509,7 @@ elif active_tab == "Sweep":
 
     non_base_methods = [m for m in ALL_DISCOVERY_METHODS if not m.startswith("Baseline:")]
     if is_csv_ws:
-        non_base_methods = [m for m in non_base_methods if not _method_disabled_reason(m)]
+        non_base_methods = [m for m in non_base_methods if not method_disabled_reason(ws, m)]
     if current_switches.static:
         avail_sweep_methods = [m for m in non_base_methods if METHOD_DATA_TYPE.get(m) == "i.i.d."]
         default_sweep_methods = [m for m in ("PC", "DirectLiNGAM") if m in avail_sweep_methods]
@@ -5817,7 +5947,7 @@ elif active_tab == "Stability":
         # Exclude simulator-only Event study twin & non-bootstrap CSV Event study if no events
         non_base_methods = [
             m for m in non_base_methods
-            if not _method_disabled_reason(m) and not m.startswith("Event study")
+            if not method_disabled_reason(ws, m) and not m.startswith("Event study")
         ]
     if current_switches.static:
         avail_stab_methods = [m for m in non_base_methods if METHOD_DATA_TYPE.get(m) == "i.i.d."]

@@ -29,15 +29,17 @@ def build_tigramite_link_assumptions(
     candidate_links: Optional[Iterable[Tuple[str, str, int]]],
     tau_min: int,
     tau_max: int,
+    forbidden_targets: Optional[Iterable[str]] = None,
 ) -> Optional[Dict[int, Dict[Tuple[int, int], str]]]:
-    """Convert candidate_links {(src_name, dst_name, lag)} into tigramite link_assumptions.
+    """Convert candidate_links & forbidden_targets into tigramite link_assumptions.
 
     Always preserves self-lags (j, -tau): '-?>' so conditioning on a variable's own past
     stays intact. Omitted cross-variable entries are treated as absent by tigramite.
     """
-    if candidate_links is None:
-        return None
     var_idx = {v: i for i, v in enumerate(variables)}
+    forb_idx = {var_idx[str(v)] for v in (forbidden_targets or []) if str(v) in var_idx}
+    if candidate_links is None and not forb_idx:
+        return None
     n = len(variables)
     la: Dict[int, Dict[Tuple[int, int], str]] = {j: {} for j in range(n)}
 
@@ -46,25 +48,56 @@ def build_tigramite_link_assumptions(
         for tau in range(max(1, tau_min), tau_max + 1):
             la[j][(j, -tau)] = "-?>"
 
-    contemp_pairs: Set[Tuple[int, int]] = set()
-    for src, dst, lag in candidate_links:
-        if src == dst or src not in var_idx or dst not in var_idx:
-            continue
-        si, di = var_idx[src], var_idx[dst]
-        lg = int(lag)
-        if lg < tau_min or lg > tau_max:
-            continue
-        if lg == 0:
-            a, b = (si, di) if si < di else (di, si)
-            contemp_pairs.add((a, b))
-        else:
-            la[di][(si, -lg)] = "-?>"
+    contemp_directed: Set[Tuple[int, int]] = set()
+    if candidate_links is None:
+        for di in range(n):
+            if di in forb_idx:
+                continue
+            for si in range(n):
+                if si == di:
+                    continue
+                for tau in range(max(1, tau_min), tau_max + 1):
+                    la[di][(si, -tau)] = "-?>"
+                if tau_min == 0:
+                    contemp_directed.add((si, di))
+    else:
+        for src, dst, lag in candidate_links:
+            if src == dst or src not in var_idx or dst not in var_idx:
+                continue
+            si, di = var_idx[src], var_idx[dst]
+            if di in forb_idx:
+                continue
+            lg = int(lag)
+            if lg < tau_min or lg > tau_max:
+                continue
+            if lg == 0:
+                contemp_directed.add((si, di))
+            else:
+                la[di][(si, -lg)] = "-?>"
 
-    # Contemporaneous links must be symmetric and acyclic in tigramite: use 'o?o' and let
-    # tigramite orient from data (cascade engine enforces strict post-filter monotonicity).
-    for a, b in contemp_pairs:
-        la[b][(a, 0)] = "o?o"
-        la[a][(b, 0)] = "o?o"
+    # Contemporaneous links must be symmetric in tigramite: orient cleanly only when one
+    # endpoint is physics-forbidden (sources in forb_idx have in-degree 0 so they never cycle);
+    # otherwise use 'o?o' so cyclic screens never create contemporaneous directed cycles.
+    if tau_min == 0:
+        for a in range(n):
+            for b in range(a + 1, n):
+                a_forb = a in forb_idx
+                b_forb = b in forb_idx
+                if a_forb and b_forb:
+                    continue
+                ab = (a, b) in contemp_directed and not b_forb
+                ba = (b, a) in contemp_directed and not a_forb
+                if not ab and not ba:
+                    continue
+                if a_forb and ab:
+                    la[b][(a, 0)] = "-?>"
+                    la[a][(b, 0)] = "<?-"
+                elif b_forb and ba:
+                    la[a][(b, 0)] = "-?>"
+                    la[b][(a, 0)] = "<?-"
+                elif (not a_forb) and (not b_forb):
+                    la[b][(a, 0)] = "o?o"
+                    la[a][(b, 0)] = "o?o"
     return la
 
 
@@ -133,7 +166,8 @@ def run_pcmci_plus(
             runtime_sec=time.perf_counter() - t0, status="done",
             lag_info={}, notes="PCMCI+ (0 candidate links passed in — skipped).",
         )
-    link_assumptions = build_tigramite_link_assumptions(variables, cand_links, 0, tau_max)
+    forb = [v for v in (cfg.get("forbidden_targets") or []) if v in variables]
+    link_assumptions = build_tigramite_link_assumptions(variables, cand_links, 0, tau_max, forbidden_targets=forb)
 
     dataframe = pp.DataFrame(X, var_names=variables)
     cond_ind_test = ParCorr(significance="analytic")
@@ -166,6 +200,7 @@ def run_pcmci_plus(
         notes=(
             f"PCMCI+ ({cfg['cond_ind_test']}, tau_max={cfg['tau_max']}, "
             f"alpha={cfg['pc_alpha']}); {int(undec.sum())} undecided marks."
+            + (f" [link_assumptions: no arrows into {', '.join(forb)}]" if forb else "")
         ),
         extra={"raw_graph": res["graph"], "val_matrix": val_mat},
     )
@@ -190,7 +225,8 @@ def run_lpcmci(
             runtime_sec=time.perf_counter() - t0, status="done",
             lag_info={}, notes="LPCMCI (0 candidate links passed in — skipped).",
         )
-    link_assumptions = build_tigramite_link_assumptions(variables, cand_links, 0, tau_max)
+    forb = [v for v in (cfg.get("forbidden_targets") or []) if v in variables]
+    link_assumptions = build_tigramite_link_assumptions(variables, cand_links, 0, tau_max, forbidden_targets=forb)
 
     dataframe = pp.DataFrame(X, var_names=variables)
     cond_ind_test = ParCorr(significance="analytic")
@@ -223,6 +259,7 @@ def run_lpcmci(
         notes=(
             f"LPCMCI ({cfg['cond_ind_test']}, tau_max={cfg['tau_max']}, "
             f"alpha={cfg['pc_alpha']}); {int(undec.sum())} latent/uncertain PAG marks."
+            + (f" [link_assumptions: no arrows into {', '.join(forb)}]" if forb else "")
         ),
         extra={"raw_graph": res["graph"], "val_matrix": val_mat},
     )
@@ -249,7 +286,8 @@ def run_pcmci_parcorr_matched(
             runtime_sec=time.perf_counter() - t0, status="done",
             lag_info={}, notes="PCMCI+ (ParCorr, matched) (0 candidate links — skipped).",
         )
-    link_assumptions = build_tigramite_link_assumptions(variables, cand_links, 0, tau_max)
+    forb = [v for v in (cfg.get("forbidden_targets") or []) if v in variables]
+    link_assumptions = build_tigramite_link_assumptions(variables, cand_links, 0, tau_max, forbidden_targets=forb)
 
     dataframe = pp.DataFrame(X, var_names=variables)
     cond_ind_test = ParCorr(significance="analytic")
@@ -282,6 +320,7 @@ def run_pcmci_parcorr_matched(
         notes=(
             f"PCMCI+ ParCorr matched budget (N={len(X)}, tau_max={cfg['tau_max']}, "
             f"alpha={cfg['pc_alpha']}); {int(undec.sum())} undecided marks."
+            + (f" [link_assumptions: no arrows into {', '.join(forb)}]" if forb else "")
         ),
         extra={"raw_graph": res["graph"], "val_matrix": val_mat},
     )
@@ -312,7 +351,8 @@ def run_pcmci_cmiknn(
             runtime_sec=time.perf_counter() - t0, status="done",
             lag_info={}, notes="PCMCI+ (CMIknn) (0 candidate links — skipped).",
         )
-    link_assumptions = build_tigramite_link_assumptions(variables, cand_links, 0, tau_max)
+    forb = [v for v in (cfg.get("forbidden_targets") or []) if v in variables]
+    link_assumptions = build_tigramite_link_assumptions(variables, cand_links, 0, tau_max, forbidden_targets=forb)
 
     dataframe = pp.DataFrame(X, var_names=variables)
     cond_ind_test = CMIknn(
@@ -351,6 +391,7 @@ def run_pcmci_cmiknn(
             f"PCMCI+ nonlinear CMIknn (knn={cfg['knn']}, sig_samples={cfg['sig_samples']}, "
             f"tau_max={cfg['tau_max']}, alpha={cfg['pc_alpha']}); "
             f"{int(undec.sum())} undecided marks.{truncated_note}"
+            + (f" [link_assumptions: no arrows into {', '.join(forb)}]" if forb else "")
         ),
         extra={"raw_graph": res["graph"], "val_matrix": val_mat},
     )
@@ -383,7 +424,8 @@ def run_pcmci_classic(
             runtime_sec=time.perf_counter() - t0, status="done",
             lag_info={}, notes="Classic PCMCI (0 candidate links — skipped).",
         )
-    link_assumptions = build_tigramite_link_assumptions(variables, cand_links, 1, tau_max)
+    forb = [v for v in (cfg.get("forbidden_targets") or []) if v in variables]
+    link_assumptions = build_tigramite_link_assumptions(variables, cand_links, 1, tau_max, forbidden_targets=forb)
     pc_alpha = None if cfg.get("pc_alpha") is None else float(cfg["pc_alpha"])
     alpha_level = float(cfg.get("alpha_level", cfg.get("alpha", 0.05)))
 
@@ -416,6 +458,7 @@ def run_pcmci_classic(
         notes=(
             f"Classic PCMCI (ParCorr, tau_max={tau_max}, pc_alpha={pc_lbl}, "
             f"alpha_level={alpha_level}); lagged links only (tau >= 1)."
+            + (f" [link_assumptions: no arrows into {', '.join(forb)}]" if forb else "")
         ),
         extra={"raw_graph": res["graph"], "val_matrix": val_mat, "p_matrix": np.asarray(res["p_matrix"], dtype=float)},
     )
@@ -474,7 +517,8 @@ def run_pcmci_nonlinear(
             runtime_sec=time.perf_counter() - t0, status="done",
             lag_info={}, notes=f"PCMCI-nonlinear ({used_test}) (0 candidate links — skipped).",
         )
-    link_assumptions = build_tigramite_link_assumptions(variables, cand_links, 1, tau_max)
+    forb = [v for v in (cfg.get("forbidden_targets") or []) if v in variables]
+    link_assumptions = build_tigramite_link_assumptions(variables, cand_links, 1, tau_max, forbidden_targets=forb)
 
     pcmci = PCMCI(dataframe=dataframe, cond_ind_test=cond_ind_test, verbosity=0)
     with warnings.catch_warnings():
@@ -505,6 +549,7 @@ def run_pcmci_nonlinear(
         notes=(
             f"PCMCI-nonlinear ({used_test}, N={len(X)}, tau_max={tau_max}, "
             f"pc_alpha={pc_alpha}, alpha={alpha_level}); {int(undec.sum())} undecided.{truncated_note}"
+            + (f" [link_assumptions: no arrows into {', '.join(forb)}]" if forb else "")
         ),
         extra={
             "raw_graph": res["graph"],

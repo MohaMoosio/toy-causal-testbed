@@ -112,23 +112,35 @@ def inspect_csv_dataframe(
             f"({', '.join(f'{k}: {v}' for k, v in missing_per_col.items())}). Choose drop or forward-fill."
         )
 
-    # Sampling-rate check on time_col
+    # Sampling-rate and strictly-increasing check on time_col
     sampling_info: Dict[str, Any] = {"has_time": time_col is not None}
+    non_increasing_time_rows = 0
     if time_col is not None and time_col in df_raw.columns:
         t_raw = df_raw[time_col]
         t_num = pd.to_numeric(t_raw, errors="coerce")
         if t_num.notna().mean() >= 0.95:
+            t_vals = t_num.to_numpy(dtype=float)
             diffs = np.diff(t_num.dropna().to_numpy(dtype=float))
             sampling_info["time_kind"] = "numeric"
         else:
             t_dt = pd.to_datetime(t_raw, errors="coerce")
             if t_dt.notna().mean() >= 0.95:
+                t_vals = np.where(t_dt.notna(), t_dt.astype("int64").to_numpy(dtype=float) / 1e9, np.nan)
                 diffs = np.diff(t_dt.dropna().astype("int64").to_numpy(dtype=float)) / 1e9
                 sampling_info["time_kind"] = "datetime"
             else:
+                t_vals = np.array([], dtype=float)
                 diffs = np.array([], dtype=float)
                 sampling_info["time_kind"] = "unparseable"
                 warnings_list.append(f"Time column '{time_col}' could not be parsed cleanly as numeric or datetime.")
+
+        if len(t_vals) > 0:
+            max_t = -np.inf
+            for tv in t_vals:
+                if not np.isfinite(tv) or tv <= max_t:
+                    non_increasing_time_rows += 1
+                else:
+                    max_t = tv
 
         if len(diffs) > 0:
             pos_diffs = diffs[diffs > 0]
@@ -136,8 +148,10 @@ def inspect_csv_dataframe(
             min_dt = float(np.min(diffs))
             max_dt = float(np.max(diffs))
             sampling_info.update({"median_dt": med_dt, "min_dt": min_dt, "max_dt": max_dt})
-            if min_dt <= 0:
-                warnings_list.append("Time column is not strictly increasing (duplicate or out-of-order timestamps).")
+            if min_dt <= 0 or non_increasing_time_rows > 0:
+                warnings_list.append(
+                    f"Time column is not strictly increasing ({non_increasing_time_rows} duplicate, out-of-order, or missing timestamp row(s))."
+                )
             elif med_dt > 0 and (max_dt > 2.5 * med_dt or min_dt < 0.4 * med_dt):
                 warnings_list.append(
                     f"Irregular sampling rate detected: median dt = {med_dt:g}, min = {min_dt:g}, max = {max_dt:g}. "
@@ -152,6 +166,7 @@ def inspect_csv_dataframe(
         "constant_cols": constant_cols,
         "missing_per_col": missing_per_col,
         "total_rows_with_na": total_rows_with_na,
+        "non_increasing_time_rows": int(non_increasing_time_rows),
         "sampling_info": sampling_info,
         "warnings": warnings_list,
     }
@@ -164,8 +179,10 @@ def prepare_csv_dataset(
     selected_vars: Sequence[str],
     missing_strategy: str = "drop",    # "drop" | "ffill"
     resample_rule: Optional[str] = None,
+    use_diff: bool = False,
 ) -> Tuple[pd.DataFrame, Optional[pd.Series], Dict[str, Any]]:
-    """Clean, optionally resample, drop constant columns, and handle missing values."""
+    """Clean, filter timestamps, optionally resample, handle missing values, and apply Δx."""
+    raw_rows = int(len(df_raw))
     info = inspect_csv_dataframe(df_raw, time_col=time_col, selected_vars=selected_vars)
     kept_vars = [c for c in selected_vars if c in info["numeric_cols"] and c not in info["constant_cols"]]
     if len(kept_vars) < 2:
@@ -173,17 +190,36 @@ def prepare_csv_dataset(
 
     work = pd.DataFrame({c: pd.to_numeric(df_raw[c], errors="coerce") for c in kept_vars})
     time_s: Optional[pd.Series] = None
+    dropped_time_rows = 0
 
     if time_col is not None and time_col in df_raw.columns:
         t_kind = info["sampling_info"].get("time_kind")
         if t_kind == "datetime":
             time_s = pd.to_datetime(df_raw[time_col], errors="coerce")
+            t_vals = np.where(time_s.notna(), time_s.astype("int64").to_numpy(dtype=float) / 1e9, np.nan)
         elif t_kind == "numeric":
             time_s = pd.to_numeric(df_raw[time_col], errors="coerce")
+            t_vals = time_s.to_numpy(dtype=float)
         else:
             time_s = pd.Series(np.arange(len(work)), name=time_col)
+            t_vals = np.array([], dtype=float)
+
+        if len(t_vals) == len(work) and len(t_vals) > 0:
+            t_keep = np.ones(len(t_vals), dtype=bool)
+            max_t = -np.inf
+            for r_idx, tv in enumerate(t_vals):
+                if not np.isfinite(tv) or tv <= max_t:
+                    t_keep[r_idx] = False
+                else:
+                    max_t = tv
+            if not bool(np.all(t_keep)):
+                dropped_time_rows = int((~t_keep).sum())
+                work = work.loc[t_keep].reset_index(drop=True)
+                if time_s is not None:
+                    time_s = time_s.loc[t_keep].reset_index(drop=True)
 
     # Optional resampling
+    pre_resample_rows = len(work)
     rule = (resample_rule or "").strip()
     if rule:
         if rule.isdigit() and int(rule) > 1:
@@ -197,34 +233,160 @@ def prepare_csv_dataset(
             tmp = tmp.resample(rule).mean()
             time_s = pd.Series(tmp.index, name=time_col)
             work = tmp.reset_index(drop=True)
+    dropped_resample_rows = max(0, pre_resample_rows - len(work))
 
-    # Missing value handling
+    # Missing value handling (compute per-column drops under chosen strategy)
     if missing_strategy == "ffill":
         work = work.ffill()
-        mask = work.notna().all(axis=1)
-        work = work.loc[mask].reset_index(drop=True)
-        if time_s is not None:
-            time_s = time_s.loc[mask].reset_index(drop=True)
-    else:
-        mask = work.notna().all(axis=1)
-        work = work.loc[mask].reset_index(drop=True)
-        if time_s is not None:
-            time_s = time_s.loc[mask].reset_index(drop=True)
+    dropped_missing_cols = {
+        c: int(work[c].isna().sum())
+        for c in kept_vars
+        if int(work[c].isna().sum()) > 0
+    }
+    mask = work.notna().all(axis=1)
+    dropped_missing_rows = int((~mask).sum())
+    work = work.loc[mask].reset_index(drop=True)
+    if time_s is not None:
+        time_s = time_s.loc[mask].reset_index(drop=True)
 
-    # Re-check constant columns after dropping/resampling
+    # Optional first-difference Δx = x[t] - x[t-1] (drops the first row)
+    dropped_diff_rows = 0
+    if use_diff:
+        if len(work) < 3:
+            raise ValueError("Need at least 3 valid rows to apply Δx differencing.")
+        work = work.diff().iloc[1:].reset_index(drop=True)
+        if time_s is not None:
+            time_s = time_s.iloc[1:].reset_index(drop=True)
+        dropped_diff_rows = 1
+
+    # Re-check constant columns after dropping/resampling/differencing
     final_vars = [c for c in kept_vars if len(work[c]) > 1 and float(work[c].std(ddof=0)) >= 1e-12]
+    if len(final_vars) < 2:
+        raise ValueError("Fewer than 2 non-constant variables remain after cleaning.")
     dropped_after = [c for c in kept_vars if c not in final_vars]
     work = work[final_vars].copy()
 
+    clean_rows = int(len(work))
+    dropped_rows = max(0, raw_rows - clean_rows)
     report = {
         **info,
         "kept_vars": final_vars,
         "dropped_constants": list(dict.fromkeys(info["constant_cols"] + dropped_after)),
         "missing_strategy": missing_strategy,
         "resample_rule": rule or None,
-        "clean_rows": len(work),
+        "use_diff": bool(use_diff),
+        "raw_rows": raw_rows,
+        "clean_rows": clean_rows,
+        "dropped_rows": dropped_rows,
+        "dropped_time_rows": int(dropped_time_rows),
+        "dropped_resample_rows": int(dropped_resample_rows),
+        "dropped_missing_rows": int(dropped_missing_rows),
+        "dropped_missing_cols": dropped_missing_cols,
+        "dropped_diff_rows": int(dropped_diff_rows),
     }
     return work, time_s, report
+
+
+def preview_csv_cleaning(
+    df_raw: pd.DataFrame,
+    *,
+    time_col: Optional[str] = None,
+    selected_vars: Sequence[str],
+    missing_strategy: str = "drop",
+    resample_rule: Optional[str] = None,
+    use_diff: bool = False,
+) -> Dict[str, Any]:
+    """Run prepare_csv_dataset safely for the import wizard preview without mutating state."""
+    try:
+        _, _, rep = prepare_csv_dataset(
+            df_raw,
+            time_col=time_col,
+            selected_vars=selected_vars,
+            missing_strategy=missing_strategy,
+            resample_rule=resample_rule,
+            use_diff=use_diff,
+        )
+        return rep
+    except Exception as exc:
+        info = inspect_csv_dataframe(df_raw, time_col=time_col, selected_vars=selected_vars)
+        return {
+            **info,
+            "error": str(exc),
+            "raw_rows": int(len(df_raw)),
+            "clean_rows": 0,
+            "dropped_rows": int(len(df_raw)),
+            "dropped_time_rows": int(info.get("non_increasing_time_rows", 0)),
+            "dropped_resample_rows": 0,
+            "dropped_missing_rows": int(info.get("total_rows_with_na", 0)),
+            "dropped_missing_cols": dict(info.get("missing_per_col", {})),
+            "dropped_diff_rows": 0,
+            "use_diff": bool(use_diff),
+        }
+
+
+def format_csv_row_summary(report_or_meta: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+    """Format 'raw_rows -> clean_rows (dropped: reasons)' and optional >10% drop warning."""
+    raw_rows = int(report_or_meta.get("raw_rows") or report_or_meta.get("n_rows") or 0)
+    clean_rows = int(report_or_meta.get("clean_rows") or raw_rows)
+    if "dropped_rows" in report_or_meta:
+        dropped_rows = int(report_or_meta["dropped_rows"])
+    else:
+        dropped_rows = max(0, raw_rows - clean_rows)
+    d_miss = int(report_or_meta.get("dropped_missing_rows", 0))
+    d_cols = dict(report_or_meta.get("dropped_missing_cols") or {})
+    d_time = int(report_or_meta.get("dropped_time_rows", 0))
+    d_resamp = int(report_or_meta.get("dropped_resample_rows", 0))
+    d_diff = int(report_or_meta.get("dropped_diff_rows", 0))
+    miss_strat = str(report_or_meta.get("missing_strategy", "drop"))
+
+    reasons: List[str] = []
+    sorted_cols = sorted(d_cols.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))
+    if d_miss > 0:
+        if len(sorted_cols) == 1:
+            reasons.append(f"missing values in {sorted_cols[0][0]}")
+        elif len(sorted_cols) > 1:
+            top_txt = ", ".join(f"{k} ({int(v):,})" for k, v in sorted_cols[:3])
+            if len(sorted_cols) > 3:
+                top_txt += f", +{len(sorted_cols) - 3} more"
+            reasons.append(f"missing values in {top_txt}")
+        else:
+            reasons.append(f"missing values ({d_miss:,})")
+    if d_time > 0:
+        reasons.append(f"non-increasing time column ({d_time:,})")
+    if d_resamp > 0:
+        reasons.append(f"resampling ({d_resamp:,})")
+    if d_diff > 0:
+        reasons.append("Δx first row (1)")
+
+    if dropped_rows > 0 and reasons:
+        line = f"{raw_rows:,} rows in file → {clean_rows:,} kept ({dropped_rows:,} dropped: {'; '.join(reasons)})"
+    elif dropped_rows > 0:
+        line = f"{raw_rows:,} rows in file → {clean_rows:,} kept ({dropped_rows:,} dropped)"
+    else:
+        line = f"{raw_rows:,} rows in file → {clean_rows:,} kept (0 dropped)"
+
+    quality_dropped = d_miss + d_time
+    warn: Optional[str] = None
+    if raw_rows > 0 and (quality_dropped / float(raw_rows)) > 0.10:
+        pct = 100.0 * quality_dropped / float(raw_rows)
+        if d_miss > 0:
+            top_names = ", ".join(k for k, _ in sorted_cols[:3])
+            hint = (
+                "Try switching Missing values to 'ffill'"
+                if miss_strat != "ffill"
+                else "Many leading NaNs remain even after ffill"
+            )
+            if top_names:
+                hint += f" or removing column(s): {top_names}."
+            else:
+                hint += "."
+            warn = f"More than 10 % of rows were dropped ({pct:.1f} %, {quality_dropped:,} / {raw_rows:,}). {hint}"
+        else:
+            warn = (
+                f"More than 10 % of rows were dropped ({pct:.1f} %, {quality_dropped:,} / {raw_rows:,}) "
+                "because the time column is not strictly increasing."
+            )
+    return line, warn
 
 
 def parse_truth_graph_csv(

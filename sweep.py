@@ -34,6 +34,7 @@ from simulate import SimResult, simulate, simulate_interventions
 from stamp import build_stamp
 from truth import TrueGraphResult
 from ui_helpers import fmt_pct, fmt_runtime, fmt_score
+from workspace import get_method_cfg_override
 
 # ---------------------------------------------------------------------------
 # Sweepable Parameter Registry (Part C1)
@@ -636,7 +637,7 @@ def run_sweep_engine(
                     completed += 1
                     continue
 
-                m_cfg = ov_map.get(m_name)
+                m_cfg = get_method_cfg_override(ov_map, m_name)
                 if custom_runners and m_name in custom_runners:
                     res = custom_runners[m_name](sim_run, m_cfg or {})
                 else:
@@ -729,19 +730,24 @@ def run_sweep_engine(
     if progress_cb is not None:
         progress_cb(completed, total_tasks, "Cancelled." if cancelled else "Done.")
 
+    stamp_extra: Dict[str, Any] = {
+        "mode": "sweep" if param_key else "stability",
+        "param_key": param_key,
+        "values": val_list,
+        "resampling": resampling,
+        "block_len": int(block_len) if resampling == "bootstrap" else None,
+        "cancelled": cancelled,
+    }
+    if is_csv and base_sim_result is not None:
+        stamp_extra["filename"] = base_sim_result.meta.get("filename")
+        stamp_extra["use_diff"] = bool(base_sim_result.meta.get("use_diff", False))
+
     stamp = build_stamp(
         workspace_name=workspace_name,
         switches=base_switches,
         method_overrides=base_method_overrides,
         seeds=seed_list,
-        extra={
-            "mode": "sweep" if param_key else "stability",
-            "param_key": param_key,
-            "values": val_list,
-            "resampling": resampling,
-            "block_len": int(block_len) if resampling == "bootstrap" else None,
-            "cancelled": cancelled,
-        },
+        extra=stamp_extra,
     )
 
     return SweepResult(

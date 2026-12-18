@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
+
+import numpy as np
 
 from config import METHOD_DATA_TYPE, SimSwitches
 from methods import MethodResult, empty_method_result
@@ -48,6 +50,73 @@ ALL_DISCOVERY_METHODS: List[str] = [
 ]
 
 
+NATIVE_FORBIDDEN_METHODS = {
+    "PC",
+    "FCI",
+    "PCMCI+",
+    "PCMCI",
+    "LPCMCI",
+    "PCMCI-nonlinear",
+    "PCMCI+ (ParCorr, matched)",
+    "PCMCI+ (CMIknn)",
+}
+
+
+def _apply_forbidden_targets(
+    res: MethodResult,
+    method_name: str,
+    forbidden_targets: Optional[Sequence[str]],
+) -> MethodResult:
+    """Enforce physics 'no arrows into' knowledge on res and document it in res.notes."""
+    if not forbidden_targets or str(method_name).startswith("Baseline:") or res.status != "done":
+        return res
+    forb_present = [v for v in dict.fromkeys(str(x) for x in forbidden_targets) if v in res.variables]
+    if not forb_present:
+        return res
+    forb_idx = {res.variables.index(v) for v in forb_present}
+
+    adj = res.adj.copy()
+    undec = res.undecided.copy()
+    removed = 0
+    for j in sorted(forb_idx):
+        removed += int(adj[:, j].sum()) + int(undec[:, j].sum())
+        adj[:, j] = 0
+        undec[:, j] = 0
+    # Clear symmetric undecided mark u[j, i] if its pair (i, j) was forbidden
+    for i in range(len(res.variables)):
+        for j in sorted(forb_idx):
+            if i != j and undec[j, i] == 1 and adj[j, i] == 0:
+                undec[j, i] = 0
+
+    lag_info = {
+        (s, d): lgs
+        for (s, d), lgs in (res.lag_info or {}).items()
+        if d not in forb_present
+    }
+    weights = res.weights
+    if weights is not None and isinstance(weights, np.ndarray) and weights.ndim == 2 and weights.shape == adj.shape:
+        weights = weights.copy()
+        for j in sorted(forb_idx):
+            weights[:, j] = 0.0
+
+    extra = dict(res.extra or {})
+    extra["forbidden_targets"] = list(forb_present)
+    notes = res.notes
+    if method_name not in NATIVE_FORBIDDEN_METHODS:
+        notes = (
+            f"{notes} [post-filtered: removed {removed} forbidden arrow(s) into "
+            f"{', '.join(forb_present)} after fitting]"
+        ).strip()
+
+    res.adj = adj
+    res.undecided = undec
+    res.lag_info = lag_info
+    res.weights = weights
+    res.extra = extra
+    res.notes = notes
+    return res
+
+
 def run_method(
     method_name: str,
     sim_res: SimResult,
@@ -57,6 +126,25 @@ def run_method(
     cfg_override: Optional[Dict[str, Any]] = None,
 ) -> MethodResult:
     """Execute one causal discovery method safely (STOP gate B)."""
+    res = _run_method_inner(
+        method_name,
+        sim_res,
+        interv_data=interv_data,
+        use_static_analogue_for_fci_3b=use_static_analogue_for_fci_3b,
+        cfg_override=cfg_override,
+    )
+    return _apply_forbidden_targets(res, method_name, (cfg_override or {}).get("forbidden_targets"))
+
+
+def _run_method_inner(
+    method_name: str,
+    sim_res: SimResult,
+    *,
+    interv_data: Optional[Dict[str, Any]] = None,
+    use_static_analogue_for_fci_3b: bool = True,
+    cfg_override: Optional[Dict[str, Any]] = None,
+) -> MethodResult:
+    """Internal dispatcher wrapped by run_method()."""
     df_obs = sim_res.data_obs
     variables = list(df_obs.columns)
     sw = sim_res.switches
