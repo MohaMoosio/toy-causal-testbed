@@ -31,6 +31,7 @@ import pandas as pd
 from config import (
     ALL_VARS,
     DEFAULT_PARAMS,
+    METHOD_CONFIG,
     METHOD_DATA_TYPE,
     STEP_METADATA,
     WORKSPACES_DIR,
@@ -44,6 +45,111 @@ from scoring import ScoreSummary, score_graph
 from simulate import SimResult
 from stamp import build_stamp, format_stamp_one_line
 from truth import TrueGraphResult, true_graph
+
+
+MAX_LAG_DEFAULT = 3
+MAX_LAG_MIN = 1
+MAX_LAG_MAX = 10
+PCMCI_NL_MAX_TAU = 3
+TAU_MAX_METHODS: Tuple[str, ...] = ("PCMCI", "PCMCI+", "LPCMCI", "ICP", "SINDy", "DYNOTEARS")
+MAX_LAG_PARAM_BY_METHOD: Dict[str, str] = {
+    **{m: "tau_max" for m in TAU_MAX_METHODS},
+    "Granger": "maxlags",
+    "VAR-LiNGAM": "lags",
+    "PCMCI-nonlinear": "tau_max",
+}
+
+
+def apply_max_lag_override(
+    method_overrides: Optional[Dict[str, Dict[str, Any]]],
+    max_lag: int,
+    *,
+    nl_tau_override: Optional[int] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Return updated method_overrides setting the unified max lag for all time-series methods."""
+    lag = max(MAX_LAG_MIN, min(MAX_LAG_MAX, int(max_lag)))
+    out: Dict[str, Dict[str, Any]] = copy.deepcopy(method_overrides or {})
+    for m_name in TAU_MAX_METHODS:
+        out.setdefault(m_name, {})["tau_max"] = lag
+    out.setdefault("Granger", {})["maxlags"] = lag
+    out.setdefault("VAR-LiNGAM", {})["lags"] = lag
+    nl_lag = (
+        min(PCMCI_NL_MAX_TAU, max(1, int(nl_tau_override)))
+        if nl_tau_override is not None
+        else min(PCMCI_NL_MAX_TAU, lag)
+    )
+    out.setdefault("PCMCI-nonlinear", {})["tau_max"] = nl_lag
+    return out
+
+
+def get_max_lag_override(method_overrides: Optional[Dict[str, Dict[str, Any]]]) -> int:
+    """Read the unified max lag from method_overrides, defaulting to 3."""
+    if not method_overrides:
+        return MAX_LAG_DEFAULT
+    for m_name, param in (
+        ("PCMCI+", "tau_max"),
+        ("PCMCI", "tau_max"),
+        ("LPCMCI", "tau_max"),
+        ("ICP", "tau_max"),
+        ("SINDy", "tau_max"),
+        ("DYNOTEARS", "tau_max"),
+        ("Granger", "maxlags"),
+        ("VAR-LiNGAM", "lags"),
+    ):
+        val = method_overrides.get(m_name, {}).get(param)
+        if val is not None:
+            try:
+                return max(MAX_LAG_MIN, min(MAX_LAG_MAX, int(val)))
+            except (TypeError, ValueError):
+                pass
+    return MAX_LAG_DEFAULT
+
+
+def effective_method_lag(
+    method_name: str,
+    method_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Optional[Tuple[str, int]]:
+    """Return (param_name, effective_lag) for lag-controlled methods, or None."""
+    param = MAX_LAG_PARAM_BY_METHOD.get(method_name)
+    if param is None and method_name in ("PCMCI+ (ParCorr, matched)", "PCMCI+ (CMIknn)"):
+        param = "tau_max"
+    if param is None:
+        return None
+    ov = (method_overrides or {}).get(method_name, {})
+    val = ov.get(param)
+    if val is None:
+        val = METHOD_CONFIG.get(method_name, {}).get(param)
+    if val is None:
+        return None
+    lag_i = int(val)
+    if method_name == "PCMCI-nonlinear" and not bool(ov.get("allow_higher_tau", False)):
+        lag_i = min(PCMCI_NL_MAX_TAU, lag_i)
+    return (param, lag_i)
+
+
+def format_method_lag_tag(
+    method_name: str,
+    method_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> str:
+    """Short human-readable lag badge for UI captions, tables, and heatmaps."""
+    eff = effective_method_lag(method_name, method_overrides)
+    if eff is None:
+        return ""
+    param, val = eff
+    if param == "tau_max":
+        lbl = f"τ_max={val}"
+        if (
+            method_name == "PCMCI-nonlinear"
+            and get_max_lag_override(method_overrides) > PCMCI_NL_MAX_TAU
+            and val == PCMCI_NL_MAX_TAU
+        ):
+            lbl += " (cap)"
+        return lbl
+    if param == "maxlags":
+        return f"maxlags={val}"
+    if param == "lags":
+        return f"lags={val}"
+    return f"{param}={val}"
 
 
 def _slugify(text: str, max_len: int = 40) -> str:
@@ -113,8 +219,24 @@ def summarize_switches(sw: SimSwitches, method_overrides: Optional[Dict[str, Dic
         parts.append("+".join(feats))
     if method_overrides:
         ov_bits = []
+        uncapped_lag_vals = [
+            method_overrides.get(m, {}).get(MAX_LAG_PARAM_BY_METHOD[m])
+            for m in (*TAU_MAX_METHODS, "Granger", "VAR-LiNGAM")
+        ]
+        unified_lag = (
+            int(uncapped_lag_vals[0])
+            if uncapped_lag_vals[0] is not None and all(v == uncapped_lag_vals[0] for v in uncapped_lag_vals)
+            else None
+        )
+        if unified_lag is not None and unified_lag != MAX_LAG_DEFAULT:
+            ov_bits.append(f"max_lag={unified_lag}")
         for m, cfg in method_overrides.items():
             for k, v in cfg.items():
+                if unified_lag is not None and MAX_LAG_PARAM_BY_METHOD.get(m) == k:
+                    if m == "PCMCI-nonlinear" and v == min(PCMCI_NL_MAX_TAU, unified_lag):
+                        continue
+                    if m != "PCMCI-nonlinear" and v == unified_lag:
+                        continue
                 ov_bits.append(f"{m}.{k}={v}")
         if ov_bits:
             parts.append("; ".join(ov_bits))
@@ -564,9 +686,32 @@ def build_settings_diff_table(
                 row[ws.name] = _fmt_setting_val(v)
             rows.append(row)
 
+    unified_lags = [get_max_lag_override(ws.method_overrides) for ws in workspaces]
+    any_lag_ov = any(
+        MAX_LAG_PARAM_BY_METHOD.get(m) in cfg
+        for ws in workspaces
+        for m, cfg in ws.method_overrides.items()
+    )
+    if show_all or (any_lag_ov and len(set(unified_lags)) > 1):
+        differs_lag = len(set(unified_lags)) > 1
+        lag_lbl = "Max lag (all time-series methods)"
+        if differs_lag:
+            diff_labels.append(lag_lbl)
+        row_lag: Dict[str, Any] = {"Setting": lag_lbl}
+        for ws, lv in zip(workspaces, unified_lags):
+            row_lag[ws.name] = str(lv)
+        rows.append(row_lag)
+
     for ok in ov_keys:
         _, rest = ok.split(":", 1)
         m_name, param = rest.rsplit(".", 1)
+        if MAX_LAG_PARAM_BY_METHOD.get(m_name) == param and m_name != "PCMCI-nonlinear":
+            redundant = all(
+                ws.method_overrides.get(m_name, {}).get(param) in (None, ul)
+                for ws, ul in zip(workspaces, unified_lags)
+            )
+            if redundant:
+                continue
         vals = [ws.method_overrides.get(m_name, {}).get(param, "default") for ws in workspaces]
         differs = len({repr(v) for v in vals}) > 1
         lbl = f"{m_name}: {param}"

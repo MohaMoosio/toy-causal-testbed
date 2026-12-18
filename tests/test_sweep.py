@@ -35,6 +35,16 @@ from sweep import (
     moving_block_bootstrap,
     run_sweep_engine,
 )
+from workspace import (
+    PCMCI_NL_MAX_TAU,
+    TAU_MAX_METHODS,
+    apply_max_lag_override,
+    build_settings_diff_table,
+    create_workspace,
+    format_method_lag_tag,
+    get_max_lag_override,
+    summarize_switches,
+)
 
 
 def _oracle_true_runner(sim_res: SimResult, _cfg: dict) -> MethodResult:
@@ -252,3 +262,82 @@ def test_max_lag_sweep_recovers_delayed_arrows_when_tau_max_ge_4():
     assert adj_lag2[vi, Ti] == 0 and adj_lag2[wi, Ti] == 0
     # At tau_max = 5 (>= d = 4), PCMCI+ recovers both v->T and w->T
     assert adj_lag5[vi, Ti] == 1 and adj_lag5[wi, Ti] == 1
+
+
+def test_apply_max_lag_override_mapping_and_nl_cap():
+    """Unified Max lag maps cleanly to tau_max/maxlags/lags, caps PCMCI-nonlinear, and diffs cleanly."""
+    existing = {
+        "SINDy": {"threshold": 0.12, "degree": 2},
+        "PCMCI-nonlinear": {"cond_ind_test": "CMIknn", "max_samples": 400},
+    }
+    ov5 = apply_max_lag_override(existing, 5)
+    for m_name in TAU_MAX_METHODS:
+        assert ov5[m_name]["tau_max"] == 5
+    assert ov5["Granger"]["maxlags"] == 5
+    assert ov5["VAR-LiNGAM"]["lags"] == 5
+    assert ov5["PCMCI-nonlinear"]["tau_max"] == PCMCI_NL_MAX_TAU
+    assert ov5["SINDy"]["threshold"] == 0.12 and ov5["SINDy"]["degree"] == 2
+    assert ov5["PCMCI-nonlinear"]["cond_ind_test"] == "CMIknn" and ov5["PCMCI-nonlinear"]["max_samples"] == 400
+    assert get_max_lag_override(ov5) == 5
+
+    ov2 = apply_max_lag_override(existing, 2)
+    assert ov2["PCMCI-nonlinear"]["tau_max"] == 2
+    assert get_max_lag_override(ov2) == 2
+
+    assert format_method_lag_tag("PCMCI+", ov5) == "τ_max=5"
+    assert format_method_lag_tag("Granger", ov5) == "maxlags=5"
+    assert format_method_lag_tag("VAR-LiNGAM", ov5) == "lags=5"
+    assert format_method_lag_tag("PCMCI-nonlinear", ov5) == "τ_max=3 (cap)"
+    assert format_method_lag_tag("PC", ov5) == ""
+
+    ws_a = create_workspace("2", name="Lag 3")
+    ws_a.method_overrides = apply_max_lag_override({}, 3)
+    ws_b = create_workspace("2", name="Lag 5", existing_names=["Lag 3"])
+    ws_b.method_overrides = apply_max_lag_override({}, 5)
+    assert "max_lag=5" in summarize_switches(ws_b.switches, ws_b.method_overrides)
+    diff_df, diff_labels = build_settings_diff_table([ws_a, ws_b], show_all=False)
+    assert "Max lag (all time-series methods)" in diff_labels
+    assert list(diff_df["Setting"]) == ["Max lag (all time-series methods)"]
+
+
+def test_stability_uses_chosen_max_lag():
+    """Verify Stability propagates ws.method_overrides max lag (lag 2 vs lag 5 on F1 delay d=4)."""
+    sw = get_preset_switches("2", F1_transport_delay=True, delay_d=4, N=3000, seed=42)
+    ov_lag2 = apply_max_lag_override({}, 2)
+    ov_lag5 = apply_max_lag_override({}, 5)
+
+    res2 = run_sweep_engine(
+        sw,
+        methods=["PCMCI+"],
+        param_key=None,
+        values=[None],
+        seeds=[42, 43],
+        resampling="seeds",
+        base_method_overrides=ov_lag2,
+        include_baselines=False,
+    )
+    res5 = run_sweep_engine(
+        sw,
+        methods=["PCMCI+"],
+        param_key=None,
+        values=[None],
+        seeds=[42, 43],
+        resampling="seeds",
+        base_method_overrides=ov_lag5,
+        include_baselines=False,
+    )
+
+    assert res2.stamp["method_overrides"]["PCMCI+"]["tau_max"] == 2
+    assert res5.stamp["method_overrides"]["PCMCI+"]["tau_max"] == 5
+    assert all("tau_max=2" in str(n) for n in res2.table["notes"])
+    assert all("tau_max=5" in str(n) for n in res5.table["notes"])
+
+    sum2 = compute_stability_summary(res2, has_truth=True)["by_method"]["PCMCI+"]
+    sum5 = compute_stability_summary(res5, has_truth=True)["by_method"]["PCMCI+"]
+    obs = res2.truth.observed_vars
+    vi, wi, Ti = obs.index("v"), obs.index("w"), obs.index("T")
+
+    assert sum2["freq_obs"][vi, Ti] == pytest.approx(0.0)
+    assert sum2["freq_obs"][wi, Ti] == pytest.approx(0.0)
+    assert sum5["freq_obs"][vi, Ti] == pytest.approx(100.0)
+    assert sum5["freq_obs"][wi, Ti] == pytest.approx(100.0)

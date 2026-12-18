@@ -10,6 +10,7 @@ Run locally:
 """
 from __future__ import annotations
 
+import copy
 import json
 import sys
 import time
@@ -184,6 +185,12 @@ from ui_helpers import (
 )
 from verify import ALL_CHECK_IDS, CheckResult, run_verification_check
 from workspace import (
+    MAX_LAG_DEFAULT,
+    MAX_LAG_MAX,
+    MAX_LAG_MIN,
+    MAX_LAG_PARAM_BY_METHOD,
+    PCMCI_NL_MAX_TAU,
+    apply_max_lag_override,
     auto_name_for_step,
     Workspace,
     build_compare_scores,
@@ -193,6 +200,8 @@ from workspace import (
     create_workspace,
     delete_workspace,
     duplicate_workspace,
+    format_method_lag_tag,
+    get_max_lag_override,
     list_saved_workspace_sets,
     load_workspaces,
     methods_run_in_any,
@@ -1657,7 +1666,8 @@ else:
                         elif m_res is None:
                             badge = ""
                         elif m_res.status == "done":
-                            badge = f" :green[✓ {fmt_runtime(m_res.runtime_sec)}]"
+                            lag_t = format_method_lag_tag(m_name, ws.method_overrides)
+                            badge = f" :green[✓ {fmt_runtime(m_res.runtime_sec)}{(' · ' + lag_t) if lag_t else ''}]"
                         elif m_res.status == "not_applicable":
                             badge = " :gray[n/a]"
                         else:
@@ -1706,9 +1716,45 @@ else:
         else:
             st.caption("None selected — pick a family above or click ★ Recommended.")
 
-        # Per-method options for SINDy, CCM, and PCMCI-nonlinear (Part A)
-        with st.expander("Method options (SINDy · PCMCI-nonlinear · CCM)", expanded=("SINDy" in selected_methods or "PCMCI-nonlinear" in selected_methods)):
-            sindy_ov = ws.method_overrides.get("SINDy", {})
+        # Method options (unified Max lag + SINDy + PCMCI-nonlinear + CCM)
+        cur_max_lag = get_max_lag_override(ws.method_overrides)
+        with st.expander(
+            "Method options",
+            expanded=(
+                cur_max_lag != MAX_LAG_DEFAULT
+                or "SINDy" in selected_methods
+                or "PCMCI-nonlinear" in selected_methods
+            ),
+        ):
+            lag_k = _ws_key(active_id, "opt_max_lag")
+            prev_lag_k = _ws_key(active_id, "opt_max_lag_prev")
+            nl_tau_k = _ws_key(active_id, "opt_nl_tau")
+            st.session_state.setdefault(lag_k, cur_max_lag)
+            st.session_state.setdefault(prev_lag_k, cur_max_lag)
+            chosen_max_lag = int(
+                st.slider(
+                    "Max lag (all time-series methods)",
+                    min_value=MAX_LAG_MIN,
+                    max_value=MAX_LAG_MAX,
+                    step=1,
+                    key=lag_k,
+                    help=(
+                        "Sets tau_max for PCMCI, PCMCI+, LPCMCI, ICP, SINDy and DYNOTEARS; "
+                        "maxlags for Granger; and lags for VAR-LiNGAM. "
+                        f"PCMCI-nonlinear is capped at its own limit (≤ {PCMCI_NL_MAX_TAU})."
+                    ),
+                )
+            )
+            lag_changed = chosen_max_lag != int(st.session_state[prev_lag_k])
+            if lag_changed:
+                st.session_state[nl_tau_k] = min(PCMCI_NL_MAX_TAU, chosen_max_lag)
+                st.session_state[prev_lag_k] = chosen_max_lag
+            if chosen_max_lag > PCMCI_NL_MAX_TAU:
+                st.caption(f"PCMCI-nonlinear stays capped at ≤ {PCMCI_NL_MAX_TAU}.")
+
+            st.divider()
+            old_ov = ws.method_overrides
+            sindy_ov = old_ov.get("SINDy", {})
             sindy_th = st.slider(
                 "SINDy threshold (standardised scale)",
                 min_value=0.01,
@@ -1726,18 +1772,10 @@ else:
                 key=_ws_key(active_id, "opt_sindy_deg"),
                 help="Degree 1 = linear terms; degree 2 adds quadratic & multiplicative interactions (e.g. w*h).",
             )
-            new_sindy_ov = {"threshold": round(float(sindy_th), 3), "degree": int(sindy_deg)}
-            if new_sindy_ov != {"threshold": METHOD_CONFIG["SINDy"]["threshold"], "degree": METHOD_CONFIG["SINDy"]["degree"]}:
-                if ws.method_overrides.get("SINDy") != new_sindy_ov:
-                    ws.method_overrides["SINDy"] = new_sindy_ov
-                    ws.method_results.pop("SINDy", None)
-            elif "SINDy" in ws.method_overrides:
-                ws.method_overrides.pop("SINDy", None)
-                ws.method_results.pop("SINDy", None)
             st.caption("Note: SINDy's graph depends directly on the standardised threshold (default 0.05).")
 
             st.divider()
-            nl_ov = ws.method_overrides.get("PCMCI-nonlinear", {})
+            nl_ov = old_ov.get("PCMCI-nonlinear", {})
             nl_test = st.radio(
                 "PCMCI-nonlinear CI test",
                 options=["GPDC", "CMIknn"],
@@ -1753,27 +1791,49 @@ else:
                 step=100,
                 key=_ws_key(active_id, "opt_nl_cap"),
             )
-            nl_tau = st.slider(
-                "PCMCI-nonlinear tau_max (≤ 3)",
-                min_value=1,
-                max_value=3,
-                value=int(nl_ov.get("tau_max", METHOD_CONFIG["PCMCI-nonlinear"]["tau_max"])),
-                step=1,
-                key=_ws_key(active_id, "opt_nl_tau"),
+            st.session_state.setdefault(
+                nl_tau_k,
+                min(PCMCI_NL_MAX_TAU, int(nl_ov.get("tau_max", METHOD_CONFIG["PCMCI-nonlinear"]["tau_max"]))),
             )
-            new_nl_ov = {"cond_ind_test": nl_test, "max_samples": int(nl_cap), "tau_max": int(nl_tau)}
-            def_nl = {
-                "cond_ind_test": METHOD_CONFIG["PCMCI-nonlinear"]["cond_ind_test"],
-                "max_samples": METHOD_CONFIG["PCMCI-nonlinear"]["max_samples"],
-                "tau_max": METHOD_CONFIG["PCMCI-nonlinear"]["tau_max"],
-            }
-            if new_nl_ov != def_nl:
-                if ws.method_overrides.get("PCMCI-nonlinear") != new_nl_ov:
-                    ws.method_overrides["PCMCI-nonlinear"] = new_nl_ov
-                    ws.method_results.pop("PCMCI-nonlinear", None)
-            elif "PCMCI-nonlinear" in ws.method_overrides:
-                ws.method_overrides.pop("PCMCI-nonlinear", None)
+            nl_tau = st.slider(
+                f"PCMCI-nonlinear tau_max (≤ {PCMCI_NL_MAX_TAU})",
+                min_value=1,
+                max_value=PCMCI_NL_MAX_TAU,
+                step=1,
+                key=nl_tau_k,
+            )
+
+            sindy_nonlag_changed = (
+                round(float(sindy_ov.get("threshold", METHOD_CONFIG["SINDy"]["threshold"])), 3) != round(float(sindy_th), 3)
+                or int(sindy_ov.get("degree", METHOD_CONFIG["SINDy"]["degree"])) != int(sindy_deg)
+            )
+            nl_changed = (
+                str(nl_ov.get("cond_ind_test", METHOD_CONFIG["PCMCI-nonlinear"]["cond_ind_test"])) != str(nl_test)
+                or int(nl_ov.get("max_samples", METHOD_CONFIG["PCMCI-nonlinear"]["max_samples"])) != int(nl_cap)
+                or int(nl_ov.get("tau_max", METHOD_CONFIG["PCMCI-nonlinear"]["tau_max"])) != min(PCMCI_NL_MAX_TAU, int(nl_tau))
+            )
+
+            new_ov = apply_max_lag_override(old_ov, chosen_max_lag, nl_tau_override=int(nl_tau))
+            new_ov["SINDy"]["threshold"] = round(float(sindy_th), 3)
+            new_ov["SINDy"]["degree"] = int(sindy_deg)
+            new_ov["PCMCI-nonlinear"]["cond_ind_test"] = nl_test
+            new_ov["PCMCI-nonlinear"]["max_samples"] = int(nl_cap)
+            new_ov["PCMCI-nonlinear"]["tau_max"] = min(PCMCI_NL_MAX_TAU, int(nl_tau))
+
+            if lag_changed:
+                for m_lag in MAX_LAG_PARAM_BY_METHOD:
+                    ws.method_results.pop(m_lag, None)
+                    ws.verify_results.pop(m_lag, None)
+            if sindy_nonlag_changed:
+                ws.method_results.pop("SINDy", None)
+                ws.verify_results.pop("SINDy", None)
+            if nl_changed:
                 ws.method_results.pop("PCMCI-nonlinear", None)
+                ws.verify_results.pop("PCMCI-nonlinear", None)
+
+            if new_ov != old_ov:
+                ws.method_overrides = new_ov
+                ws.refresh_stamp()
 
             est_nl_s = (
                 (10.0 * (nl_cap / 500.0) ** 2.4 * (nl_tau / 2.0))
@@ -2787,6 +2847,9 @@ elif active_tab == "Graphs":
                 n_un = int(np.sum(res.undecided > 0))
                 cap = f"{n_dr} drawn" + (f" · {n_un} undecided" if n_un > 0 else "") + " (no ground truth)"
                 st_mat = build_drawn_only_status_matrix(sim_res.truth.variables, res.adj, res.undecided)
+            lag_t = format_method_lag_tag(m_name, ws.method_overrides)
+            if lag_t:
+                cap = f"{lag_t} · {cap}"
             if METHOD_DATA_TYPE.get(m_name) == "i.i.d." and not current_switches.static and not (
                 m_name == "FCI" and current_switches.step_id in ("3b", "3b-strong")
             ):
@@ -2968,6 +3031,7 @@ elif active_tab == "Scores":
                     {
                         "Method": method_label(m_name),
                         "Data type": METHOD_DATA_TYPE.get(m_name, "any"),
+                        "Max lag": format_method_lag_tag(m_name, ws.method_overrides) or "—",
                         "Status": res.status,
                         "Drawn arrows": n_dr,
                         "Undecided": n_un,
@@ -3002,6 +3066,7 @@ elif active_tab == "Scores":
                     {
                         "Method": method_label(m_name),
                         "Data type": METHOD_DATA_TYPE.get(m_name, "any"),
+                        "Max lag": format_method_lag_tag(m_name, ws.method_overrides) or "—",
                         "Status": res.status,
                         "Found": None, "Wrong": None, "Chain": None, "Missed": None, "Undecided": None,
                         "Precision (strict)": "—", "Recall": "—", "F1 strict": "—", "F1 lenient": "—",
@@ -3017,6 +3082,7 @@ elif active_tab == "Scores":
                 {
                     "Method": method_label(m_name),
                     "Data type": METHOD_DATA_TYPE.get(m_name, "any"),
+                    "Max lag": format_method_lag_tag(m_name, ws.method_overrides) or "—",
                     "Status": "done",
                     "Found": sc.found,
                     "Wrong": sc.wrong,
@@ -3047,6 +3113,7 @@ elif active_tab == "Scores":
                         {
                             "Method": bname,
                             "Data type": "any",
+                            "Max lag": "—",
                             "Status": "baseline",
                             "Found": bsc.found,
                             "Wrong": bsc.wrong,
@@ -3360,7 +3427,7 @@ elif active_tab == "Ensemble":
                                 None,
                                 resampling="fixed" if is_csv_ws else "seeds",
                                 base_sim_result=ws.sim_result if is_csv_ws else None,
-                                base_method_overrides=ws.method_overrides,
+                                base_method_overrides=copy.deepcopy(ws.method_overrides),
                                 custom_runners=ens_custom_runners if "Cascade" in missing_ens_methods else None,
                             )
                         ws.ensemble_results["_pilot"] = {"sig": ens_pilot_sig, "sec": sec}
@@ -3418,7 +3485,7 @@ elif active_tab == "Ensemble":
                             "base_sim_result": base_sim,
                             "base_interv_data": base_iv,
                             "block_len": int(ens_block_len),
-                            "base_method_overrides": ws.method_overrides,
+                            "base_method_overrides": copy.deepcopy(ws.method_overrides),
                             "custom_runners": ens_custom_runners if "Cascade" in missing_ens_methods else None,
                             "include_baselines": False,
                         }
@@ -3691,11 +3758,16 @@ elif active_tab == "Ensemble":
         ws.ensemble_results["latest"] = ens_res
 
         # Summary header: active groups, skipped methods, Pipeline notes
+        ens_ov = stage1_data.get("stamp", {}).get("method_overrides") or ws.method_overrides
         if ens_res.active_groups:
+            def _fmt_grp_member(m_nm: str) -> str:
+                lt = format_method_lag_tag(m_nm, ens_ov)
+                return f"{m_nm} ({lt})" if lt else m_nm
+
             grp_pills = " ".join(
                 f'<span style="display:inline-block;background:#EEF4FC;color:#0E2A52;border:1px solid #C5D8F6;'
                 f'border-radius:999px;padding:2px 9px;font-size:0.82rem;margin:2px 3px 2px 0;">'
-                f'<strong>{g}</strong>: {", ".join(ens_res.group_members[g])}</span>'
+                f'<strong>{g}</strong>: {", ".join(_fmt_grp_member(m) for m in ens_res.group_members[g])}</span>'
                 for g in ens_res.active_groups
             )
             st.markdown(
@@ -3780,7 +3852,12 @@ elif active_tab == "Ensemble":
         if not pres_mode:
             with st.expander("Per-method Stage 1 breakdown & edge vote list", expanded=False):
                 if not ens_res.per_method_df.empty:
-                    pm_disp = ens_res.per_method_df.drop(columns=["method_key"], errors="ignore").copy()
+                    pm_disp = ens_res.per_method_df.copy()
+                    if "method_key" in pm_disp.columns:
+                        lag_col = [format_method_lag_tag(str(mk), ens_ov) or "—" for mk in pm_disp["method_key"]]
+                        ins_at = list(pm_disp.columns).index("Method") + 1 if "Method" in pm_disp.columns else 1
+                        pm_disp.insert(ins_at, "Max lag", lag_col)
+                        pm_disp = pm_disp.drop(columns=["method_key"])
                     for col in ("F1 strict (mean)", "F1 lenient (mean)", "SHD (mean)", "F1 strict (τ_stab)", "F1 lenient (τ_stab)", "SHD (τ_stab)"):
                         if col in pm_disp.columns:
                             pm_disp[col] = [fmt_score(v) for v in pm_disp[col]]
@@ -5099,6 +5176,9 @@ elif active_tab == "Compare":
                                     m_st = build_drawn_only_status_matrix(tg_m.variables, m_res.adj, m_res.undecided)
                                     n_dr = int(np.sum((m_res.adj > 0) & (m_res.undecided == 0)))
                                     m_cap = f"{n_dr} drawn arrows (no ground truth)"
+                                m_lag_t = format_method_lag_tag(chosen_method, w.method_overrides)
+                                if m_lag_t:
+                                    m_cap = f"{m_lag_t} · {m_cap}"
                                 fig_m = (
                                     plot_adjacency_matrix(
                                         tg_m, m_st, w.switches, m_title, m_cap,
@@ -5490,7 +5570,7 @@ elif active_tab == "Sweep":
                     mid_val,
                     resampling="fixed" if is_csv_ws else "seeds",
                     base_sim_result=ws.sim_result if is_csv_ws else None,
-                    base_method_overrides=ws.method_overrides,
+                    base_method_overrides=copy.deepcopy(ws.method_overrides),
                     custom_runners=sw_custom_runners if "Cascade" in sweep_methods else None,
                 )
             ws.sweep_results["_pilot"] = {"sig": pilot_sig, "sec": sec}
@@ -5530,7 +5610,7 @@ elif active_tab == "Sweep":
                     "workspace_name": ws.name,
                     "resampling": "fixed" if is_csv_ws else "seeds",
                     "base_sim_result": ws.sim_result if is_csv_ws else None,
-                    "base_method_overrides": ws.method_overrides,
+                    "base_method_overrides": copy.deepcopy(ws.method_overrides),
                     "custom_runners": sw_custom_runners if "Cascade" in sweep_methods else None,
                     "include_baselines": bool(ws.has_truth),
                 }
@@ -5589,6 +5669,14 @@ elif active_tab == "Sweep":
                 f"({len(sweep_res.values)} points × {len(sweep_res.seeds)} seeds)."
             )
         st.caption(f"Stamp: `{format_stamp_one_line(sweep_res.stamp)}`")
+        if sweep_res.param_key != "max_lag":
+            sw_ov = (sweep_res.stamp or {}).get("method_overrides") or ws.method_overrides
+            sw_lag = get_max_lag_override(sw_ov)
+            nl_lag_s = format_method_lag_tag("PCMCI-nonlinear", sw_ov)
+            st.caption(
+                f"Active time-series lag setting: **Max lag = {sw_lag}** "
+                f"(Granger `maxlags={sw_lag}` · VAR-LiNGAM `lags={sw_lag}` · PCMCI-nonlinear `{nl_lag_s}`)"
+            )
 
         agg_df = aggregate_sweep_results(sweep_res)
         if agg_df.empty:
@@ -5846,7 +5934,7 @@ elif active_tab == "Stability":
                     None,
                     resampling="fixed" if is_csv_ws else "seeds",
                     base_sim_result=ws.sim_result if is_csv_ws else None,
-                    base_method_overrides=ws.method_overrides,
+                    base_method_overrides=copy.deepcopy(ws.method_overrides),
                     custom_runners=st_custom_runners if "Cascade" in stab_methods else None,
                 )
             ws.stability_results["_pilot"] = {"sig": stab_sig, "sec": sec}
@@ -5887,7 +5975,7 @@ elif active_tab == "Stability":
                     "base_sim_result": base_sim,
                     "base_interv_data": base_iv,
                     "block_len": int(stab_block_len),
-                    "base_method_overrides": ws.method_overrides,
+                    "base_method_overrides": copy.deepcopy(ws.method_overrides),
                     "custom_runners": st_custom_runners if "Cascade" in stab_methods else None,
                     "include_baselines": bool(ws.has_truth),
                 }
@@ -5946,6 +6034,7 @@ elif active_tab == "Stability":
         if not by_m:
             st.warning("No completed method runs to summarize.")
         else:
+            stab_ov = (stab_res.stamp or {}).get("method_overrides") or ws.method_overrides
             mode_short = "seeds" if stab_res.resampling == "seeds" else f"bootstrap (L={stab_res.block_len})"
             m_list = list(by_m.keys())
 
@@ -5956,6 +6045,8 @@ elif active_tab == "Stability":
                 h_cols = st.columns(len(chunk_m))
                 for col_i, m_name in enumerate(chunk_m):
                     info = by_m[m_name]
+                    m_lag_t = format_method_lag_tag(m_name, stab_ov)
+                    mode_lbl = f"{mode_short} · {m_lag_t}" if m_lag_t else mode_short
                     with h_cols[col_i]:
                         _render_enlargeable_matrix(
                             plot_stability_heatmap(
@@ -5963,22 +6054,22 @@ elif active_tab == "Stability":
                                 info["freq_full"],
                                 info["method_label"],
                                 info["n_runs"],
-                                mode_short,
+                                mode_lbl,
                                 has_truth=ws.has_truth,
                             ),
-                            lambda _tr=stab_summary["truth"], _in=info: plot_stability_heatmap(
+                            lambda _tr=stab_summary["truth"], _in=info, _ml=mode_lbl: plot_stability_heatmap(
                                 _tr,
                                 _in["freq_full"],
                                 _in["method_label"],
                                 _in["n_runs"],
-                                mode_short,
+                                _ml,
                                 height=620,
                                 has_truth=ws.has_truth,
                                 focus=True,
                             ),
                             width="stretch",
                             key=_ws_key(active_id, f"stab_hm_{m_name}"),
-                            focus_caption=f"Stability heatmap — {info['method_label']}",
+                            focus_caption=f"Stability heatmap — {info['method_label']}{(' (' + m_lag_t + ')') if m_lag_t else ''}",
                         )
 
             # Detailed arrow list & Stability Selection for one chosen method
@@ -5994,10 +6085,11 @@ elif active_tab == "Stability":
                 key=focus_k,
             )
             f_info = by_m[focus_m]
+            f_lag_t = format_method_lag_tag(focus_m, stab_ov)
 
             col_tbl, col_sel = st.columns([1.05, 1.25])
             with col_tbl:
-                st.markdown(f"**Arrows sorted by stability — {f_info['method_label']}**")
+                st.markdown(f"**Arrows sorted by stability — {f_info['method_label']}{(' (' + f_lag_t + ')') if f_lag_t else ''}**")
                 st.dataframe(
                     f_info["arrow_table"],
                     width="stretch",
@@ -6050,12 +6142,12 @@ elif active_tab == "Stability":
                     m4.metric("Baseline: all F1", fmt_score(sc_all.f1_strict), delta="empty = 0.00", delta_color="off")
 
                     sel_st = build_full_status_matrix(stab_summary["truth"], sel_adj)
-                    sel_cap = f"≥ {thresh_pct} % · found {sel_sc.found} · wrong {sel_sc.wrong} · chain {sel_sc.chain} · missed {sel_sc.missed}"
+                    sel_cap = f"{(f_lag_t + ' · ') if f_lag_t else ''}≥ {thresh_pct} % · found {sel_sc.found} · wrong {sel_sc.wrong} · chain {sel_sc.chain} · missed {sel_sc.missed}"
                 else:
                     n_kept = int(np.sum(sel_adj > 0))
                     st.metric("Arrows kept (≥ threshold)", f"{n_kept}")
                     sel_st = build_drawn_only_status_matrix(stab_summary["truth"].variables, sel_adj)
-                    sel_cap = f"≥ {thresh_pct} % · {n_kept} arrows kept (no ground truth)"
+                    sel_cap = f"{(f_lag_t + ' · ') if f_lag_t else ''}≥ {thresh_pct} % · {n_kept} arrows kept (no ground truth)"
 
                 _render_enlargeable_matrix(
                     plot_adjacency_matrix(
